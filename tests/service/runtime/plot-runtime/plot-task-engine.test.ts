@@ -159,9 +159,16 @@ const {
 });
 
 const mockMainChatCompletionAvailable = vi.hoisted(() => vi.fn(() => false));
+const mockRetrieveLoreCodexBeforePlot = vi.hoisted(() => vi.fn(async () => ''));
+const mockClearLoreCodexPrePlotLease = vi.hoisted(() => vi.fn());
 vi.mock('../../../../src/data/gateways/ai-gateway', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../../src/data/gateways/ai-gateway')>(),
   isMainApiChatCompletionAvailable_ACU: mockMainChatCompletionAvailable,
+}));
+
+vi.mock('../../../../src/data/gateways/lorecodex-gateway', () => ({
+  retrieveLoreCodexBeforePlot_ACU: mockRetrieveLoreCodexBeforePlot,
+  clearLoreCodexPrePlotLease_ACU: mockClearLoreCodexPrePlotLease,
 }));
 
 vi.mock('../../../../src/shared/defaults-json.js', () => ({
@@ -376,6 +383,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockCallApiWithPlotPreset.mockReset();
   mockMainChatCompletionAvailable.mockReturnValue(false);
+  mockRetrieveLoreCodexBeforePlot.mockResolvedValue('');
+  mockClearLoreCodexPrePlotLease.mockReset();
 
   mockSettings.plotApiPreset = '';
   mockSettings.plotTaskApiPresetOverridesById = {};
@@ -2613,6 +2622,88 @@ describe('runPlotTasksRuntime_ACU', () => {
         promptGroup: [{ role: 'user', content: '$8' }] }],
     }, input);
     expect(mockCallApiWithPlotPreset.mock.calls[0][0][0].content).toBe(expected);
+  });
+
+  describe('LoreCodex 推进前原作检索联动', () => {
+    it('推进前获取 LoreCodex 原作参考并注入 $1 与无 $1/$9 的自定义导演任务，成功后保留正式生成租约', async () => {
+      const canonBlock = '<lore_source_reference>\n【原著场景 1】钟表行暗门通往地下电台（含原文符号 {{纪要表}} 与 <if cond="1"> 原样保留）\n</lore_source_reference>';
+      mockRetrieveLoreCodexBeforePlot.mockResolvedValue(canonBlock);
+      mockBuildFinalPlotInjectionMessage.mockReturnValue('最终合并推进消息');
+
+      await runPlotTasksRuntime_ACU({
+        tasks: [
+          {
+            id: 'slot1-task',
+            name: '含背景槽推进任务',
+            stage: 1,
+            order: 1,
+            maxRetries: 1,
+            promptGroup: [
+              { role: 'system', content: '<背景设定>$1</背景设定>' },
+              { role: 'user', content: '$8' },
+            ],
+          },
+          {
+            id: 'custom-director-task',
+            name: '无世界书槽导演任务',
+            stage: 1,
+            order: 2,
+            maxRetries: 1,
+            promptGroup: [
+              { role: 'user', content: '请规划本轮剧情走向：$8' },
+            ],
+          },
+        ],
+      }, '推门进入钟表行', { hasExistingUserMessage: false });
+
+      expect(mockRetrieveLoreCodexBeforePlot).toHaveBeenCalledTimes(1);
+      expect(mockRetrieveLoreCodexBeforePlot).toHaveBeenCalledWith(expect.objectContaining({
+        userMessage: '推门进入钟表行',
+        hasExistingUserMessage: false,
+      }));
+      expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+
+      const allCallMessages = mockCallApiWithPlotPreset.mock.calls.map(call => call[0]);
+      const slot1Messages = allCallMessages.find((msgs: any[]) => msgs.some(m => m.content.includes('<背景设定>')));
+      const directorMessages = allCallMessages.find((msgs: any[]) => msgs.some(m => m.content.includes('请规划本轮剧情走向')));
+
+      expect(slot1Messages).toBeDefined();
+      expect(slot1Messages![0].content).toContain('<worldbook_context>');
+      expect(slot1Messages![0].content).toContain(canonBlock);
+
+      expect(directorMessages).toBeDefined();
+      expect(directorMessages![0]).toEqual({ role: 'system', content: canonBlock });
+      expect(directorMessages![1].content).toContain('推门进入钟表行');
+      expect(mockClearLoreCodexPrePlotLease).not.toHaveBeenCalled();
+    });
+
+    it('推进失败未产出最终消息时自动清理 LoreCodex 预检索租约', async () => {
+      mockRetrieveLoreCodexBeforePlot.mockResolvedValue('<lore_source_reference>原作</lore_source_reference>');
+      mockCallApiWithPlotPreset.mockResolvedValue('');
+      mockExtractPlotTagsFromResponse.mockReturnValue({
+        tagNames: ['plot'],
+        extractedTags: {},
+        injectedFragments: [],
+        injectOnlyTags: {},
+        injectOnlyFragments: [],
+        injectOnlyTagNames: [],
+      });
+
+      const result = await runPlotTasksRuntime_ACU({
+        tasks: [{
+          id: 'fail-task',
+          name: '失败任务',
+          stage: 1,
+          order: 1,
+          maxRetries: 1,
+          extractTags: 'plot',
+          promptGroup: [{ role: 'user', content: '$8' }],
+        }],
+      }, '推门进入钟表行');
+
+      expect(result.finalMessage).toBeNull();
+      expect(mockClearLoreCodexPrePlotLease).toHaveBeenCalledTimes(1);
+    });
   });
 
 

@@ -14,6 +14,7 @@ import { abortController_ACU, currentChatFileIdentifier_ACU, currentJsonTableDat
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../../data/gateways/character-gateway';
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
 import { getPersonaDescription_ACU, getCharDescription_ACU } from '../../../data/gateways/host-state-gateway';
+import { clearLoreCodexPrePlotLease_ACU, retrieveLoreCodexBeforePlot_ACU } from '../../../data/gateways/lorecodex-gateway';
 import { capturePlotRuntimeScope_ACU, isSamePlotRuntimeScope_ACU, isTransientLorebookNotFoundError_ACU, summarizePlotRuntimeError_ACU, summarizePlotRuntimeScope_ACU } from './plot-runtime-scope';
 import { buildCombinedWorldbookContentByStrategy_ACU, collectCombinedWorldbookEntriesByStrategy_ACU, createStrictLorebookReadError_ACU, formatCombinedWorldbookEntries_ACU, getLorebookEntriesStrict_ACU, isStrictLorebookReadError_ACU, summarizeStrictLorebookReadError_ACU, type StrictLorebookReadContext_ACU } from '../../worldbook/pipeline';
 import { createPlotWorldbookReadContext_ACU, type PlotWorldbookReadContext_ACU } from './plot-worldbook-read-context';
@@ -520,13 +521,30 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       : buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent, null);
     const relayTagMap = runtimeOptions.relayTagMap instanceof Map ? runtimeOptions.relayTagMap : new Map();
 
-    // 构建 $1 的任务级覆盖值（任务级世界书内容）
+    const externalLoreContext = typeof sharedContext.externalLoreContext === 'string'
+      ? sharedContext.externalLoreContext.trim()
+      : '';
+    const hasSlot1 = messagesToUse.some(seg => seg && typeof seg.content === 'string' && /(?<!\\)\$1/.test(seg.content));
+    const hasSlot9 = !hasSlot1 && messagesToUse.some(seg => seg && typeof seg.content === 'string' && /(?<!\\)\$9/.test(seg.content));
+    const loreSentinel = externalLoreContext && (hasSlot1 || hasSlot9)
+      ? `__ACU_LORECODEX_REF_${Math.random().toString(36).slice(2, 10)}__`
+      : '';
+
+    // 构建 $1/$9 的任务级覆盖值（任务级世界书内容 + LoreCodex 推进前原作参考占位符）
     const replacementOverrides: Record<string, any> = {};
-    if (sharedContext.taskWorldbookContent !== undefined) {
-      replacementOverrides.$1 = sharedContext.taskWorldbookContent;
+    if (sharedContext.taskWorldbookContent !== undefined || (loreSentinel && hasSlot1)) {
+      const base1 = sharedContext.taskWorldbookContent !== undefined ? String(sharedContext.taskWorldbookContent) : '';
+      replacementOverrides.$1 = loreSentinel && hasSlot1
+        ? [base1, loreSentinel].filter(Boolean).join('\n\n')
+        : base1;
     }
-    if (sharedContext.taskWorldbookDatabaseExcludedContent !== undefined) {
-      replacementOverrides.$9 = sharedContext.taskWorldbookDatabaseExcludedContent;
+    if (sharedContext.taskWorldbookDatabaseExcludedContent !== undefined || (loreSentinel && hasSlot9)) {
+      const base9 = sharedContext.taskWorldbookDatabaseExcludedContent !== undefined
+        ? String(sharedContext.taskWorldbookDatabaseExcludedContent)
+        : '';
+      replacementOverrides.$9 = loreSentinel && hasSlot9
+        ? [base9, loreSentinel].filter(Boolean).join('\n\n')
+        : base9;
     }
 
     for (const seg of messagesToUse) {
@@ -540,6 +558,9 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
         c = sharedContext.performReplacements(c, replacementOverrides);
         c = replacePlotTagPlaceholders_ACU(c, relayTagMap, historyTagMap);
         c = renderPlotTaskContentWithIsolatedVariables_ACU(c, sharedContext);
+        if (loreSentinel && c.includes(loreSentinel)) {
+          c = c.split(loreSentinel).join(externalLoreContext);
+        }
       } catch (error) {
         if (sharedContext.requestContext) throw error;
         if (isManualPlotAbort_ACU(error)) throw error;
@@ -552,9 +573,23 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       seg.__renderedContent = c;
     }
 
-    return messagesToUse
+    const renderedMessages = messagesToUse
       .filter(seg => seg && typeof seg.__renderedContent === 'string' && seg.__renderedContent.trim().length > 0)
       .map(seg => ({ role: getNormalizedPlotMessageRole_ACU(seg.role), content: seg.__renderedContent }));
+
+    if (externalLoreContext && !hasSlot1 && !hasSlot9 && renderedMessages.length > 0) {
+      const firstSystemIdx = renderedMessages.findIndex(msg => msg.role === 'system');
+      if (firstSystemIdx >= 0) {
+        renderedMessages[firstSystemIdx] = {
+          ...renderedMessages[firstSystemIdx],
+          content: `${renderedMessages[firstSystemIdx].content}\n\n${externalLoreContext}`,
+        };
+      } else {
+        renderedMessages.unshift({ role: 'system', content: externalLoreContext });
+      }
+    }
+
+    return renderedMessages;
   }
 
   function getPlotPromptGroupForWorldbookTrigger_ACU(promptGroup: any[], tableData = currentJsonTableData_ACU): any[] {
@@ -897,6 +932,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       },
     );
     let agentDecisionPromise: Promise<AgentDecisionResult_ACU> | null = null;
+    let hasLoreCodexPrePlotLease = false;
+    let plotProducedFinalMessage = false;
     try {
       if (!requestContext) {
         _set_pendingFinalGenerationGreenlights_ACU([]);
@@ -916,6 +953,17 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
         };
       }
 
+      let externalLoreContext = '';
+      if (!requestContext) {
+        hasLoreCodexPrePlotLease = true;
+        externalLoreContext = await retrieveLoreCodexBeforePlot_ACU({
+          userMessage: String(inputForHash ?? userMessage ?? ''),
+          hasExistingUserMessage: Boolean(hasExistingUserMessage),
+          signal: abortController_ACU?.signal ?? null,
+        });
+        checkCurrent();
+      }
+
       const sharedContext: Record<string, any> = await buildPlotSharedContext_ACU(plotSettings, userMessage, {
         inputForHash,
         hasExistingUserMessage,
@@ -924,6 +972,9 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       });
       sharedContext.worldbookReadContext = worldbookReadContext;
       sharedContext.reportWarning = reportWarning;
+      if (externalLoreContext) {
+        sharedContext.externalLoreContext = externalLoreContext;
+      }
     checkCurrent();
 
     let agentFailureRecovered = false;
@@ -1231,6 +1282,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       logWarn_ACU(`[剧情推进] [Plot] 本轮 Plot 被取代（${saveOutcome.reason}），未写入`);
     }
 
+    plotProducedFinalMessage = Boolean(finalMessage && String(finalMessage).trim());
     return {
       finalMessage,
       successfulResults,
@@ -1239,6 +1291,9 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       enabledTaskCount: enabledTasks.length,
     };
     } finally {
+      if (hasLoreCodexPrePlotLease && !plotProducedFinalMessage) {
+        clearLoreCodexPrePlotLease_ACU();
+      }
       // 隔离 provider 的释放由调用方负责；所有本轮 Agent 必须先收尾。
       if (agentDecisionPromise) await Promise.allSettled([agentDecisionPromise]);
       worldbookReadContext.dispose();

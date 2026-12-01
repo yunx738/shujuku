@@ -26,6 +26,8 @@ export type AutoFillSkipReason_ACU =
   | 'generation_in_progress'
   | 'generation_changed'
   | 'generation_stopped'
+  | 'auto_rewrite_first_pass_deferred'
+  | 'auto_rewrite_pending_settlement'
   | 'zero_layer_owned_chat'
   | 'no_tables_due'
   | 'reply_below_threshold'

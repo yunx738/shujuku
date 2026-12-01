@@ -333,8 +333,9 @@ export function persistTavernSettings_ACU(): number {
             logWarn_ACU('[TavernStorage] 找不到任何可用的 saveSettings 函数');
             return noteSettingsWriteFailed_ACU();
         }
+        const startedAt = Date.now();
         save();
-        return noteSettingsWrite_ACU({ direct, resave: save });
+        return noteSettingsWrite_ACU({ direct, resave: save, startedAt });
     } catch (e) {
         logWarn_ACU('[TavernStorage] 持久化到酒馆设置失败, 回退到内存模式:', e);
         return noteSettingsWriteFailed_ACU();

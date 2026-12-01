@@ -26,6 +26,8 @@ export type SettingsWriteOptions_ACU = {
     direct: boolean;
     /** 收到早于 confirmAfter 的事件时补发保存。 */
     resave: () => void;
+    /** 调用宿主保存函数前记录的时间戳，避免防抖起点早于登记时刻。 */
+    startedAt?: number;
 };
 
 /** ST 与 TT 的 DEFAULT_SAVE_EDIT_TIMEOUT 均为 debounce_timeout.relaxed。 */
@@ -43,8 +45,48 @@ let resaveCount_ACU = 0;
 let pendingWrite_ACU: SettingsWriteOptions_ACU | null = null;
 let timer_ACU: ReturnType<typeof setTimeout> | null = null;
 let installedSource_ACU: any = null;
+let installedDoc_ACU: any = null;
+let timeoutDeferredWhileHidden_ACU = false;
 const listeners_ACU = new Set<(state: SettingsPersistenceState_ACU) => void>();
 const writeListeners_ACU = new Set<(seq: number) => void>();
+
+function isHostDocumentHidden_ACU(): boolean {
+    try {
+        return (topLevelWindow_ACU as any)?.document?.hidden === true;
+    } catch {
+        return false;
+    }
+}
+
+function onHostVisibilityChange_ACU(): void {
+    if (isHostDocumentHidden_ACU() || !pendingWrite_ACU) return;
+    const now = Date.now();
+    if (timeoutDeferredWhileHidden_ACU) {
+        timeoutDeferredWhileHidden_ACU = false;
+        try {
+            pendingWrite_ACU.resave();
+        } catch (error) {
+            logWarn_ACU('[设置保存确认] 页面恢复可见后补发设置保存失败:', error);
+            markFailed_ACU(latestWriteSeq_ACU);
+            return;
+        }
+    }
+    armTimeout_ACU(now);
+}
+
+function ensureVisibilityListener_ACU(): void {
+    try {
+        const doc = (topLevelWindow_ACU as any)?.document;
+        if (!doc || typeof doc.addEventListener !== 'function') return;
+        if (installedDoc_ACU !== doc) {
+            if (installedDoc_ACU && typeof installedDoc_ACU.removeEventListener === 'function') {
+                installedDoc_ACU.removeEventListener('visibilitychange', onHostVisibilityChange_ACU);
+            }
+            doc.addEventListener('visibilitychange', onHostVisibilityChange_ACU);
+            installedDoc_ACU = doc;
+        }
+    } catch { /* ignore */ }
+}
 
 function setState_ACU(next: SettingsPersistenceState_ACU): void {
     if (state_ACU === next) return;
@@ -70,6 +112,11 @@ function armTimeout_ACU(now: number): void {
     timer_ACU = setTimeout(() => {
         timer_ACU = null;
         if (!pendingWrite_ACU) return;
+        if (isHostDocumentHidden_ACU()) {
+            // 浏览器后台标签页会对防抖定时器与网络请求做唤醒节流；等切回前台后再给予确认宽限期，避免刚恢复可见时闪报“未写入磁盘”。
+            timeoutDeferredWhileHidden_ACU = true;
+            return;
+        }
         logWarn_ACU('[设置保存确认] 宿主未确认设置保存，配置可能未写入磁盘。');
         setState_ACU('unsaved');
     }, Math.max(0, confirmAfter_ACU - now) + SETTINGS_CONFIRM_GRACE_MS_ACU);
@@ -85,6 +132,7 @@ function ensureInstalled_ACU(): boolean {
             source.on(eventType, () => onSettingsUpdated_ACU());
             installedSource_ACU = source;
         }
+        ensureVisibilityListener_ACU();
         return true;
     } catch {
         return false;
@@ -96,15 +144,17 @@ export function noteSettingsWrite_ACU(options: SettingsWriteOptions_ACU): number
     const seq = ++latestWriteSeq_ACU;
     if (!ensureInstalled_ACU()) {
         pendingWrite_ACU = null;
+        timeoutDeferredWhileHidden_ACU = false;
         clearTimer_ACU();
         if (state_ACU !== 'unsaved') setState_ACU('unconfirmable');
         emitWrite_ACU(seq);
         return seq;
     }
-    const now = Date.now();
+    const now = typeof options.startedAt === 'number' && Number.isFinite(options.startedAt) ? options.startedAt : Date.now();
     lastWriteAt_ACU = now;
     confirmAfter_ACU = now + (options.direct ? 0 : HOST_SETTINGS_DEBOUNCE_MS_ACU);
     pendingWrite_ACU = options;
+    timeoutDeferredWhileHidden_ACU = false;
     resaveCount_ACU = 0;
     armTimeout_ACU(now);
     if (state_ACU !== 'unsaved') setState_ACU('pending');
@@ -115,6 +165,7 @@ export function noteSettingsWrite_ACU(options: SettingsWriteOptions_ACU): number
 function markFailed_ACU(seq: number): void {
     lastFailedWriteSeq_ACU = seq;
     pendingWrite_ACU = null;
+    timeoutDeferredWhileHidden_ACU = false;
     clearTimer_ACU();
     setState_ACU('unsaved');
 }
@@ -135,6 +186,7 @@ export function onSettingsUpdated_ACU(now: number = Date.now()): void {
     if (now >= confirmAfter_ACU) {
         confirmedWriteSeq_ACU = latestWriteSeq_ACU;
         pendingWrite_ACU = null;
+        timeoutDeferredWhileHidden_ACU = false;
         resaveCount_ACU = 0;
         clearTimer_ACU();
         setState_ACU('confirmed');
@@ -181,6 +233,11 @@ export function subscribeSettingsWrites_ACU(listener: (seq: number) => void): ()
 /** 测试用：重置模块级状态。 */
 export function _resetSettingsSaveConfirm_ACU(): void {
     clearTimer_ACU();
+    if (installedDoc_ACU && typeof installedDoc_ACU.removeEventListener === 'function') {
+        try { installedDoc_ACU.removeEventListener('visibilitychange', onHostVisibilityChange_ACU); } catch { /* ignore */ }
+    }
+    installedDoc_ACU = null;
+    timeoutDeferredWhileHidden_ACU = false;
     state_ACU = 'confirmed';
     latestWriteSeq_ACU = 0;
     confirmedWriteSeq_ACU = 0;

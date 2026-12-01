@@ -44,6 +44,25 @@ export function captureNativeSwipeTableIntent_ACU(chat: any[], index: unknown): 
     : null;
 }
 
+/** 捕获已完成原位写入（如 Auto-Rewrite 结算后）的末楼新候选意图。 */
+export function captureSettledSwipeTableIntent_ACU(
+  chat: any[],
+  index: unknown,
+  sourceSlot?: number,
+): NativeSwipeTableIntent_ACU | null {
+  const selected = readTailSwipe_ACU(chat, index);
+  if (!selected || !selected.body || selected.slot < 1 || selected.slot !== selected.swipes.length - 1) return null;
+  const prevSlot = Number.isInteger(sourceSlot) && (sourceSlot as number) >= 0 && (sourceSlot as number) < selected.slot
+    ? (sourceSlot as number)
+    : selected.slot - 1;
+  return {
+    index: selected.index,
+    message: selected.message,
+    slot: selected.slot,
+    previousBody: selected.swipes[prevSlot],
+  };
+}
+
 function readFrames(chat: any[], isolationKey: string) {
   return chat.map(message => readIsolatedTagData_ACU(message, isolationKey));
 }
@@ -209,7 +228,7 @@ function readBoundBody(message: any, isolationKey: string, swipes: string[]): st
 }
 
 function resolveRollView(
-  chat: any[], index: number, isolationKey: string, swipes: string[], solePreviousCandidate?: string,
+  chat: any[], index: number, isolationKey: string, swipes: string[], solePreviousCandidate?: string, deliveredSlot?: number,
 ) {
   const message = chat[index];
   const previousArchive = message[NATIVE_SWIPE_TABLE_FIELD_ACU];
@@ -217,8 +236,16 @@ function resolveRollView(
   const archive = readArchive(chat, index, isolationKey);
   const liveFingerprint = fingerprint(chat, isolationKey);
   const tag = readIsolatedTagData_ACU(message, isolationKey);
-  const activeBody = archive?.activeBody ?? readBoundBody(message, isolationKey, swipes)
-    ?? ((!binding || (binding.version === 2 && binding.entries === undefined)) ? solePreviousCandidate : undefined);
+  const canFallbackWithoutArchive = !binding || (binding.version === 2 && binding.entries === undefined);
+  const boundOrArchiveBody = archive?.activeBody ?? readBoundBody(message, isolationKey, swipes);
+  const unfilledPreviousBodies = !boundOrArchiveBody && canFallbackWithoutArchive && !tag
+    && deliveredSlot !== undefined && deliveredSlot >= 1
+    ? [...new Set(swipes.slice(0, deliveredSlot).filter(item => typeof item === 'string' && item.trim().length > 0))]
+    : undefined;
+  const activeBody = boundOrArchiveBody
+    ?? (canFallbackWithoutArchive
+      ? (solePreviousCandidate ?? unfilledPreviousBodies?.[unfilledPreviousBodies.length - 1])
+      : undefined);
   const flightMode = getCurrentFlightModeState_ACU(chat, isolationKey);
   const liveHiddenRowIds = flightMode.enabled ? normalizeHiddenRowIds(flightMode.hiddenRowIds) : undefined;
   let flightBaseHiddenRowIds: string[] | undefined;
@@ -234,7 +261,8 @@ function resolveRollView(
       flightBaseHiddenRowIds = [...(liveHiddenRowIds ?? [])];
     }
   }
-  if (!activeBody || swipes.filter(item => item === activeBody).length !== 1
+  const requiresUniqueActiveBody = !unfilledPreviousBodies;
+  if (!activeBody || (requiresUniqueActiveBody && swipes.filter(item => item === activeBody).length !== 1)
     || (archive && archive.activeFingerprint !== liveFingerprint)
     || readActiveProvisionalBridge_ACU(chat, isolationKey)) return 'unsupported' as const;
   const rollBase = archive ? archive.base[index] : rollTailTag(tag);
@@ -245,7 +273,7 @@ function resolveRollView(
   if (mode === 'legacy-v1') return 'unsupported_checkpoint' as const;
   return {
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached, mode,
-    flightMode, liveHiddenRowIds, flightBaseHiddenRowIds,
+    flightMode, liveHiddenRowIds, flightBaseHiddenRowIds, unfilledPreviousBodies,
   };
 }
 
@@ -309,7 +337,7 @@ export async function readNativeSwipeWorldbookProjection_ACU(
   if (!selection || selection.message !== intent.message || selection.slot !== intent.slot
     || selection.slot !== selection.swipes.length) throw new DOMException('Swipe 候选已变更。', 'AbortError');
   if (hasRuntimeOnlyPendingSheets_ACU({ chatKey, isolationKey })) throw new Error('当前表格有未保存的改动。');
-  const view = resolveRollView(chat, intent.index, isolationKey, selection.swipes, intent.slot === 1 ? intent.previousBody : undefined);
+  const view = resolveRollView(chat, intent.index, isolationKey, selection.swipes, intent.slot === 1 ? intent.previousBody : undefined, intent.slot);
   if (typeof view === 'string') throw new Error('无法确认 Swipe 前的表格基底。');
   let baseData: Record<string, any> = {};
   if (view.mode !== 'empty') {
@@ -465,13 +493,13 @@ export async function registerNativeSwipeTableCandidate_ACU(
   if (!target || target.message !== intent.message) return 'unchanged';
   const { body, swipes } = target;
   const { isolationKey } = scope;
-  const view = resolveRollView(target.chat, index, isolationKey, swipes, intent.slot === 1 ? intent.previousBody : undefined);
+  const view = resolveRollView(target.chat, index, isolationKey, swipes, intent.slot === 1 ? intent.previousBody : undefined, intent.slot);
   if (typeof view === 'string') return view;
   const {
     previousArchive, archive, liveFingerprint, tag, activeBody, base, detached,
-    flightMode, liveHiddenRowIds,
+    flightMode, liveHiddenRowIds, unfilledPreviousBodies,
   } = view;
-  if (activeBody === body) return 'unsupported';
+  if (!unfilledPreviousBodies && activeBody === body) return 'unsupported';
 
   const assertBase = () => assertUnchanged(target, isolationKey, previousArchive, liveFingerprint, liveHiddenRowIds);
   let baseHiddenRowIds: string[] | undefined;
@@ -491,11 +519,20 @@ export async function registerNativeSwipeTableCandidate_ACU(
     baseHiddenRowIds = flightResolved.baseHiddenRowIds;
   }
 
-  const existingEntries: Candidate[] = archive?.entries ?? [{
-    body: activeBody,
-    frames: { [index]: tag },
-    ...(flightMode.enabled ? { hiddenRowIds: [...(liveHiddenRowIds ?? [])] } : {}),
-  }];
+  const existingEntries: Candidate[] = archive?.entries
+    ?? (unfilledPreviousBodies
+      ? unfilledPreviousBodies
+          .filter(prevBody => prevBody !== body && swipes.filter(item => item === prevBody).length === 1)
+          .map(prevBody => ({
+            body: prevBody,
+            frames: {},
+            ...(flightMode.enabled ? { hiddenRowIds: [...(liveHiddenRowIds ?? [])] } : {}),
+          }))
+      : [{
+          body: activeBody,
+          frames: { [index]: tag },
+          ...(flightMode.enabled ? { hiddenRowIds: [...(liveHiddenRowIds ?? [])] } : {}),
+        }]);
   const entries = existingEntries.filter(entry => entry.body !== body && swipes.includes(entry.body));
   const nextEntry: Candidate = {
     body,

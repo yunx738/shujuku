@@ -11,6 +11,7 @@ const m = vi.hoisted(() => ({
   generationEnded: undefined as undefined | ((messageId: any) => void),
   generationStopped: undefined as undefined | (() => void),
   messageSent: undefined as undefined | ((messageId: any) => Promise<void>),
+  messageUpdatedHandler: undefined as undefined | ((messageId: any) => void | Promise<void>),
   messageReceived: undefined as undefined | ((messageId?: any, type?: any) => void | Promise<boolean>),
   characterMessageRendered: undefined as undefined | ((messageId?: any, type?: any) => void),
   afterCommands: undefined as undefined | ((type: any, params: any, dryRun: any) => Promise<void>),
@@ -177,6 +178,7 @@ beforeAll(async () => {
     } else if (event === 'user_message_rendered') {
       try { await m.userMessageRendered?.(args[0]); } catch { /* 宿主吞监听器异常 */ }
     } else if (event === 'message_updated') {
+      await m.messageUpdatedHandler?.(args[0]);
       await m.messageUpdated(args[0]);
     } else if (event === 'generation_stopped') {
       m.generationStopped?.();
@@ -203,6 +205,7 @@ beforeAll(async () => {
     if (event === 'generation_started') m.generationStarted = callback;
     if (event === 'worldinfo_entries_loaded') m.worldbookLoaded = callback;
     if (event === 'message_sent') m.messageSent = callback;
+    if (event === 'message_updated') m.messageUpdatedHandler = callback;
     if (event === 'message_received') m.messageReceived = callback;
     if (event === 'character_message_rendered') m.characterMessageRendered = callback;
     if (event === 'generation_stopped') {
@@ -2081,6 +2084,199 @@ describe('向量模式宿主普通发送', () => {
     await waitTask;
   });
 
+});
+
+describe('SillyTavern-Auto-Rewrite 原生适配', () => {
+  const runtimeSymbol = Symbol.for('st.auto-rewrite.standalone');
+
+  afterEach(() => {
+    delete (globalThis as any)[runtimeSymbol];
+    delete m.api.extensionSettings;
+  });
+
+  it('开启自动重写时跳过初稿填表/优化/推演，并在 commitInplace 结算（含尾部回声 MESSAGE_SWIPED）后仅对重写稿填表一次', async () => {
+    vi.useFakeTimers();
+    (globalThis as any)[runtimeSymbol] = { disable: vi.fn() };
+    m.api.extensionSettings = {
+      rewrite_writer: {
+        auto: true,
+        feedbackLibraryVersion: 1,
+        feedbackEntries: [{ id: 'f1', name: '默认', content: '请重写', enabled: true, always: true }],
+      },
+    };
+    m.settings.worldSimulationPageEnabled = true;
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [
+      { is_user: false, is_system: false, mes: '开场白' },
+      { is_user: true, is_system: false, mes: '你好' },
+    ];
+
+    // 第一阶段：初稿生成完成，数据库应识别即将自动重写并跳过初稿填表
+    await m.generationStarted!('normal', {}, false);
+    m.api.chat.push({ is_user: false, is_system: false, mes: '初稿A', swipe_id: 0, swipes: ['初稿A'], extra: {} });
+    await m.generationEnded!(2);
+    await m.messageReceived!(2, 'normal');
+    await vi.runAllTimersAsync();
+
+    expect(m.autoUpdate).not.toHaveBeenCalled();
+    expect(m.handleNewMessage).not.toHaveBeenCalled();
+    expect(m.handleSimulationCompletion).not.toHaveBeenCalled();
+
+    // 第二阶段：Auto-Rewrite 原楼 prepareInplace -> swipe.to -> MESSAGE_RECEIVED('swipe')
+    const source = m.api.chat[2];
+    source.extra = { auto_rewrite_inplace: { id: 'rewrite-1', index: 2, swipeId: 0, swipeCount: 1 } };
+    source.swipe_id = 1;
+    await m.chatMutationHandlers.get('swiped')!(2);
+    await m.generationStarted!('swipe', {}, false);
+    source.swipes = ['初稿A', '重写稿B'];
+    source.mes = '重写稿B';
+    await m.generationEnded!(2);
+    await m.messageReceived!(2, 'swipe');
+    await vi.runAllTimersAsync();
+
+    // commitInplace 尚未结算前不提前登记或触发填表，避免对象覆盖与 AbortError 丢写入
+    expect(m.registerSwipe).not.toHaveBeenCalled();
+    expect(m.autoUpdate).not.toHaveBeenCalled();
+
+    // commitInplace 完成：移除事务标记、写入修订元数据、派发 MESSAGE_UPDATED 与上游回声 MESSAGE_SWIPED
+    m.cancelPendingAutoFill.mockClear();
+    source.extra = {
+      auto_rewrite_revision: {
+        id: 'rewrite-1',
+        originalSwipe: 0,
+        sourceSwipe: 0,
+        rewrittenSwipe: 1,
+        automatic: true,
+        inplace: true,
+        stopped: false,
+      },
+    };
+    await m.api.eventSource.emit('message_updated', 2);
+    await m.chatMutationHandlers.get('swiped')!(2);
+    await vi.runAllTimersAsync();
+
+    expect(m.cancelPendingAutoFill).not.toHaveBeenCalled();
+    expect(m.registerSwipe).toHaveBeenCalledTimes(1);
+    expect(m.registerSwipe.mock.calls[0][1]).toMatchObject({
+      index: 2,
+      slot: 1,
+      previousBody: '初稿A',
+    });
+    expect(m.autoUpdate).toHaveBeenCalledTimes(1);
+    expect(m.autoUpdate.mock.calls[0][1].isCurrentEvent()).toBe(true);
+    expect(m.autoUpdate.mock.calls[0][1]).toMatchObject({
+      eventType: 'MESSAGE_UPDATED',
+      messageId: 2,
+      nativeSwipe: expect.objectContaining({ index: 2, slot: 1, previousBody: '初稿A' }),
+    });
+    expect(m.handleNewMessage).toHaveBeenCalledTimes(1);
+    expect(m.handleSimulationCompletion).toHaveBeenCalledTimes(1);
+  });
+
+  it('回退非原楼重写（auto_rewrite_temporary -> collapse）忽略临时楼层并在折叠结算后触发填表', async () => {
+    vi.useFakeTimers();
+    (globalThis as any)[runtimeSymbol] = { disable: vi.fn() };
+    m.api.extensionSettings = { rewrite_writer: { auto: false } };
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [
+      { is_user: false, is_system: false, mes: '开场白' },
+      { is_user: true, is_system: false, mes: '继续' },
+      { is_user: false, is_system: false, mes: '初稿A', swipe_id: 0, swipes: ['初稿A'], extra: {} },
+    ];
+
+    // appendFeedback 推入临时修改意见用户楼并派发 MESSAGE_SENT
+    const tempFeedback = {
+      is_user: true,
+      is_system: false,
+      mes: '修改意见',
+      extra: { auto_rewrite_temporary: { id: 'rewrite-fb-1', sourceIndex: 2 } },
+    };
+    m.api.chat.push(tempFeedback);
+    await m.messageSent!(3);
+    expect(m.flushPlot).not.toHaveBeenCalled();
+
+    // 临时重写回复生成结束
+    await m.generationStarted!('normal', { automatic_trigger: true }, false);
+    m.api.chat.push({ is_user: false, is_system: false, mes: '重写稿B', extra: {} });
+    await m.generationEnded!(4);
+    await m.messageReceived!(4, 'normal');
+    await vi.runAllTimersAsync();
+    expect(m.autoUpdate).not.toHaveBeenCalled();
+
+    // collapse 将临时楼层折叠回原楼 index=2 并派发 MESSAGE_DELETED + MESSAGE_UPDATED
+    m.api.chat.splice(2, 3, {
+      is_user: false,
+      is_system: false,
+      mes: '重写稿B',
+      swipe_id: 1,
+      swipes: ['初稿A', '重写稿B'],
+      extra: {
+        auto_rewrite_revision: {
+          id: 'rewrite-fb-1',
+          originalSwipe: 0,
+          sourceSwipe: 0,
+          rewrittenSwipe: 1,
+          automatic: false,
+          inplace: false,
+          stopped: false,
+        },
+      },
+    });
+    await m.chatMutationHandlers.get('deleted')!(3);
+    await m.api.eventSource.emit('message_updated', 2);
+    await vi.runAllTimersAsync();
+
+    expect(m.registerSwipe).toHaveBeenCalledTimes(1);
+    expect(m.autoUpdate).toHaveBeenCalledTimes(1);
+    expect(m.autoUpdate.mock.calls[0][1]).toMatchObject({
+      eventType: 'MESSAGE_UPDATED',
+      messageId: 2,
+    });
+  });
+
+  it('手动停止保留的半截重写稿（stopped=true）仅完成候选回滚登记，不触发数据库填表', async () => {
+    vi.useFakeTimers();
+    (globalThis as any)[runtimeSymbol] = { disable: vi.fn() };
+    m.api.extensionSettings = { rewrite_writer: { auto: false } };
+    m.currentChatKey = 'chat-a';
+    const source: any = {
+      is_user: false,
+      is_system: false,
+      mes: '初稿A',
+      swipe_id: 1,
+      swipes: ['初稿A'],
+      extra: { auto_rewrite_inplace: { id: 'rewrite-stop-1', index: 1, swipeId: 0, swipeCount: 1 } },
+    };
+    m.api.chat = [
+      { is_user: true, is_system: false, mes: '开始' },
+      source,
+    ];
+
+    await m.chatMutationHandlers.get('swiped')!(1);
+    await m.generationStarted!('swipe', {}, false);
+    m.generationStopped!();
+
+    source.swipes = ['初稿A', '半截重写稿'];
+    source.mes = '半截重写稿';
+    source.swipe_id = 1;
+    source.extra = {
+      auto_rewrite_revision: {
+        id: 'rewrite-stop-1',
+        originalSwipe: 0,
+        sourceSwipe: 0,
+        rewrittenSwipe: 1,
+        automatic: false,
+        inplace: true,
+        stopped: true,
+      },
+    };
+    await m.api.eventSource.emit('message_updated', 1);
+    await vi.runAllTimersAsync();
+
+    expect(m.registerSwipe).toHaveBeenCalledTimes(1);
+    expect(m.autoUpdate).not.toHaveBeenCalled();
+    expect(m.handleNewMessage).not.toHaveBeenCalled();
+  });
 });
 
 describe('零层真实宿主发送接管', () => {

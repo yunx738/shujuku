@@ -41,10 +41,17 @@ import { beginHostGenerationUi_ACU, getSendTextareaValue_ACU, setSendTextareaVal
 import { cancelPendingContentOptimizationEvent_ACU, captureContentOptimizationEventScope_ACU, handleContentOptimizationEvent_ACU } from '../triggers/settings-ui-sync/settings-ui-connect';
 import { cancelPendingAutoFillEvent_ACU, captureAutoFillEventScope_ACU, triggerAutomaticUpdateIfNeeded_ACU } from '../triggers/settings-ui-sync/settings-ui-trigger';
 import {
-  captureNativeSwipeTableIntent_ACU, hasNativeSwipeCandidateChange_ACU, readNativeSwipeWorldbookProjection_ACU,
-  registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
+  captureNativeSwipeTableIntent_ACU, captureSettledSwipeTableIntent_ACU, hasNativeSwipeCandidateChange_ACU,
+  readNativeSwipeWorldbookProjection_ACU, registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
   type NativeSwipeTableIntent_ACU, type NativeSwipeTableResult_ACU,
 } from '../../service/table/native-swipe-table';
+import {
+  findActiveAutoRewriteJob_ACU,
+  hasExistingReplyTableOrSwipeState_ACU,
+  isAutoRewriteTemporaryMessage_ACU,
+  readAutoRewriteRevision_ACU,
+  willAutoRewriteFirstPass_ACU,
+} from '../../service/runtime/auto-rewrite-compat';
 import { projectTableWorldbookForRequest_ACU } from '../../service/worldbook/request-table-worldbook';
 import { abortActivePlotPlanning_ACU, runOptimizationLogicWithUI_ACU } from '../components/plot-planning-ui';
 import { beginPlotSendDisguise_ACU, isPendingDisguiseGenerationType_ACU, type PlotSendDisguiseHandle_ACU } from '../components/plot-pending-disguise';
@@ -216,10 +223,26 @@ export   function mainInitialize_ACU() {
         // 正文结束上下文可能先于停止信号被消费；独立保留本轮资格直到新正文或聊天重载。
         type AutoFillBodyGeneration = {
           seq: number;
+          type: unknown;
           stopped: boolean;
           isCurrentChat: () => boolean;
         };
         let autoFillBodyGeneration: AutoFillBodyGeneration | null = null;
+        type PendingAutoRewriteJob = {
+          id: string;
+          index: number;
+          chatKey: string;
+          isolationKey: string;
+          generationSeq?: number;
+          isCurrentChat: () => boolean;
+        };
+        let pendingAutoRewriteJob: PendingAutoRewriteJob | null = null;
+        let settledAutoRewriteSwipeGuard: {
+          revisionId: string;
+          index: number;
+          slot: number;
+          chatKey: string;
+        } | null = null;
         let nativeSwipeTableIntent: NativeSwipeTableIntent_ACU | null = null;
         type SwipeRegistration = {
           hasStoredBody(): boolean;
@@ -332,6 +355,8 @@ export   function mainInitialize_ACU() {
           bumpTableReplayGeneration_ACU();
           const chatEpoch = ++autoFillChatEpoch;
           autoFillBodyGeneration = null;
+          pendingAutoRewriteJob = null;
+          settledAutoRewriteSwipeGuard = null;
           nativeSwipeTableIntent = null;
           cancelSwipeRegistration();
           swipeWorldbookRequest = null;
@@ -622,6 +647,11 @@ export   function mainInitialize_ACU() {
         // [触发门控] 记录“用户真实发送”的消息ID，用于剧情推进触发判定
         if (SillyTavern_API_ACU.eventTypes.MESSAGE_SENT) {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.MESSAGE_SENT, async (messageId: any) => {
+            if (isAutoRewriteTemporaryMessage_ACU(SillyTavern_API_ACU.chat?.[Number(messageId)])) {
+              return;
+            }
+            pendingAutoRewriteJob = null;
+            settledAutoRewriteSwipeGuard = null;
             try {
               recordLastUserSend_ACU(messageId);
             } catch (e) {}
@@ -700,9 +730,27 @@ export   function mainInitialize_ACU() {
               }
               const context = recordGenerationContext_ACU(type, params, dryRun);
               autoFillStopCandidateSeq = context.seq;
+              if (!dryRun && !quietLike) {
+                const activeAutoRewrite = findActiveAutoRewriteJob_ACU(SillyTavern_API_ACU.chat);
+                if (activeAutoRewrite) {
+                  pendingAutoRewriteJob = {
+                    id: activeAutoRewrite.id,
+                    index: activeAutoRewrite.index,
+                    chatKey: currentChatFileIdentifier_ACU,
+                    isolationKey: getCurrentIsolationKey_ACU(),
+                    generationSeq: context.seq,
+                    isCurrentChat: captureAutoFillChatScope(),
+                  };
+                  settledAutoRewriteSwipeGuard = null;
+                } else if (!params?.automatic_trigger) {
+                  pendingAutoRewriteJob = null;
+                  settledAutoRewriteSwipeGuard = null;
+                }
+              }
               if (!dryRun && !quietLike && !params?.automatic_trigger) {
                 autoFillBodyGeneration = {
                   seq: context.seq,
+                  type,
                   stopped: false,
                   isCurrentChat: captureAutoFillChatScope(),
                 };
@@ -793,8 +841,16 @@ export   function mainInitialize_ACU() {
 
                 const simulationInternalInFlight = hasWorldSimulationInternalAiInflight_ACU();
                 const simulationContextBlocked = !!generationContext && (generationContext.dryRun || quietLike || automaticTrigger);
+                const simulationDeferredForRewrite = Boolean(findActiveAutoRewriteJob_ACU(chatAtCapture))
+                  || willAutoRewriteFirstPass_ACU({
+                    chat: chatAtCapture,
+                    messageId: eventMessageId,
+                    generationType: generationContext?.type,
+                    automaticTrigger,
+                    quietLike,
+                  });
                 // 仪表盘开关同时门控后台自动触发；缺失配置按关闭处理，不影响其他正文完成管线。
-                if (settings_ACU.worldSimulationPageEnabled === true && !simulationContextBlocked && !simulationInternalInFlight && eventMessageId !== undefined) {
+                if (settings_ACU.worldSimulationPageEnabled === true && !simulationContextBlocked && !simulationDeferredForRewrite && !simulationInternalInFlight && eventMessageId !== undefined) {
                   const simulationIntent = createWorldSimulationCompletionIntentForCurrentChat_ACU(
                     eventMessageId,
                     chatKey,
@@ -840,6 +896,27 @@ export   function mainInitialize_ACU() {
             const isAutoFillCurrent = captureAutoFillChatScope();
             const isAutoFillEpochCurrent = captureAutoFillEventScope_ACU();
             const bodyGeneration = autoFillBodyGeneration?.isCurrentChat() ? autoFillBodyGeneration : null;
+            const activeAutoRewrite = findActiveAutoRewriteJob_ACU(SillyTavern_API_ACU.chat);
+            if (activeAutoRewrite) {
+              pendingAutoRewriteJob = {
+                id: activeAutoRewrite.id,
+                index: activeAutoRewrite.index,
+                chatKey,
+                isolationKey,
+                generationSeq: bodyGeneration?.seq ?? pendingAutoRewriteJob?.generationSeq,
+                isCurrentChat: isAutoFillCurrent,
+              };
+              logAutoFillSkip_ACU('auto_rewrite_pending_settlement', {
+                eventType: evName, messageId, chatKey, isolationKey,
+              });
+              return undefined;
+            }
+            const deferFirstPassForRewrite = Boolean(bodyGeneration) && willAutoRewriteFirstPass_ACU({
+              chat: SillyTavern_API_ACU.chat,
+              messageId,
+              messageType,
+              generationType: bodyGeneration?.type,
+            });
             // 同一闭包也用于候选登记，停止、切卡或换楼后便不再适用。
             const isAutoFillEventCurrent = () => isAutoFillEpochCurrent() && bodyGeneration?.stopped !== true;
             let registration: SwipeRegistration | undefined;
@@ -894,6 +971,12 @@ export   function mainInitialize_ACU() {
                   logAutoFillSkip_ACU('initial_chat_message', { eventType: evName, messageId });
                   return;
                 }
+                if (deferFirstPassForRewrite) {
+                  logAutoFillSkip_ACU('auto_rewrite_first_pass_deferred', {
+                    eventType: evName, messageId, chatKey, isolationKey,
+                  });
+                  return;
+                }
                 if (isZeroLayerOwnedChat_ACU()) {
                   logAutoFillSkip_ACU('zero_layer_owned_chat', { eventType: evName, messageId });
                   return;
@@ -926,6 +1009,12 @@ export   function mainInitialize_ACU() {
                   logContentOptimizationSkip_ACU('initial_chat_message', { eventType: evName, messageId });
                   return;
                 }
+                if (deferFirstPassForRewrite) {
+                  logContentOptimizationSkip_ACU('auto_rewrite_first_pass_deferred', {
+                    eventType: evName, messageId, chatKey, isolationKey,
+                  });
+                  return;
+                }
                 if (isZeroLayerOwnedChat_ACU()) {
                   logContentOptimizationSkip_ACU('zero_layer_owned_chat', { eventType: evName, messageId });
                   return;
@@ -937,6 +1026,122 @@ export   function mainInitialize_ACU() {
             return immediateRegistration;
           });
         });
+
+        // SillyTavern-Auto-Rewrite 原楼/回退结算唤醒入口：commitInplace/collapse 完成对象替换与修订写入后，
+        // 在此统一登记候选并调度数据库自动填表、正文优化与格林推演，彻底避开 swipe 收尾期的并发覆盖。
+        if (SillyTavern_API_ACU.eventTypes.MESSAGE_UPDATED) {
+          const rewriteReceiver = new PassiveCompletionReceiver_ACU();
+          SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.MESSAGE_UPDATED, (rawMessageId: any) => {
+            const index = typeof rawMessageId === 'number' ? rawMessageId : Number(rawMessageId);
+            const chat = SillyTavern_API_ACU.chat;
+            if (!Array.isArray(chat) || !Number.isInteger(index) || index !== chat.length - 1) return;
+            if (findActiveAutoRewriteJob_ACU(chat)) return;
+            const revision = readAutoRewriteRevision_ACU(chat[index]);
+            if (!revision || !pendingAutoRewriteJob || pendingAutoRewriteJob.id !== revision.id
+              || pendingAutoRewriteJob.index !== index || !pendingAutoRewriteJob.isCurrentChat()) {
+              return;
+            }
+            const settledJob = pendingAutoRewriteJob;
+            pendingAutoRewriteJob = null;
+            const chatKey = currentChatFileIdentifier_ACU;
+            const isolationKey = getCurrentIsolationKey_ACU();
+            settledAutoRewriteSwipeGuard = {
+              revisionId: revision.id,
+              index,
+              slot: revision.rewrittenSwipe,
+              chatKey,
+            };
+            const isAutoFillCurrent = captureAutoFillChatScope();
+            const isAutoFillEpochCurrent = captureAutoFillEventScope_ACU();
+            const isOptimizationCurrent = captureContentOptimizationEventScope_ACU();
+            const chatAtCapture = chat;
+            const isCurrentEvent = () => isAutoFillEpochCurrent() && revision.stopped !== true;
+            rewriteReceiver.receive('MESSAGE_UPDATED', dispatch => {
+              dispatch('auto-fill', async () => {
+                if (settledAutoRewriteSwipeGuard?.revisionId === revision.id) {
+                  settledAutoRewriteSwipeGuard = null;
+                }
+                if (!isAutoFillCurrent() || !isAutoFillEpochCurrent()) return;
+                if (isZeroLayerOwnedChat_ACU()) {
+                  logAutoFillSkip_ACU('zero_layer_owned_chat', { eventType: 'MESSAGE_UPDATED', messageId: index });
+                  return;
+                }
+                const liveChat = SillyTavern_API_ACU.chat;
+                const settledSwipe = isTakeoverEnabled_ACU()
+                  ? captureSettledSwipeTableIntent_ACU(liveChat, index, revision.sourceSwipe)
+                  : null;
+                let registeredSwipe = false;
+                if (settledSwipe) {
+                  const isSwipeCurrent = () => isAutoFillCurrent() && isAutoFillEpochCurrent();
+                  registeredSwipe = await applySwipeTableView(
+                    async () => {
+                      const result = await registerNativeSwipeTableCandidate_ACU(
+                        { chatKey, isolationKey, isCurrent: isSwipeCurrent },
+                        settledSwipe,
+                      );
+                      if (result !== 'updated' && result !== 'registered') {
+                        logAutoFillSkip_ACU('message_evaluation_skipped', {
+                          eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey,
+                          stage: 'auto_rewrite_swipe_register', diagnosticCode: result,
+                        });
+                      }
+                      return result;
+                    },
+                    isSwipeCurrent,
+                  );
+                }
+                if (revision.stopped === true) {
+                  logAutoFillSkip_ACU('generation_stopped', { eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey });
+                  return;
+                }
+                if (!isAutoFillCurrent() || !isCurrentEvent()) return;
+                if (!registeredSwipe && hasExistingReplyTableOrSwipeState_ACU(SillyTavern_API_ACU.chat, index, isolationKey)) {
+                  return;
+                }
+                return triggerAutomaticUpdateIfNeeded_ACU(undefined, {
+                  eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey,
+                  isCurrentChat: isAutoFillCurrent,
+                  isCurrentEvent,
+                  ...(registeredSwipe && settledSwipe ? { nativeSwipe: settledSwipe } : {}),
+                });
+              });
+
+              if (revision.stopped === true) return;
+
+              const intent = {
+                eventMessageId: index,
+                eventMessageIdKind: 'index' as const,
+                chatKey,
+                isolationKey,
+                capturedAt: Date.now(),
+                capturedChatLength: chatAtCapture.length,
+                capturedAiFloorCount: chatAtCapture.filter((m: any) => m && !m.is_user && m?.extra?.type !== 'narrator').length,
+                generationSeq: settledJob.generationSeq ?? (generationGate_ACU.generationSeq > 0 ? generationGate_ACU.generationSeq : undefined),
+              };
+              dispatch('content-optimization', () => {
+                if (!isAutoFillCurrent() || !isOptimizationCurrent()) return;
+                if (isZeroLayerOwnedChat_ACU()) {
+                  logContentOptimizationSkip_ACU('zero_layer_owned_chat', { eventType: 'MESSAGE_UPDATED', messageId: index });
+                  return;
+                }
+                return handleContentOptimizationEvent_ACU('MESSAGE_UPDATED', intent);
+              });
+
+              if (settings_ACU.worldSimulationPageEnabled === true && !hasWorldSimulationInternalAiInflight_ACU()) {
+                const simulationIntent = createWorldSimulationCompletionIntentForCurrentChat_ACU(
+                  index,
+                  chatKey,
+                  isolationKey,
+                  settledJob.generationSeq,
+                );
+                dispatch('simulation', () => {
+                  if (!isAutoFillCurrent() || settings_ACU.worldSimulationPageEnabled !== true) return;
+                  return getWorldSimulationRuntime_ACU().handleAssistantCompletion(simulationIntent);
+                });
+              }
+            });
+          });
+        }
 
         // 向量模式沿宿主普通发送；剧情模式保留既有伪装与续发链路。
         if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
@@ -1306,6 +1511,28 @@ export   function mainInitialize_ACU() {
         chatModificationEvents.forEach(evName => {
             if (SillyTavern_API_ACU.eventTypes[evName as keyof typeof SillyTavern_API_ACU.eventTypes]) {
                 SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes[evName as keyof typeof SillyTavern_API_ACU.eventTypes], async (data: any) => {
+                    if (evName === 'MESSAGE_SWIPED' && settledAutoRewriteSwipeGuard) {
+                        const chat = SillyTavern_API_ACU.chat;
+                        const swipedIndex = typeof data === 'number' ? data : Number(data);
+                        const msg = Array.isArray(chat) && Number.isInteger(swipedIndex) ? chat[swipedIndex] : undefined;
+                        const rev = readAutoRewriteRevision_ACU(msg);
+                        const currentSlot = typeof msg?.swipe_id === 'number' ? msg.swipe_id : 0;
+                        const isSettlementEcho = swipedIndex === settledAutoRewriteSwipeGuard.index
+                          && settledAutoRewriteSwipeGuard.chatKey === currentChatFileIdentifier_ACU
+                          && rev?.id === settledAutoRewriteSwipeGuard.revisionId
+                          && currentSlot === settledAutoRewriteSwipeGuard.slot;
+                        settledAutoRewriteSwipeGuard = null;
+                        if (isSettlementEcho) {
+                            logDebug_ACU('ACU MESSAGE_SWIPED: ignored Auto-Rewrite settlement echo swipe.');
+                            return;
+                        }
+                    }
+                    if (evName === 'MESSAGE_DELETED' && pendingAutoRewriteJob) {
+                        const chat = SillyTavern_API_ACU.chat;
+                        if (!Array.isArray(chat) || chat.length <= pendingAutoRewriteJob.index) {
+                            pendingAutoRewriteJob = null;
+                        }
+                    }
                     if (pendingSwipeRegistration) await pendingSwipeRegistration.complete();
                     // 楼层删除或切换版本使旧任务的楼层锚点失效；不清除当前生成资格。
                     cancelPendingContentOptimizationEvent_ACU();

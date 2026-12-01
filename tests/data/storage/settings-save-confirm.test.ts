@@ -155,5 +155,39 @@ describe('settings-save-confirm', () => {
     const c = noteSettingsWrite_ACU({ direct: false, resave: vi.fn() });
     expect(listener.mock.calls.map(call => call[0])).toEqual([a, b, c]);
   });
+
+  it('页面处于后台隐藏态时推迟超时告警，切回前台后正常确认而不闪报未落盘', () => {
+    const visibilityHandlers: Array<() => void> = [];
+    const doc = {
+      hidden: true,
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        if (event === 'visibilitychange') visibilityHandlers.push(cb);
+      }),
+      removeEventListener: vi.fn(),
+    };
+    mockTopLevelWindow.document = doc;
+    try {
+      const resave = vi.fn();
+      const states: string[] = [];
+      subscribeSettingsPersistence_ACU(state => states.push(state));
+      noteSettingsWrite_ACU({ direct: false, resave, startedAt: Date.now() });
+
+      vi.advanceTimersByTime(HOST_SETTINGS_DEBOUNCE_MS_ACU + SETTINGS_CONFIRM_GRACE_MS_ACU + 5_000);
+      expect(getSettingsPersistenceState_ACU()).toBe('pending');
+      expect(states).toEqual(['pending']);
+
+      doc.hidden = false;
+      for (const cb of visibilityHandlers) cb();
+      expect(resave).toHaveBeenCalledTimes(1);
+      expect(getSettingsPersistenceState_ACU()).toBe('pending');
+
+      vi.advanceTimersByTime(50);
+      emitSettingsUpdated();
+      expect(getSettingsPersistenceState_ACU()).toBe('confirmed');
+      expect(states).toEqual(['pending', 'confirmed']);
+    } finally {
+      delete mockTopLevelWindow.document;
+    }
+  });
 });
 

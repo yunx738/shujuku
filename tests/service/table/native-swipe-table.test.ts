@@ -51,7 +51,7 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
 }));
 
 import {
-  captureNativeSwipeTableIntent_ACU, hasNativeSwipeCandidateChange_ACU,
+  captureNativeSwipeTableIntent_ACU, captureSettledSwipeTableIntent_ACU, hasNativeSwipeCandidateChange_ACU,
   readDeletedReplyRollback_ACU, readNativeSwipeWorldbookData_ACU, readNativeSwipeWorldbookProjection_ACU,
   refillNativeSwipeTableCandidate_ACU,
   registerNativeSwipeTableCandidate_ACU, restoreNativeSwipeTableCandidate_ACU,
@@ -477,5 +477,39 @@ describe('原生末楼 Swipe 表格视图', () => {
     const rollback = readDeletedReplyRollback_ACU(mocks.chat, removedAligned, 'chat', '');
     expect(rollback?.tailTag).toBeNull();
     expect(rollback?.isCurrent()).toBe(true);
+  });
+
+  it('末楼已有多个未写表候选时，新候选仍可正常投影世界书、登记并填表，且切回旧候选会回滚', async () => {
+    delete mocks.chat[2][tableField];
+    mocks.chat[2].swipes = ['初稿A', '初稿B'];
+    select(1);
+
+    // 世界书投影阶段（新槽尚未落入正文）
+    mocks.chat[2].swipe_id = 2;
+    const preIntent = captureNativeSwipeTableIntent_ACU(mocks.chat, 2)!;
+    expect(preIntent.slot).toBe(2);
+    const baseline = { sheet_a: { content: [['row_id', '名称'], ['1', '基线']] } };
+    mocks.replay.mockResolvedValueOnce({ baseKind: 'full_checkpoint', data: baseline });
+    await expect(readNativeSwipeWorldbookData_ACU(preIntent, 'chat', '', vi.fn())).resolves.toBe(baseline);
+
+    // 类似 Auto-Rewrite 结算后：第 3 个槽位已落入正文，按 settled 意图登记并填表
+    mocks.chat[2].swipes.push('重写稿C');
+    select(2);
+    const settledIntent = captureSettledSwipeTableIntent_ACU(mocks.chat, 2, 0)!;
+    expect(settledIntent).toMatchObject({ index: 2, slot: 2, previousBody: '初稿A' });
+    expect(await registerNativeSwipeTableCandidate_ACU(scope, settledIntent)).toBe('registered');
+    expect(await refillNativeSwipeTableCandidate_ACU(scope, settledIntent, async ({ chat }) => {
+      chat[2][tableField] = { '': tag('C') };
+      return true;
+    })).toBe('updated');
+    expect(mocks.chat[2][tableField]['']).toEqual(tag('C'));
+
+    // 切回任一未填表的旧原稿时，回滚为空帧
+    select(0);
+    expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+    expect(mocks.chat[2][tableField]['']).toBeUndefined();
+    select(2);
+    expect(await restoreNativeSwipeTableCandidate_ACU(scope, 2)).toBe('updated');
+    expect(mocks.chat[2][tableField]['']).toEqual(tag('C'));
   });
 });

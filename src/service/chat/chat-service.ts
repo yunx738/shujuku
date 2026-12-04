@@ -2480,7 +2480,10 @@ function resolveManualRefillReplayAnchor_ACU(chat: any[], isolationKey: string, 
     const firstTargetAiIndex = [...new Set(targetMessageIndices)]
         .filter((index): index is number => Number.isInteger(index) && index >= 0 && index < chat.length && !chat[index]?.is_user)
         .sort((left, right) => left - right)[0] ?? -1;
-    return { fullCheckpointIndices, fallbackRootIndex: earliestV2FrameIndex >= 0 ? earliestV2FrameIndex : firstTargetAiIndex };
+    const fallbackRootIndex = earliestV2FrameIndex >= 0 && firstTargetAiIndex >= 0
+        ? Math.min(earliestV2FrameIndex, firstTargetAiIndex)
+        : (earliestV2FrameIndex >= 0 ? earliestV2FrameIndex : firstTargetAiIndex);
+    return { fullCheckpointIndices, fallbackRootIndex };
 }
 
 function findManualRefillSheetBaselineTargetIndex_ACU(chat: any[], isolationKey: string, targetMessageIndices: number[], requestedTargetMessageIndex?: number): number {

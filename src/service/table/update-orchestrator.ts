@@ -3861,7 +3861,7 @@ export async function executeCardUpdateCore_ACU(
                             success: true,
                             value: { success: true, modifiedKeys: parsedKeys },
                             tableData: workingTableData as any,
-                            persist: { targetSheetKeys: [], updateGroupKeys: [], trackingSheetKeys: [], trackAsUpdate: false, operations: [], revisionWriteSet },
+                            persist: { skipChatSave: true, targetSheetKeys: [], updateGroupKeys: [], trackingSheetKeys: [], trackAsUpdate: false, operations: [], revisionWriteSet },
                         };
                     }
 
@@ -3879,6 +3879,24 @@ export async function executeCardUpdateCore_ACU(
                         })
                         : fillAttemptKeys;
                     const operations = buildSheetReplaceOperationsFromData_ACU(workingTableData, keysToActuallySave, 'system');
+                    const hasMetadataOnlyFillEvent = Array.isArray(updateGroupKeysToUse) && updateGroupKeysToUse.length > 0;
+                    if (!isFirstTimeInit && operations.length === 0 && !hasMetadataOnlyFillEvent) {
+                        logDebug_ACU("No tables were modified by AI and no metadata-only fill event needs persistence; skipping V2 chat persistence.");
+                        return {
+                            success: true,
+                            value: { success: true, modifiedKeys: parsedKeys },
+                            tableData: workingTableData as any,
+                            persist: {
+                                skipChatSave: true,
+                                targetSheetKeys: [],
+                                updateGroupKeys: [],
+                                trackingSheetKeys: [],
+                                trackAsUpdate: false,
+                                operations: [],
+                                revisionWriteSet,
+                            },
+                        };
+                    }
 
                     return {
                         success: true,

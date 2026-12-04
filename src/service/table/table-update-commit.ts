@@ -42,6 +42,8 @@ export interface TableUpdateCommitPersistOverride_ACU {
   manualRefillSessionV1?: ManualRefillSessionStateV1_ACU | null;
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
   strictSave?: boolean;
+  /** apply 判定本轮无实际变更且无需写元数据事件时，跳过本次聊天持久化（不触发 runtime-only pending）。 */
+  skipChatSave?: boolean;
 }
 
 export type TableUpdateCommitErrorCategory_ACU = 'model' | 'infrastructure' | 'precondition';
@@ -359,7 +361,7 @@ export async function runTableUpdateCommit_ACU<T>(
           if (staged && typeof staged.rollback === 'function') {
             rollbackBeforePersist = staged.rollback;
           }
-          if (!options.skipChatSave) {
+          if (!options.skipChatSave && !persistOptions.skipChatSave) {
             assertExpectedCommitScope_ACU(options, '持久化前');
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
             const saveResult = await persistTablesToChatMessage_ACU({
@@ -400,8 +402,10 @@ export async function runTableUpdateCommit_ACU<T>(
                 classifyPersistRejection_ACU(saveResult.error),
               );
             }
-          } else if (!options.chatView) {
+          } else if (options.skipChatSave && !options.chatView) {
             markRuntimeOnlyPendingAfterSkipChatSave_ACU(options, revisionWriteSet, applied.tableData);
+          } else if (persistOptions.skipChatSave) {
+            saved = false;
           }
 
           if (!options.chatView) _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));

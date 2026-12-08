@@ -39,7 +39,7 @@ const m = vi.hoisted(() => ({
   strategy1: vi.fn(), strategy2: vi.fn(), shouldProcessPlot: vi.fn(), evaluatePlot: vi.fn(), clearUserSendIntent: vi.fn(),
   flushPlot: vi.fn(), saveChat: vi.fn(),
   persistedChat: [] as any[],
-  ensureSeed: vi.fn(), processingPlot: false,
+  ensureSeed: vi.fn(), processingPlot: false, isAutoUpdatingCard: false, autoFillSchedulingPendingCount: 0,
   hostEmit: vi.fn(), messageUpdated: vi.fn(),
   publicCompletionObserver: vi.fn(),
   getInput: vi.fn(), setInput: vi.fn(),
@@ -112,7 +112,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   hasActiveContentGeneration_ACU: () => m.gate.activeGenerations.some(context => !context.dryRun
     && context.type !== 'quiet' && !context.params?.quiet_prompt?.trim()
     && !context.params?.automatic_trigger),
-  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, clearUserSendIntent_ACU: (...args: any[]) => m.clearUserSendIntent(...args), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => m.evaluatePlot(...args), shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
+  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, get isAutoUpdatingCard_ACU() { return m.isAutoUpdatingCard; }, get autoFillSchedulingPendingCount_ACU() { return m.autoFillSchedulingPendingCount; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, clearUserSendIntent_ACU: (...args: any[]) => m.clearUserSendIntent(...args), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => m.evaluatePlot(...args), shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
   _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, acquirePlotProcessing_ACU: vi.fn(() => null), releasePlotProcessing_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal, _set_tempPlotToSave_ACU: m.clearPendingPlot,
 }));
 vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: vi.fn(), loadSettings_ACU: vi.fn() }));
@@ -266,6 +266,8 @@ beforeEach(() => {
   delete document.body.dataset.generating;
   document.querySelector<HTMLElement>('#mes_stop')!.style.display = 'none';
   m.processingPlot = false;
+  m.isAutoUpdatingCard = false;
+  m.autoFillSchedulingPendingCount = 0;
   m.vectorPlan = null;
   m.skipIntercept.mockReturnValue(false);
   m.ensureSeed.mockResolvedValue(false);
@@ -2614,6 +2616,83 @@ describe('SillyTavern-Auto-Rewrite 原生适配', () => {
     expect(m.registerSwipe).toHaveBeenCalledTimes(1);
     expect(m.autoUpdate).not.toHaveBeenCalled();
     expect(m.handleNewMessage).not.toHaveBeenCalled();
+  });
+
+  it('结算尾部回声 MESSAGE_SWIPED 在自动填表已启动后才到达时，仍被忽略且不作废在途填表作用域', async () => {
+    vi.useFakeTimers();
+    (globalThis as any)[runtimeSymbol] = { disable: vi.fn() };
+    m.api.extensionSettings = { rewrite_writer: { auto: false } };
+    m.currentChatKey = 'chat-a';
+    const source: any = {
+      is_user: false,
+      is_system: false,
+      mes: '初稿A',
+      swipe_id: 1,
+      swipes: ['初稿A'],
+      extra: { auto_rewrite_inplace: { id: 'rewrite-late-echo-1', index: 1, swipeId: 0, swipeCount: 1 } },
+    };
+    m.api.chat = [
+      { is_user: true, is_system: false, mes: '开始' },
+      source,
+    ];
+
+    let releaseFill!: () => void;
+    m.autoUpdate.mockImplementationOnce(() => new Promise<void>(resolve => { releaseFill = resolve; }));
+
+    await m.chatMutationHandlers.get('swiped')!(1);
+    await m.generationStarted!('swipe', {}, false);
+    await m.messageReceived!(1, 'swipe');
+
+    source.swipes = ['初稿A', '重写稿B'];
+    source.mes = '重写稿B';
+    source.swipe_id = 1;
+    source.extra = {
+      auto_rewrite_revision: {
+        id: 'rewrite-late-echo-1',
+        originalSwipe: 0,
+        sourceSwipe: 0,
+        rewrittenSwipe: 1,
+        automatic: false,
+        inplace: true,
+        stopped: false,
+      },
+    };
+
+    // 先派发 MESSAGE_UPDATED 并推进定时/微任务，让 auto-fill 进入在途状态
+    await m.api.eventSource.emit('message_updated', 1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(m.autoUpdate).toHaveBeenCalledTimes(1);
+    const isCurrentEvent = m.autoUpdate.mock.calls[0][1].isCurrentEvent as () => boolean;
+    expect(isCurrentEvent()).toBe(true);
+
+    // 尾部回声 MESSAGE_SWIPED 迟到，不应触发 cancelPendingAutoFillEvent_ACU
+    await m.chatMutationHandlers.get('swiped')!(1);
+    expect(isCurrentEvent()).toBe(true);
+
+    releaseFill();
+    await vi.runAllTimersAsync();
+  });
+
+  it('自动填表在途期间收到被动 MESSAGE_UPDATED 时，不触发 Swipe 归档同步改写', async () => {
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [
+      { is_user: true, is_system: false, mes: '开始' },
+      { is_user: false, is_system: false, mes: '正文B', swipe_id: 1, swipes: ['初稿A', '正文B'] },
+    ];
+    m.syncSwipeBody.mockClear();
+
+    m.isAutoUpdatingCard = true;
+    await m.api.eventSource.emit('message_updated', 1);
+    expect(m.syncSwipeBody).not.toHaveBeenCalled();
+
+    m.isAutoUpdatingCard = false;
+    m.autoFillSchedulingPendingCount = 1;
+    await m.api.eventSource.emit('message_updated', 1);
+    expect(m.syncSwipeBody).not.toHaveBeenCalled();
+
+    m.autoFillSchedulingPendingCount = 0;
+    await m.api.eventSource.emit('message_updated', 1);
+    expect(m.syncSwipeBody).toHaveBeenCalledTimes(1);
   });
 });
 

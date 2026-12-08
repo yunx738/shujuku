@@ -15,7 +15,7 @@ import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings
 import { formatHostCapabilities_ACU, getLastHostCapabilities_ACU } from '../../shared/host-compat/tavern-helper-compat';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU, type ACUMessage } from '../../shared/host-api';
-import { consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, hasActiveContentGeneration_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
+import { autoFillSchedulingPendingCount_ACU, consumeGenerationContextForEnded_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, discardGenerationContextBySeq_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, hasActiveContentGeneration_ACU, clearUserSendIntent_ACU, markUserSendIntent_ACU, isAutoUpdatingCard_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, loopState_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, evaluatePlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, type GenerationContext_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_lastTotalAiMessages_ACU, _set_tempPlotToSave_ACU, _set_wasStoppedByUser_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -1065,52 +1065,55 @@ export   function mainInitialize_ACU() {
             const isCurrentEvent = () => isAutoFillEpochCurrent() && revision.stopped !== true;
             rewriteReceiver.receive('MESSAGE_UPDATED', dispatch => {
               dispatch('auto-fill', async () => {
-                if (settledAutoRewriteSwipeGuard?.revisionId === revision.id) {
-                  settledAutoRewriteSwipeGuard = null;
+                try {
+                  if (!isAutoFillCurrent() || !isAutoFillEpochCurrent()) return;
+                  if (isZeroLayerOwnedChat_ACU()) {
+                    logAutoFillSkip_ACU('zero_layer_owned_chat', { eventType: 'MESSAGE_UPDATED', messageId: index });
+                    return;
+                  }
+                  const liveChat = SillyTavern_API_ACU.chat;
+                  const settledSwipe = isTakeoverEnabled_ACU()
+                    ? captureSettledSwipeTableIntent_ACU(liveChat, index, revision.sourceSwipe)
+                    : null;
+                  let registeredSwipe = false;
+                  if (settledSwipe) {
+                    const isSwipeCurrent = () => isAutoFillCurrent() && isAutoFillEpochCurrent();
+                    registeredSwipe = await applySwipeTableView(
+                      async () => {
+                        const result = await registerNativeSwipeTableCandidate_ACU(
+                          { chatKey, isolationKey, isCurrent: isSwipeCurrent },
+                          settledSwipe,
+                        );
+                        if (result !== 'updated' && result !== 'registered') {
+                          logAutoFillSkip_ACU('message_evaluation_skipped', {
+                            eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey,
+                            stage: 'auto_rewrite_swipe_register', diagnosticCode: result,
+                          });
+                        }
+                        return result;
+                      },
+                      isSwipeCurrent,
+                    );
+                  }
+                  if (revision.stopped === true) {
+                    logAutoFillSkip_ACU('generation_stopped', { eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey });
+                    return;
+                  }
+                  if (!isAutoFillCurrent() || !isCurrentEvent()) return;
+                  if (!registeredSwipe && hasExistingReplyTableOrSwipeState_ACU(SillyTavern_API_ACU.chat, index, isolationKey)) {
+                    return;
+                  }
+                  return await triggerAutomaticUpdateIfNeeded_ACU(undefined, {
+                    eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey,
+                    isCurrentChat: isAutoFillCurrent,
+                    isCurrentEvent,
+                    ...(registeredSwipe && settledSwipe ? { nativeSwipe: settledSwipe } : {}),
+                  });
+                } finally {
+                  if (settledAutoRewriteSwipeGuard?.revisionId === revision.id) {
+                    settledAutoRewriteSwipeGuard = null;
+                  }
                 }
-                if (!isAutoFillCurrent() || !isAutoFillEpochCurrent()) return;
-                if (isZeroLayerOwnedChat_ACU()) {
-                  logAutoFillSkip_ACU('zero_layer_owned_chat', { eventType: 'MESSAGE_UPDATED', messageId: index });
-                  return;
-                }
-                const liveChat = SillyTavern_API_ACU.chat;
-                const settledSwipe = isTakeoverEnabled_ACU()
-                  ? captureSettledSwipeTableIntent_ACU(liveChat, index, revision.sourceSwipe)
-                  : null;
-                let registeredSwipe = false;
-                if (settledSwipe) {
-                  const isSwipeCurrent = () => isAutoFillCurrent() && isAutoFillEpochCurrent();
-                  registeredSwipe = await applySwipeTableView(
-                    async () => {
-                      const result = await registerNativeSwipeTableCandidate_ACU(
-                        { chatKey, isolationKey, isCurrent: isSwipeCurrent },
-                        settledSwipe,
-                      );
-                      if (result !== 'updated' && result !== 'registered') {
-                        logAutoFillSkip_ACU('message_evaluation_skipped', {
-                          eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey,
-                          stage: 'auto_rewrite_swipe_register', diagnosticCode: result,
-                        });
-                      }
-                      return result;
-                    },
-                    isSwipeCurrent,
-                  );
-                }
-                if (revision.stopped === true) {
-                  logAutoFillSkip_ACU('generation_stopped', { eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey });
-                  return;
-                }
-                if (!isAutoFillCurrent() || !isCurrentEvent()) return;
-                if (!registeredSwipe && hasExistingReplyTableOrSwipeState_ACU(SillyTavern_API_ACU.chat, index, isolationKey)) {
-                  return;
-                }
-                return triggerAutomaticUpdateIfNeeded_ACU(undefined, {
-                  eventType: 'MESSAGE_UPDATED', messageId: index, chatKey, isolationKey,
-                  isCurrentChat: isAutoFillCurrent,
-                  isCurrentEvent,
-                  ...(registeredSwipe && settledSwipe ? { nativeSwipe: settledSwipe } : {}),
-                });
               });
 
               if (revision.stopped === true) return;
@@ -1619,7 +1622,15 @@ export   function mainInitialize_ACU() {
                 if (trigger === 'explicit_edit' && pendingSwipeRegistration) {
                     await pendingSwipeRegistration.complete();
                 }
-                if (trigger === 'passive_update' && (nativeSwipeTableIntent || pendingSwipeRegistration || pendingAutoRewriteJob || settledAutoRewriteSwipeGuard || hasActiveContentGeneration_ACU())) {
+                if (trigger === 'passive_update' && (
+                    nativeSwipeTableIntent
+                    || pendingSwipeRegistration
+                    || pendingAutoRewriteJob
+                    || settledAutoRewriteSwipeGuard
+                    || isAutoUpdatingCard_ACU
+                    || autoFillSchedulingPendingCount_ACU > 0
+                    || hasActiveContentGeneration_ACU()
+                )) {
                     return;
                 }
                 if (!isTakeoverEnabled_ACU() || isZeroLayerOwnedChat_ACU()) return;

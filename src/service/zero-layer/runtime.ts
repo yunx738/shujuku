@@ -1,13 +1,8 @@
 import { invokeZeroLayerHostGeneration_ACU, requireZeroLayerHostGeneration_ACU } from '../../data/gateways/zero-layer-generation-gateway';
-import {
-  assertResolvedPresetDirectTransport_ACU,
-  callAIWithResolvedPreset_ACU,
-  getApiConfigByPreset_ACU,
-  requireResolvedApiPreset_ACU,
-} from '../ai/api-call';
 import type { ContinuationLogicalRef_ACU, TurnAttemptIdentity_ACU } from '../continuation/model';
-import { installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
-import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU } from './model';
+import { forwardZeroLayerHostRequest_ACU, installZeroLayerRequestForwarder_ACU } from './host-request-forwarder';
+import { ZeroLayerError_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerEnvelope_ACU,
+  type ZeroLayerDbAssistOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
 import { ZeroLayerSession_ACU, type ZeroLayerResponseSettlement_ACU, type ZeroLayerPreparedInvocation_ACU } from './session';
 import { ZeroLayerStore_ACU } from './store';
 import { carryForwardZeroLayerTableSettlement_ACU, computeAnchoredTableBackfill_ACU, createZeroLayerTableSettlement_ACU } from './table-settlement';
@@ -17,6 +12,9 @@ import type { ZeroLayerBranchCommand_ACU } from './branch-command';
 import { captureZeroLayerCarrier_ACU, assertZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
 import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
+import { logWarn_ACU } from '../../shared/utils';
+
+export type { ZeroLayerDbAssistOptions_ACU, ZeroLayerTurnPrompt_ACU } from './model';
 
 export interface ZeroLayerConcurrentSubmitOptions_ACU {
   readonly markerId?: string;
@@ -24,6 +22,8 @@ export interface ZeroLayerConcurrentSubmitOptions_ACU {
   readonly skipTableBackfill?: boolean;
   readonly signal?: AbortSignal;
   readonly onPreview?: (text: string) => void;
+  readonly dbAssist?: ZeroLayerDbAssistOptions_ACU;
+  readonly turnPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
 }
 
 export interface ZeroLayerConcurrentTaskSnapshot_ACU {
@@ -139,9 +139,15 @@ export class ZeroLayerRuntime_ACU {
   async submit(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
     continuationIdentity?: TurnAttemptIdentity_ACU,
     beforeSend?: (ref: ContinuationLogicalRef_ACU) => Promise<void>,
+    options?: ZeroLayerConcurrentSubmitOptions_ACU,
   ): Promise<ZeroLayerEnvelope_ACU> {
-    return this.submitPrepared(() => this.session.prepare(input,
-      [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])], continuationIdentity), beforeSend);
+    return this.submitPrepared(
+      () => this.session.prepare(input,
+        [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])],
+        continuationIdentity, options),
+      beforeSend,
+      options,
+    );
   }
 
   /** 仅恢复未发送正文且剧情候选已确认的回合；不重新调用剧情 API。 */
@@ -154,17 +160,29 @@ export class ZeroLayerRuntime_ACU {
   private async submitPrepared(
     prepare: () => Promise<ZeroLayerPreparedInvocation_ACU>,
     beforeSend?: (ref: ContinuationLogicalRef_ACU) => Promise<void>,
+    options?: ZeroLayerConcurrentSubmitOptions_ACU,
   ): Promise<ZeroLayerEnvelope_ACU> {
     if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
     if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
     requireZeroLayerHostGeneration_ACU();
     const published = await this.runExclusive(async () => {
       const prepared = await prepare();
+      const systemPrompts = prepared.systemPrompts?.length
+        ? prepared.systemPrompts
+        : options?.turnPrompts?.filter(item => item.position === 'system');
       let hostError: unknown;
       try {
         await beforeSend?.(prepared.logicalRef);
         await this.session.refreshPrepared(prepared.logicalRef);
-        await invokeZeroLayerHostGeneration_ACU(prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText);
+        if (systemPrompts?.length) {
+          await invokeZeroLayerHostGeneration_ACU(
+            prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText, systemPrompts,
+          );
+        } else {
+          await invokeZeroLayerHostGeneration_ACU(
+            prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText,
+          );
+        }
       }
       catch (error) { hostError = error; }
       return await this.session.finish(hostError);
@@ -217,42 +235,42 @@ export class ZeroLayerRuntime_ACU {
       // Stage 1 (<150ms): 排队捕获酒馆已装配好的 messages + parameters 后立刻放锁
       const captureBundle = await this.runExclusiveQueued(async () => {
         if (controller.signal.aborted) throw new ZeroLayerError_ACU('scope-changed', '并发生成已在捕获前中止。');
-        const inv = await this.session.beginConcurrentCapture(input);
+        const inv = await this.session.beginConcurrentCapture(input, options);
         task.sessionId = inv.sessionId;
         task.branchId = inv.branchId;
         task.updatedAt = Date.now();
+        const systemPrompts = inv.systemPrompts?.length
+          ? inv.systemPrompts
+          : options.turnPrompts?.filter(item => item.position === 'system');
         let hostError: unknown;
         try {
-          await invokeZeroLayerHostGeneration_ACU(inv.quietPrompt, inv.signal, inv.worldInfoScanText);
+          if (systemPrompts?.length) {
+            await invokeZeroLayerHostGeneration_ACU(
+              inv.quietPrompt, inv.signal, inv.worldInfoScanText, systemPrompts,
+            );
+          } else {
+            await invokeZeroLayerHostGeneration_ACU(inv.quietPrompt, inv.signal, inv.worldInfoScanText);
+          }
         } catch (error) {
           hostError = error;
         }
         const captured = this.session.finishConcurrentCapture(hostError);
-        const resolved = getApiConfigByPreset_ACU(captured.presetName);
-        requireResolvedApiPreset_ACU(captured.presetName, resolved);
-        const frozenPreset = { ...resolved, apiConfig: structuredClone(resolved.apiConfig) };
-        assertResolvedPresetDirectTransport_ACU(frozenPreset);
         return {
           captured,
-          preset: frozenPreset,
           sessionId: inv.sessionId,
           branchId: inv.branchId,
         };
       });
 
-      // Stage 2 (完全无锁，支持真正多任务并发请求大模型！)
+      // Stage 2 (完全无锁，复用酒馆主 API 原样转发函数，支持真正多任务并发请求！)
       task.status = 'generating';
       task.updatedAt = Date.now();
-      const body = await callAIWithResolvedPreset_ACU(
-        captureBundle.captured.messages,
-        captureBundle.preset,
-        controller.signal,
-        undefined,
+      const body = await forwardZeroLayerHostRequest_ACU(
+        captureBundle.captured,
         {
-          generationParameters: captureBundle.captured.parameters,
-          streaming: captureBundle.captured.streaming,
-          requireDirectTransport: true,
-          onTextPreview: text => {
+          signal: controller.signal,
+          onPreview: text => {
+            if (controller.signal.aborted) return;
             task.previewLength = text.length;
             task.updatedAt = Date.now();
             try { options.onPreview?.(text); } catch { /* ignore */ }
@@ -365,24 +383,23 @@ export class ZeroLayerRuntime_ACU {
   }
 
   /** 按 FIFO 排队执行常规 submit，避免调用方并发提交直接撞上 pending-turn 报错。 */
-  async submitQueued(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][]): Promise<ZeroLayerEnvelope_ACU> {
+  async submitQueued(
+    input: string,
+    requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
+    options?: ZeroLayerConcurrentSubmitOptions_ACU,
+  ): Promise<ZeroLayerEnvelope_ACU> {
     if (!this.uninstall) throw new ZeroLayerError_ACU('mode-disabled', '零层请求拦截器尚未安装。');
     if (!this.settlement) throw new ZeroLayerError_ACU('effects-pending', '零层结算链尚未接通，禁止发送正文请求。');
     requireZeroLayerHostGeneration_ACU();
-    const published = await this.runExclusiveQueued(async () => {
-      const prepared = await this.session.prepare(input,
-        [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'simulation'])]);
-      let hostError: unknown;
-      try {
-        await this.session.refreshPrepared(prepared.logicalRef);
-        await invokeZeroLayerHostGeneration_ACU(prepared.quietPrompt, prepared.signal, prepared.worldInfoScanText);
-      } catch (error) {
-        hostError = error;
+    const run = async (): Promise<ZeroLayerEnvelope_ACU> => {
+      while (this.submitting && this.operationSettled) {
+        await this.operationSettled;
       }
-      return await this.session.finish(hostError);
-    });
-    this.scheduleTableBackfill();
-    return published;
+      return this.submit(input, requiredEffects, undefined, undefined, options);
+    };
+    const next = this.exclusiveQueueTail.then(run, run);
+    this.exclusiveQueueTail = next.then(() => {}, () => {});
+    return next;
   }
 
   listConcurrentTasks(): ZeroLayerConcurrentTaskSnapshot_ACU[] {
@@ -428,6 +445,7 @@ export class ZeroLayerRuntime_ACU {
     this.backfillController = controller;
     void (async () => {
       let cleanExit = false;
+      let haltedOnPersistUnknown = false;
       try {
         while (!controller.signal.aborted && !this.closing) {
           let context: ZeroLayerCarrierContext_ACU;
@@ -435,7 +453,11 @@ export class ZeroLayerRuntime_ACU {
           try {
             context = captureZeroLayerCarrier_ACU();
             envelope = this.store.readSnapshot();
-          } catch {
+          } catch (error) {
+            if (error instanceof ZeroLayerError_ACU && error.code === 'persist-unknown') {
+              haltedOnPersistUnknown = true;
+              logWarn_ACU('[zero-layer][table-backfill] 检测到 persist-unknown，停止异步填表重试，等待显式 recover() 后重排。');
+            }
             break;
           }
           if (!envelope?.enabled || envelope.exitManifest) break;
@@ -480,21 +502,50 @@ export class ZeroLayerRuntime_ACU {
                 status: commitStatus,
               },
             );
-            if (!committed.applied && committed.reason === 'scope-changed') break;
-          } catch {
+            if (!committed.applied) {
+              if (committed.reason === 'persist-unknown') {
+                haltedOnPersistUnknown = true;
+                logWarn_ACU('[zero-layer][table-backfill] 回填提交遇到 persist-unknown，立即中止队列，等待显式 recover() 后重排。', {
+                  sessionId: envelope.sessionId,
+                  branchId: envelope.activeBranchId,
+                  turnId: anchor.turnId,
+                });
+                break;
+              }
+              if (committed.reason === 'scope-changed') break;
+            }
+          } catch (error) {
+            if (error instanceof ZeroLayerError_ACU && error.code === 'persist-unknown') {
+              haltedOnPersistUnknown = true;
+              logWarn_ACU('[zero-layer][table-backfill] 回填保存结果未知（persist-unknown），停止自动重试，等待显式 recover() 后重排。', {
+                sessionId: envelope.sessionId,
+                branchId: envelope.activeBranchId,
+                turnId: anchor.turnId,
+              });
+            } else {
+              logWarn_ACU('[zero-layer][table-backfill] 回填提交发生异常，中止本轮队列。', error);
+            }
             break;
           }
         }
       } finally {
         if (this.backfillController === controller) this.backfillController = null;
         this.backfillRunning = false;
-        if (cleanExit && !controller.signal.aborted && !this.closing) {
+        if (cleanExit && !haltedOnPersistUnknown && !controller.signal.aborted && !this.closing) {
           try {
             const latest = this.store.readSnapshot();
             const hasMore = latest?.enabled && !latest.exitManifest
               && getPublishedZeroLayerPath_ACU(latest).some(t => t.tableBackfillStatus === 'pending');
             if (hasMore) this.scheduleTableBackfill();
-          } catch { /* ignore */ }
+          } catch (error) {
+            if (error instanceof ZeroLayerError_ACU && error.code === 'persist-unknown') {
+              logWarn_ACU('[zero-layer][table-backfill] 队列收尾检测到 persist-unknown，停止自动重排，等待显式 recover() 触发。');
+            } else if (!(error instanceof ZeroLayerError_ACU
+              && (error.code === 'chat-unavailable' || error.code === 'carrier-unavailable'
+                || error.code === 'scope-changed' || error.code === 'source-changed'))) {
+              logWarn_ACU('[zero-layer][table-backfill] 队列收尾检查 pending 回填时发生非预期异常。', error);
+            }
+          }
         }
       }
     })();

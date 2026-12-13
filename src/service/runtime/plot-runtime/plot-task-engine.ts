@@ -9,7 +9,7 @@ import { withSqlTemplateReadContext_ACU } from '../template-vars/sql-query-var';
  * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
  */
 import { DEFAULT_PLOT_SETTINGS_ACU } from '../../../shared/defaults-json.js';
-import { callApi_ACU, callApiWithPlotPreset_ACU, getApiConfigByPreset_ACU } from '../../ai/api-call';
+import { callApi_ACU, callApiWithPlotPreset_ACU, getApiConfigByPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../../ai/api-call';
 import { abortController_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, planningGuard_ACU, settings_ACU, tempPlotToSave_ACU, _set_tempPlotToSave_ACU, _set_currentJsonTableData_ACU, _set_pendingFinalGenerationGreenlights_ACU } from '../state-manager';
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../../data/gateways/character-gateway';
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
@@ -20,13 +20,14 @@ import { buildCombinedWorldbookContentByStrategy_ACU, collectCombinedWorldbookEn
 import { createPlotWorldbookReadContext_ACU, type PlotWorldbookReadContext_ACU } from './plot-worldbook-read-context';
 import { isDatabaseGeneratedLorebookEntry_ACU, resolveGeneratedEntriesForTable_ACU } from '../../worldbook/worldbook-placeholder-classification';
 
-import { escapeRegExp_ACU, hashUserInput_ACU, isEntryBlocked_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
+import { hashUserInput_ACU, isEntryBlocked_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
+import { stripThinkingAndUiBlocks_ACU } from '../../../shared/text-thinking-utils';
 import { ensurePlotTasksCompat_ACU, getPlotPromptContentByIdFromSettings_ACU, normalizePlotTask_ACU, normalizePlotTasks_ACU } from '../../plot/plot-logic';
 import { parseRandomTags_ACU, replaceRandomVariables_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, replaceDbSqlVariables } from '../template-vars';
 import { applyContextTagFilters_ACU, applyExcludeRulesToText_ACU } from '../helpers-context-tags';
 import { mergeAllIndependentTables_ACU } from '../helpers-data-merge';
-import { formatTableDataForLLM_ACU, formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getSummaryIndexContentForPlot_ACU } from './plot-data-format';
-import { getNormalizedPlotMessageRole_ACU, tryRenderPlotTemplateWithEjs_ACU, renderPlotTaskContentWithIsolatedVariables_ACU, extractPlotTagsFromResponse_ACU, getPlotPlaceholderTagNames_ACU, buildPlotTagMapFromText_ACU, replacePlotTagPlaceholders_ACU, buildTaskWorldbookTriggerText_ACU, sortPlotTaskResults_ACU, aggregatePlotTaskTags_ACU, buildPlotSaveContentFromTaskResults_ACU, buildFinalPlotInjectionMessage_ACU } from './plot-tag-utils';
+import { formatTableDataForLLM_ACU, formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getSummaryIndexContentForPlot_ACU, unwrapEventOverviewShell_ACU } from './plot-data-format';
+import { getNormalizedPlotMessageRole_ACU, tryRenderPlotTemplateWithEjs_ACU, renderPlotTaskContentWithIsolatedVariables_ACU, extractPlotTagsFromResponse_ACU, inspectPlotTagExtraction_ACU, parseTagList_ACU, getPlotPlaceholderTagNames_ACU, buildPlotTagMapFromText_ACU, replacePlotTagPlaceholders_ACU, buildTaskWorldbookTriggerText_ACU, sortPlotTaskResults_ACU, aggregatePlotTaskTags_ACU, buildPlotSaveContentFromTaskResults_ACU, buildFinalPlotInjectionMessage_ACU } from './plot-tag-utils';
 import { flushPlotPendingSave_ACU, getPlotFromHistory_ACU, savePlotToLatestMessage_ACU } from './plot-history-preset';
 import { abortableDelay } from '../../../shared/abortable-delay';
 import { runAgentDecisionForPlot_ACU, type AgentDecisionResult_ACU, type AgentWorldbookRef_ACU } from '../../agent/agent-decision-engine';
@@ -285,7 +286,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
       const summaryIndexWorldbookContent = requestContext ? '' : await getSummaryIndexContentForPlot_ACU(plotSettings, readContext);
       if (typeof summaryIndexWorldbookContent === 'string' && summaryIndexWorldbookContent.trim()) {
-        outlineTableContent = summaryIndexWorldbookContent;
+        outlineTableContent = unwrapEventOverviewShell_ACU(summaryIndexWorldbookContent);
         logDebug_ACU('[剧情推进] $5 使用世界书纪要索引条目内容');
       } else if (tableData && typeof tableData === 'object') {
         const summaryIndexResult = formatSummaryIndexForPlot_ACU(tableData);
@@ -308,7 +309,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     const plotExcludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, plotExcludeTags);
     const filterPlotInjectedContent = (value: any, placeholderKey: string = '') => {
       const text = value !== undefined && value !== null ? String(value) : '';
-      if (!['$1', '$5', '$6', '$7', '$8', '$9', '$U', '$C'].includes(placeholderKey)) return text;
+      // $5 为纪要索引/大纲真值槽位，不受宽泛的 contextExcludeRules 过滤，避免误杀有效纪要条目。
+      if (!['$1', '$6', '$7', '$8', '$9', '$U', '$C'].includes(placeholderKey)) return text;
       return applyExcludeRulesToText_ACU(text, { excludeRules: plotExcludeRules, excludeTags: plotExcludeTags });
     };
 
@@ -390,7 +392,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
     const sanitizeHtml = (htmlString: string): string => {
       if (!htmlString) return '';
-      return String(htmlString)
+      return stripThinkingAndUiBlocks_ACU(String(htmlString))
         .replace(/<br\s*\/?>/gi, '\n')
         .replace(/<\/?[^>]+(>|$)/g, '')
         .replace(/&amp;/g, '&')
@@ -445,28 +447,42 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
     const performReplacements = (text: string, taskOverrides: Record<string, any> = {}) => {
       if (!text) return '';
-      let processed = text;
+
+      // 阶段 1：先替换模板控制变量（同时支持 {zhaohui}/{sulv1-4} 与词边界 zhaohui/sulv1-4），
+      // 在任何内容槽位注入之前完成，避免正文/世界书中的同名文本被误替换，也不残留花括号。
+      let processed = text.replace(/\{(sulv[1-4]|zhaohui)\}|\b(sulv[1-4]|zhaohui)\b/g, (_match, bracedKey, bareKey) => {
+        const key = bracedKey || bareKey;
+        const rawValue = taskOverrides[key] !== undefined ? taskOverrides[key] : replacements[key];
+        return rawValue !== undefined && rawValue !== null ? String(rawValue) : '';
+      });
 
       // 任务级世界书内容优先；若未提供则使用共享预计算值（当前为空）
       const effectiveWorldbookContent = taskOverrides.$1 !== undefined
         ? String(taskOverrides.$1)
         : worldbookContent;
-      processed = processed.replace(/(?<!\\)\$1/g, wrapWorldbookContext(effectiveWorldbookContent, '$1'));
-
       const effectiveDatabaseExcludedWorldbookContent = taskOverrides.$9 !== undefined
         ? String(taskOverrides.$9)
         : String(replacements.$9 || '');
-      processed = processed.replace(/(?<!\\)\$9/g, wrapWorldbookContext(effectiveDatabaseExcludedWorldbookContent, '$9'));
 
-      for (const key in replacements) {
-        if (key === '$9') continue;
-        const value = taskOverrides[key] !== undefined ? taskOverrides[key] : replacements[key];
-        const regex = new RegExp(escapeRegExp_ACU(key), 'g');
+      const resolveContentSlot = (slotKey: string): string => {
+        if (slotKey === '$1') {
+          return wrapWorldbookContext(effectiveWorldbookContent, '$1');
+        }
+        if (slotKey === '$9') {
+          return wrapWorldbookContext(effectiveDatabaseExcludedWorldbookContent, '$9');
+        }
+        const rawValue = taskOverrides[slotKey] !== undefined ? taskOverrides[slotKey] : replacements[slotKey];
+        if (slotKey === '$5') {
+          const textValue = rawValue !== undefined && rawValue !== null ? String(rawValue) : '';
+          return unwrapEventOverviewShell_ACU(textValue);
+        }
         // $8 是注入头模板的内插位，先过幂等闸剥掉滞留的旧壳，防止旧壳连同原文被再包一层；其余槽位行为不变。
-        const gatedValue = key === '$8' ? unwrapPlotUserInputShell_ACU(value) : value;
-        const filteredValue = filterPlotInjectedContent(gatedValue, key);
-        processed = processed.replace(regex, () => filteredValue);
-      }
+        const gatedValue = slotKey === '$8' ? unwrapPlotUserInputShell_ACU(rawValue) : rawValue;
+        return filterPlotInjectedContent(gatedValue, slotKey);
+      };
+
+      // 阶段 2：单遍回调函数注入所有内容槽位，彻底杜绝跨槽位二次替换（如世界书/用户输入含 $5、zhaohui 或 $&）。
+      processed = processed.replace(/(?<!\\)\$([156789UC])/g, (_match, suffix) => resolveContentSlot(`$${suffix}`));
       return processed;
     };
 
@@ -614,18 +630,66 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     });
   }
 
+  interface PlotTagValidationFailureDiagnostics_ACU {
+    noCompleteTag: boolean;
+    unclosedTags: string[];
+    configuredTags: string[];
+  }
+
+  /**
+   * 构造标签验收失败后的定向纠偏重试消息（严格使用 user 角色，禁止 system 防止 Claude 置顶）。
+   * 仅透出配置标签名与未闭合/缺失完整标签状态，不包含任何模型原始回复或敏感接口信息。
+   */
+  function buildPlotTagRetryCorrectionMessage_ACU(diagnostics: PlotTagValidationFailureDiagnostics_ACU): { role: 'user'; content: string } {
+    const unclosedTagsText = diagnostics.unclosedTags.map(tag => `<${tag}>...</${tag}>`).join('、');
+    const configuredTagsText = diagnostics.configuredTags.map(tag => `<${tag}>...</${tag}>`).join('、');
+    const issueParts: string[] = [];
+    if (diagnostics.noCompleteTag) {
+      issueParts.push('未检测到任何完整闭合的配置标签');
+    }
+    if (diagnostics.unclosedTags.length > 0) {
+      issueParts.push(`存在未闭合标签（疑似截断）：${unclosedTagsText}`);
+    }
+
+    const lines: string[] = [
+      `[格式纠偏] 上一轮回复未通过标签完整性验收（${issueParts.join('；')}）。`,
+    ];
+
+    if (diagnostics.unclosedTags.length > 0 && diagnostics.noCompleteTag) {
+      lines.push(`请按原任务规范重新输出本次所需的标签，并补全未闭合标签的闭合标签：${unclosedTagsText}，确保内容完整不截断，不要仅写在思考过程中。`);
+    } else if (diagnostics.unclosedTags.length > 0) {
+      lines.push(`请按原任务规范重新输出，并补全未闭合标签的闭合标签：${unclosedTagsText}，确保内容完整不截断，不要仅写在思考过程中。`);
+    } else {
+      lines.push(`请按原任务规范重新输出任务所需标签并确保完整闭合${configuredTagsText ? `（可选配置标签：${configuredTagsText}）` : ''}，不要省略闭合标签，也不要仅写在思考过程中。`);
+    }
+
+    lines.push('条件或可选标签若未满足触发条件，请按原任务规范不输出，无需输出空标签。');
+
+    return {
+      role: 'user',
+      content: lines.join('\n'),
+    };
+  }
+
   /** 只使用安全分类，接口响应正文、地址与凭据不进入纠错请求。 */
   function describePlotTaskApiFailure_ACU(error: unknown): string {
     const candidate = error && typeof error === 'object'
-      ? error as { status?: unknown; name?: unknown; code?: unknown } : {};
-    const status = typeof candidate.status === 'number' ? candidate.status : 0;
+      ? error as { status?: unknown; name?: unknown; code?: unknown; message?: unknown; presetName?: unknown } : {};
+    const rawMsg = typeof candidate.message === 'string' ? candidate.message.trim() : '';
+    const extractedStatusMatch = rawMsg.match(/\bHTTP\s+(\d{3})\b/i) || rawMsg.match(/API\s*请求失败[:：]\s*(\d{3})\b/);
+    const status = typeof candidate.status === 'number' && Number.isFinite(candidate.status)
+      ? candidate.status
+      : (extractedStatusMatch ? Number(extractedStatusMatch[1]) : 0);
     if (status === 401 || status === 403) return `API 鉴权或访问权限失败（HTTP ${status}）。`;
     if (status === 408 || status === 504) return `API 请求超时（HTTP ${status}）。`;
     if (status === 413) return 'API 请求体超过服务允许的大小（HTTP 413）。';
     if (status === 429) return 'API 服务限流或配额受限（HTTP 429）。';
     if (Number.isInteger(status) && status >= 500 && status <= 599) return `API 服务端异常（HTTP ${status}）。`;
     if (Number.isInteger(status) && status >= 400 && status <= 499) return `API 拒绝了请求（HTTP ${status}）。`;
-    if (candidate.code === 'API_PRESET_UNRESOLVED') return 'API 预设无法解析，未取得有效响应。';
+    if (candidate.code === 'API_PRESET_UNRESOLVED' || candidate.name === 'ApiPresetUnresolvedError_ACU') {
+      const presetName = typeof candidate.presetName === 'string' ? candidate.presetName.trim() : '';
+      return presetName ? `API 预设「${presetName}」无法解析，未取得有效响应。` : 'API 预设无法解析，未取得有效响应。';
+    }
     if (candidate.name === 'TimeoutError') return 'API 请求超时，未取得有效响应。';
     if (candidate.name === 'AbortError') return 'API 请求被中止（停止生成、切换聊天或宿主取消），未取得有效响应。';
     if (candidate.name === 'TypeError') return 'API 请求出现网络或传输异常，未取得有效响应。';
@@ -747,12 +811,16 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
       let rawResponse = '';
       let lastErrorMessage = '';
+      let lastApiError: unknown = null;
       let acceptedTagExtraction: ReturnType<typeof extractPlotTagsFromResponse_ACU> | null = null;
+      let lastTagFailureDiagnostics: PlotTagValidationFailureDiagnostics_ACU | null = null;
       let apiSucceeded = false;
       let lastAttemptApiFailed = false;
+      let attemptsUsed = 0;
 
       for (let attemptIndex = 0; attemptIndex < maxRetries; attemptIndex++) {
         checkCurrent();
+        attemptsUsed = attemptIndex + 1;
 
         const effectivePlotApiPreset = requestContext
           ? requestContext.resolveTaskApiPreset(normalizedTask)
@@ -761,25 +829,38 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           planningGuard_ACU.ignoreNextGenerationEndedCount++;
         }
 
+        const attemptMessages = lastTagFailureDiagnostics
+          ? [...messages, buildPlotTagRetryCorrectionMessage_ACU(lastTagFailureDiagnostics)]
+          : messages;
+        lastTagFailureDiagnostics = null;
+
         let tempMessage = null;
         let apiFailed = false;
-        // 每次直接重发原任务消息，失败原因与次数仅用于本地诊断。
+        let shouldStopRetryingApi = false;
+        // 标签验收失败的重试轮次附带 user 角色定向纠偏提示；API/非标签类重试沿用原任务消息。
         try {
           logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 使用任务级API预设: ${effectivePlotApiPreset || '当前配置'}`);
           tempMessage = requestContext
-            ? await requestContext.callApi(messages, effectivePlotApiPreset)
-            : await callApiWithPlotPreset_ACU(messages, effectivePlotApiPreset, signal || null);
+            ? await requestContext.callApi(attemptMessages, effectivePlotApiPreset)
+            : await callApiWithPlotPreset_ACU(attemptMessages, effectivePlotApiPreset, signal || null);
         } catch (apiCallError) {
           if (requestContext) requestContext.assertCurrent();
           if (isManualPlotAbort_ACU(apiCallError)) throw apiCallError;
           apiFailed = true;
+          lastApiError = apiCallError;
           lastErrorMessage = describePlotTaskApiFailure_ACU(apiCallError);
           logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次API调用失败:`, lastErrorMessage);
+          if (isApiPresetUnresolvedError_ACU(apiCallError) || !isRetryableAiRequestError_ACU(apiCallError)) {
+            shouldStopRetryingApi = true;
+          }
         }
 
         checkCurrent();
 
         lastAttemptApiFailed = apiFailed;
+        if (apiFailed && shouldStopRetryingApi) {
+          break;
+        }
         if (!apiFailed) {
           rawResponse = typeof tempMessage === 'string' ? tempMessage : '';
           acceptedTagExtraction = null;
@@ -790,12 +871,33 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
               lastErrorMessage = `任务回复长度不足（${rawResponse.length}/${minLength}）。`;
             } else {
               const extraction = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-              const configuredTags = [...new Set(`${normalizedTask.extractTags || ''},${normalizedTask.extractInjectTags || ''}`
-                .split(',').map(tag => tag.trim().toLowerCase()).filter(Boolean))];
-              const extractedTagNames = new Set(Object.keys(extraction.extractedTags).map(tag => tag.toLowerCase()));
-              const hasCompleteTag = configuredTags.some(tag => extractedTagNames.has(tag));
-              if (configuredTags.length > 0 && !hasCompleteTag) {
-                lastErrorMessage = `任务回复未包含任何完整闭合的配置标签（可选：${configuredTags.join('、')}）。`;
+              const configuredTagList = parseTagList_ACU([
+                normalizedTask.extractInjectTags || '',
+                normalizedTask.extractTags || '',
+              ]);
+              if (configuredTagList.length > 0) {
+                const extractedTagNames = new Set(Object.keys(extraction.extractedTags || {}).map(tag => tag.toLowerCase()));
+                const hasAnyCompleteTag = configuredTagList.some(tag => extractedTagNames.has(tag.toLowerCase()));
+                const inspection = inspectPlotTagExtraction_ACU(rawResponse, configuredTagList);
+                const unclosedLowerSet = new Set((inspection?.unclosedTags || []).map(tag => tag.toLowerCase()));
+                const unclosedTags = configuredTagList.filter(tag => !extractedTagNames.has(tag.toLowerCase()) && unclosedLowerSet.has(tag.toLowerCase()));
+                if (!hasAnyCompleteTag || unclosedTags.length > 0) {
+                  if (!hasAnyCompleteTag && unclosedTags.length > 0) {
+                    lastErrorMessage = `任务回复未包含任何完整闭合的配置标签，且存在未闭合（疑似截断）标签 [${unclosedTags.join(', ')}]。`;
+                  } else if (unclosedTags.length > 0) {
+                    lastErrorMessage = `任务回复存在未闭合（疑似截断）标签 [${unclosedTags.join(', ')}]。`;
+                  } else {
+                    lastErrorMessage = `任务回复未包含任何完整闭合的配置标签（可选：${configuredTagList.join('、')}）。`;
+                  }
+                  lastTagFailureDiagnostics = {
+                    noCompleteTag: !hasAnyCompleteTag,
+                    unclosedTags,
+                    configuredTags: configuredTagList,
+                  };
+                } else {
+                  acceptedTagExtraction = extraction;
+                  apiSucceeded = true;
+                }
               } else {
                 acceptedTagExtraction = extraction;
                 apiSucceeded = true;
@@ -816,6 +918,27 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       }
 
       if (!apiSucceeded) {
+        if (lastAttemptApiFailed) {
+          const apiDetail = lastErrorMessage || 'API 调用失败且已耗尽重试次数。';
+          logError_ACU(
+            `[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] API 调用失败（已尝试 ${attemptsUsed}/${maxRetries} 次）：${apiDetail}`,
+            lastApiError ?? undefined,
+          );
+          return {
+            taskId: normalizedTask.id,
+            taskName: taskLabel,
+            success: false,
+            rawResponse: '',
+            extractedTags: {},
+            injectedFragments: [] as any[],
+            error: apiDetail,
+            apiRetriesExhausted: true,
+            validationRetriesExhausted: false,
+            attempts: attemptsUsed,
+            stage: taskStage,
+            order: normalizedTask.order ?? 0,
+          };
+        }
         return {
           taskId: normalizedTask.id,
           taskName: taskLabel,
@@ -823,10 +946,10 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           rawResponse: '',
           extractedTags: {},
           injectedFragments: [] as any[],
-          error: lastAttemptApiFailed ? 'API 调用失败且已耗尽重试次数。' : `任务回复验收失败且已耗尽重试次数：${lastErrorMessage}`,
-          apiRetriesExhausted: lastAttemptApiFailed,
-          validationRetriesExhausted: !lastAttemptApiFailed,
-          attempts: maxRetries,
+          error: `任务回复验收失败且已耗尽重试次数：${lastErrorMessage}`,
+          apiRetriesExhausted: false,
+          validationRetriesExhausted: true,
+          attempts: attemptsUsed,
           stage: taskStage,
           order: normalizedTask.order ?? 0,
         };
@@ -1198,6 +1321,22 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       const exhaustedTasks = stageFailedResults.filter((result: any) => result.apiRetriesExhausted === true);
       if (stageFailedResults.length > 0) {
         const failedTaskNames = stageFailedResults.map((result: any) => result.taskName || result.taskId || '未命名任务').join('、');
+        let stageErrorMessage: string;
+        if (exhaustedTasks.length > 0) {
+          const lastReason = exhaustedTasks
+            .map((result: any) => String(result.error || '').trim())
+            .filter(Boolean)
+            .join('；') || 'API 调用失败';
+          stageErrorMessage = `剧情推进 API 调用失败（${failedTaskNames}）：${lastReason}，后续阶段与正文发送已停止。`;
+        } else if (validationFailures.length > 0) {
+          stageErrorMessage = `剧情任务未通过验收（${failedTaskNames}），后续阶段与正文发送已停止。`;
+        } else {
+          const otherReasons = stageFailedResults
+            .map((result: any) => String(result.error || '').trim())
+            .filter(Boolean)
+            .join('；');
+          stageErrorMessage = `剧情任务执行失败（${failedTaskNames}）${otherReasons ? `：${otherReasons}` : ''}，后续阶段与正文发送已停止。`;
+        }
         return {
           finalMessage: null as string | null,
           successfulResults,
@@ -1207,7 +1346,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           abortedByStageFailure: true,
           apiRetriesExhausted: exhaustedTasks.length > 0,
           failedStage: stageGroup.stage,
-          errorMessage: `剧情任务未通过验收（${failedTaskNames}），后续阶段与正文发送已停止。`,
+          errorMessage: stageErrorMessage,
         };
       }
 

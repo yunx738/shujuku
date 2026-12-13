@@ -39,7 +39,9 @@ const m = vi.hoisted(() => ({
   strategy1: vi.fn(), strategy2: vi.fn(), shouldProcessPlot: vi.fn(), evaluatePlot: vi.fn(), clearUserSendIntent: vi.fn(),
   flushPlot: vi.fn(), saveChat: vi.fn(),
   persistedChat: [] as any[],
-  ensureSeed: vi.fn(), processingPlot: false, isAutoUpdatingCard: false, autoFillSchedulingPendingCount: 0,
+  ensureSeed: vi.fn(), processingPlot: false,
+  isAutoUpdatingCard: false,
+  autoFillSchedulingPendingCount: 0,
   hostEmit: vi.fn(), messageUpdated: vi.fn(),
   publicCompletionObserver: vi.fn(),
   getInput: vi.fn(), setInput: vi.fn(),
@@ -112,7 +114,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   hasActiveContentGeneration_ACU: () => m.gate.activeGenerations.some(context => !context.dryRun
     && context.type !== 'quiet' && !context.params?.quiet_prompt?.trim()
     && !context.params?.automatic_trigger),
-  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, get isAutoUpdatingCard_ACU() { return m.isAutoUpdatingCard; }, get autoFillSchedulingPendingCount_ACU() { return m.autoFillSchedulingPendingCount; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, clearUserSendIntent_ACU: (...args: any[]) => m.clearUserSendIntent(...args), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => m.evaluatePlot(...args), shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
+  get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, getCurrentIsolationKey_ACU: () => 'test-isolation', get isAutoUpdatingCard_ACU() { return m.isAutoUpdatingCard; }, get autoFillSchedulingPendingCount_ACU() { return m.autoFillSchedulingPendingCount; }, discardLatestGenerationContext_ACU: vi.fn(() => m.gate.activeGenerations.pop() || null), discardGenerationContextBySeq_ACU: (seq: number) => { const index = m.gate.activeGenerations.findIndex(context => context.seq === seq); return index < 0 ? null : m.gate.activeGenerations.splice(index, 1)[0]; }, clearUserSendIntent_ACU: (...args: any[]) => m.clearUserSendIntent(...args), markUserSendIntent_ACU: vi.fn(), get isProcessing_Plot_ACU() { return m.processingPlot; }, isQuietLikeGeneration_ACU: (...args: any[]) => m.isQuiet(...args), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: (...args: any[]) => m.recordGeneration(...args), recordLastUserSend_ACU: vi.fn(), settings_ACU: m.settings, consumeGenerationContextForEnded_ACU: () => m.consumeGeneration(), evaluatePlotForGeneration_ACU: (...args: any[]) => m.evaluatePlot(...args), shouldProcessPlotForGeneration_ACU: (...args: any[]) => m.shouldProcessPlot(...args), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
   _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, acquirePlotProcessing_ACU: vi.fn(() => null), releasePlotProcessing_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal, _set_tempPlotToSave_ACU: m.clearPendingPlot,
 }));
 vi.mock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: vi.fn(), loadSettings_ACU: vi.fn() }));
@@ -881,6 +883,50 @@ describe('mainInitialize_ACU 正文消息事件自动填表接线', () => {
 
       // 空闲时 MESSAGE_UPDATED 触发被动同步
       await m.api.eventSource.emit('message_updated', 1);
+      expect(m.syncSwipeBody).toHaveBeenCalledWith(
+        expect.objectContaining({ chatKey: 'chat-a', isolationKey: 'test-isolation' }),
+        1,
+        { trigger: 'passive_update' },
+      );
+    });
+
+    it('自动填表在途或排队调度期间抑制被动 MESSAGE_UPDATED，但不拦截显式 MESSAGE_EDITED', async () => {
+      m.currentChatKey = 'chat-a';
+      m.api.chat = [{ is_user: true, mes: '用户' }, { is_user: false, mes: 'B 改', swipe_id: 1, swipes: ['A', 'B 改'] }];
+
+      // 1) isAutoUpdatingCard_ACU = true：拦截 passive_update，放行 explicit_edit
+      m.isAutoUpdatingCard = true;
+      await m.api.eventSource.emit('message_updated', 1);
+      expect(m.syncSwipeBody).not.toHaveBeenCalled();
+
+      await m.messageEdited!(1);
+      expect(m.syncSwipeBody).toHaveBeenCalledTimes(1);
+      expect(m.syncSwipeBody).toHaveBeenCalledWith(
+        expect.objectContaining({ chatKey: 'chat-a', isolationKey: 'test-isolation' }),
+        1,
+        { trigger: 'explicit_edit' },
+      );
+
+      // 2) autoFillSchedulingPendingCount_ACU > 0：拦截 passive_update，放行 explicit_edit
+      m.syncSwipeBody.mockClear();
+      m.isAutoUpdatingCard = false;
+      m.autoFillSchedulingPendingCount = 1;
+      await m.api.eventSource.emit('message_updated', 1);
+      expect(m.syncSwipeBody).not.toHaveBeenCalled();
+
+      await m.messageEdited!(1);
+      expect(m.syncSwipeBody).toHaveBeenCalledTimes(1);
+      expect(m.syncSwipeBody).toHaveBeenCalledWith(
+        expect.objectContaining({ chatKey: 'chat-a', isolationKey: 'test-isolation' }),
+        1,
+        { trigger: 'explicit_edit' },
+      );
+
+      // 3) 两个状态均清零后，passive_update 恢复正常触发
+      m.syncSwipeBody.mockClear();
+      m.autoFillSchedulingPendingCount = 0;
+      await m.api.eventSource.emit('message_updated', 1);
+      expect(m.syncSwipeBody).toHaveBeenCalledTimes(1);
       expect(m.syncSwipeBody).toHaveBeenCalledWith(
         expect.objectContaining({ chatKey: 'chat-a', isolationKey: 'test-isolation' }),
         1,
@@ -1938,7 +1984,7 @@ describe('发送前处理楼层生命周期', () => {
     expect(JSON.stringify(vi.mocked(logError_ACU).mock.calls)).not.toContain(finalMessage);
     expect(JSON.stringify(vi.mocked(logError_ACU).mock.calls)).not.toContain('敏感载荷');
     const { showToastr_ACU } = await import('../../../src/presentation/theme/toast');
-    expect(showToastr_ACU).toHaveBeenCalledWith('warning', '剧情最终指令未能写入输入框，正文发送已停止。', '剧情推进');
+    expect(showToastr_ACU).toHaveBeenCalledWith('error', '剧情最终指令未能写入输入框，正文发送已停止。', '剧情推进');
   });
 
   it.each(['textarea', 'floor'])('伪装建不起来（%s）时按解除伪装继续：原文留在输入框，规划照常沿原请求发送', async failure => {

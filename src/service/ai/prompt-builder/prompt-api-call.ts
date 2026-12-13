@@ -23,7 +23,7 @@ import { adaptTableFillPromptSegmentsToToolMode_ACU, buildTableFillNativeTools_A
 import { isNativeToolChannelAvailable_ACU } from '../agent-tool-mode';
 import { logAutoFillStage_ACU, logAutoFillSkip_ACU } from '../../../shared/trigger-diagnostics';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
-import { runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../../shared/abort-signal';
+import { getAbortReason_ACU, runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../../shared/abort-signal';
 
 
 /**
@@ -112,16 +112,23 @@ export class RetryableAiResponseError_ACU extends Error {
         return applyExcludeRulesToText_ACU(text, { excludeRules: tableExcludeRules, excludeTags: tableExcludeTags });
     };
 
+    const placeholderMap: Record<string, string> = {
+        '$0': filterTableInjectedContent(dynamicContent.tableDataText, '$0'),
+        '$1': filterTableInjectedContent(dynamicContent.messagesText, '$1'),
+        '$4': filterTableInjectedContent(dynamicContent.worldbookContent, '$4'),
+        '$6': filterTableInjectedContent(lastPlotContent || '', '$6'),
+        '$8': filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'),
+        '$9': filterTableInjectedContent(dynamicContent.worldbookDatabaseExcludedContent || '', '$9'),
+        '$U': filterTableInjectedContent(userInfoContent_Table, '$U'),
+        '$C': filterTableInjectedContent(charInfoContent_Table, '$C'),
+    };
+
     for (const segment of promptSegments) {
-        let finalContent = segment.content;
-        finalContent = finalContent.replace('$0', filterTableInjectedContent(dynamicContent.tableDataText, '$0'));
-        finalContent = finalContent.replace('$1', filterTableInjectedContent(dynamicContent.messagesText, '$1'));
-        finalContent = finalContent.replace('$4', filterTableInjectedContent(dynamicContent.worldbookContent, '$4'));
-        finalContent = finalContent.replace(/\$6/g, filterTableInjectedContent(lastPlotContent || '', '$6'));
-        finalContent = finalContent.replace('$8', filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'));
-        finalContent = finalContent.replace(/\$9/g, filterTableInjectedContent(dynamicContent.worldbookDatabaseExcludedContent || '', '$9'));
-        finalContent = finalContent.replace(/\$U/g, filterTableInjectedContent(userInfoContent_Table, '$U'));
-        finalContent = finalContent.replace(/\$C/g, filterTableInjectedContent(charInfoContent_Table, '$C'));
+        // 单遍回调替换：避免 $1 正文中的 $4/$6/$800 被二次展开，并避免 $&/$'/$` 等特殊替换符污染。
+        let finalContent = segment.content.replace(
+            /\$(?:([014689])(?!\d)|([UC]))/g,
+            (match: string) => placeholderMap[match] ?? match,
+        );
 
         if (typeof dynamicContent?.resolveTableWorldbookContent === 'function') {
           const tableTokens: Array<{ raw: string; tableName: string }> = [];
@@ -378,8 +385,15 @@ export class RetryableAiResponseError_ACU extends Error {
 
             rawResult = await responsePromise;
 
-        } catch (error) {
-            logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+        } catch (error: any) {
+            const isTimeoutOrAbort = Boolean(
+                abortSignal?.aborted
+                || error?.name === 'TimeoutError'
+                || error?.name === 'AbortError',
+            );
+            if (!isTimeoutOrAbort) {
+                logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+            }
             try {
                 if (originalProfile && !skipProfileSwitch) {
                     const currentProfileAfterCall = await triggerSlashBypassTakeover_ACU('/profile');
@@ -392,7 +406,25 @@ export class RetryableAiResponseError_ACU extends Error {
             } catch (restoreError) {
                 logError_ACU(`ACU: 恢复原预设时出错:`, restoreError);
             }
-            throw new Error(`API请求失败 (酒馆预设): ${error.message}`);
+            if (abortSignal?.aborted) {
+                throw getAbortReason_ACU(abortSignal);
+            }
+            if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+                throw error;
+            }
+            const wrapped = new Error(`API请求失败 (酒馆预设): ${error?.message || String(error)}`) as Error & {
+                cause?: unknown;
+                status?: number;
+                httpStatus?: number;
+                code?: string;
+                providerBody?: string;
+            };
+            wrapped.cause = error;
+            if (typeof error?.status === 'number') wrapped.status = error.status;
+            if (typeof error?.httpStatus === 'number') wrapped.httpStatus = error.httpStatus;
+            if (typeof error?.code === 'string') wrapped.code = error.code;
+            if (typeof error?.providerBody === 'string') wrapped.providerBody = error.providerBody;
+            throw wrapped;
         } finally {
             if (rawResult !== undefined) {
                 try {
@@ -425,7 +457,20 @@ export class RetryableAiResponseError_ACU extends Error {
         } else if (rawResult && typeof rawResult.content === 'string') {
             return rawResult.content.trim();
         } else {
-            const errorMsg = rawResult?.error || JSON.stringify(rawResult);
+            const rawErr = rawResult?.error;
+            let errorMsg = '';
+            if (typeof rawErr === 'string') {
+                errorMsg = rawErr;
+            } else if (rawErr && typeof rawErr === 'object') {
+                const meta: string[] = [];
+                const errType = rawErr.type ?? rawErr.status;
+                if (typeof errType === 'string' || typeof errType === 'number') meta.push(`type=${errType}`);
+                if (typeof rawErr.code === 'string' || typeof rawErr.code === 'number') meta.push(`code=${rawErr.code}`);
+                const msg = typeof rawErr.message === 'string' ? rawErr.message.trim() : '';
+                errorMsg = `${meta.length ? `[${meta.join(', ')}] ` : ''}${msg}`.trim() || JSON.stringify(rawErr);
+            } else {
+                errorMsg = JSON.stringify(rawResult);
+            }
             throw new Error(`酒馆预设API调用返回无效响应: ${errorMsg}`);
         }
 
@@ -609,6 +654,82 @@ export class RetryableAiResponseError_ACU extends Error {
     let buffer = '';
     // usage 出现在流末尾的独立 chunk（choices 为空数组），需开启 stream_options.include_usage 才会下发。
     let capturedUsage: AiUsageMetadata_ACU | null = null;
+    let truncationReason: string | null = null;
+    let stopReason: string | null = null;
+    let blockReason: string | null = null;
+    let sawReasoningOnly = false;
+
+    const processSseLine = (rawLine: string) => {
+        const trimmedLine = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        if (!trimmedLine.startsWith('data:')) return;
+        const data = trimmedLine.slice(5).trimStart();
+        if (!data || data === '[DONE]') return;
+
+        let frameError: string | null = null;
+        try {
+            const json = JSON.parse(data);
+            frameError = readUpstreamErrorMessage_ACU(json);
+            const openAiDelta = json?.choices?.[0]?.delta;
+            const content = openAiDelta?.content;
+            if (typeof content === 'string' && content) {
+                fullContent += content;
+            }
+            if (openAiDelta?.reasoning_content || openAiDelta?.reasoning) {
+                sawReasoningOnly = true;
+            }
+            const openAiFinish = json?.choices?.[0]?.finish_reason;
+            if (typeof openAiFinish === 'string' && openAiFinish) {
+                stopReason = openAiFinish;
+                if (openAiFinish === 'length') {
+                    truncationReason = 'length';
+                }
+            }
+            // Anthropic SSE 分支（接口协议=claude_messages 时后端原样透传 Anthropic 流，不归一化）：
+            // content_block_delta(text_delta).delta.text 拼内容；message_stop 视为流结束（等价 [DONE]）。
+            if (json?.type === 'content_block_delta' && json?.delta?.type === 'text_delta' && typeof json?.delta?.text === 'string') {
+                fullContent += json.delta.text;
+            }
+            if (json?.type === 'content_block_delta' && json?.delta?.type === 'thinking_delta') {
+                sawReasoningOnly = true;
+            }
+            const anthropicStop = json?.delta?.stop_reason ?? json?.stop_reason;
+            if (typeof anthropicStop === 'string' && anthropicStop) {
+                stopReason = anthropicStop;
+                if (anthropicStop === 'max_tokens') {
+                    truncationReason = 'max_tokens';
+                }
+            }
+            // Gemini SSE 分支（接口协议=gemini_interactions 时后端原样透传 generateContent 流）：
+            // candidates[0].content.parts[].text 拼接（跳过 thought 段）；流结束由连接关闭界定。
+            const geminiParts = json?.candidates?.[0]?.content?.parts;
+            if (Array.isArray(geminiParts)) {
+                for (const part of geminiParts) {
+                    if (part && part.thought === true) {
+                        sawReasoningOnly = true;
+                    } else if (part && typeof part.text === 'string') {
+                        fullContent += part.text;
+                    }
+                }
+            }
+            const geminiFinish = json?.candidates?.[0]?.finishReason;
+            if (typeof geminiFinish === 'string' && geminiFinish) {
+                stopReason = geminiFinish;
+                if (geminiFinish === 'MAX_TOKENS') {
+                    truncationReason = 'MAX_TOKENS';
+                }
+            }
+            const geminiBlock = json?.promptFeedback?.blockReason;
+            if (typeof geminiBlock === 'string' && geminiBlock) {
+                blockReason = geminiBlock;
+            }
+            const usage = extractResponseUsageMetadata_ACU(json);
+            capturedUsage = mergeAiUsageMetadata_ACU(capturedUsage, usage);
+        } catch (e) {
+            // 忽略解析错误
+        }
+        // 上游在 HTTP 200 的 SSE 帧里下发 error：必须在 try/catch 之外抛出，否则会被上面的 catch 吞掉。
+        if (frameError) throw new Error(`API请求失败: ${frameError}`);
+    };
 
     try {
         while (true) {
@@ -624,47 +745,28 @@ export class RetryableAiResponseError_ACU extends Error {
             buffer = lines.pop() || '';
 
             for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const data = line.slice(6);
-                    if (data === '[DONE]') continue;
-
-                    let frameError: string | null = null;
-                    try {
-                        const json = JSON.parse(data);
-                        frameError = readUpstreamErrorMessage_ACU(json);
-                        const content = json?.choices?.[0]?.delta?.content;
-                        if (content) {
-                            fullContent += content;
-                        }
-                        // Anthropic SSE 分支（接口协议=claude_messages 时后端原样透传 Anthropic 流，不归一化）：
-                        // content_block_delta(text_delta).delta.text 拼内容；message_stop 视为流结束（等价 [DONE]）。
-                        if (json?.type === 'content_block_delta' && json?.delta?.type === 'text_delta' && typeof json?.delta?.text === 'string') {
-                            fullContent += json.delta.text;
-                        }
-                        // Gemini SSE 分支（接口协议=gemini_interactions 时后端原样透传 generateContent 流）：
-                        // candidates[0].content.parts[].text 拼接（跳过 thought 段）；流结束由连接关闭界定。
-                        const geminiParts = json?.candidates?.[0]?.content?.parts;
-                        if (Array.isArray(geminiParts)) {
-                            for (const part of geminiParts) {
-                                if (part && typeof part.text === 'string' && part.thought !== true) {
-                                    fullContent += part.text;
-                                }
-                            }
-                        }
-                        const usage = extractResponseUsageMetadata_ACU(json);
-                        capturedUsage = mergeAiUsageMetadata_ACU(capturedUsage, usage);
-                    } catch (e) {
-                        // 忽略解析错误
-                    }
-                    // 上游在 HTTP 200 的 SSE 帧里下发 error：必须在 try/catch 之外抛出，否则会被上面的 catch 吞掉。
-                    if (frameError) throw new Error(`API请求失败: ${frameError}`);
-                }
+                processSseLine(line);
+            }
+        }
+        buffer += decoder.decode();
+        if (buffer) {
+            for (const line of buffer.split('\n')) {
+                processSseLine(line);
             }
         }
     } finally {
         reader.releaseLock();
     }
 
+    if (truncationReason) {
+        logWarn_ACU(
+            `[streamToText] 检测到模型输出因长度上限被截断 (reason=${truncationReason}, receivedLength=${fullContent.length}${fullContent.length === 0 && sawReasoningOnly ? ', reasoningOnly=true' : ''})，内容可能不完整。`,
+        );
+    } else if (fullContent.length === 0 && (blockReason || sawReasoningOnly || (stopReason && !['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(stopReason)))) {
+        logWarn_ACU(
+            `[streamToText] 流式响应正文为空 (stopReason=${stopReason || 'none'}, blockReason=${blockReason || 'none'}, reasoningOnly=${sawReasoningOnly})。`,
+        );
+    }
     if (capturedUsage && onUsage) {
         try { onUsage(capturedUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
     }
@@ -698,13 +800,104 @@ export class RetryableAiResponseError_ACU extends Error {
     if (usage && onUsage) {
         try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
     }
-    if (data?.choices?.[0]?.message?.content) {
-        return data.choices[0].message.content;
+    const detectNonStreamTruncation = (payload: any): string | null => {
+        if (payload?.choices?.[0]?.finish_reason === 'length') return 'length';
+        if (payload?.stop_reason === 'max_tokens') return 'max_tokens';
+        if (payload?.candidates?.[0]?.finishReason === 'MAX_TOKENS') return 'MAX_TOKENS';
+        return null;
+    };
+    const truncationReason = detectNonStreamTruncation(data);
+    const hasReasoningPayload = Boolean(
+        data?.choices?.[0]?.message?.reasoning_content
+        || data?.choices?.[0]?.message?.reasoning
+        || (Array.isArray(data?.content) && data.content.some((part: any) => part && (part.type === 'thinking' || part.type === 'redacted_thinking')))
+        || (Array.isArray(data?.candidates?.[0]?.content?.parts) && data.candidates[0].content.parts.some((part: any) => part && part.thought === true)),
+    );
+    const warnIfTruncated = (text: string) => {
+        if (truncationReason) {
+            logWarn_ACU(
+                `[parseNonStreamResponse] 检测到模型输出因长度上限被截断 (reason=${truncationReason}, receivedLength=${text.length}${text.length === 0 && hasReasoningPayload ? ', reasoningOnly=true' : ''})，内容可能不完整。`,
+            );
+        }
+    };
+    const warnIfEmptyNonStream = (stopReason: unknown, blockReason?: unknown) => {
+        if (truncationReason) {
+            warnIfTruncated('');
+            return;
+        }
+        const normalizedStop = typeof stopReason === 'string' ? stopReason : '';
+        const normalizedBlock = typeof blockReason === 'string' ? blockReason : '';
+        if (hasReasoningPayload || normalizedBlock || (normalizedStop && !['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(normalizedStop))) {
+            logWarn_ACU(
+                `[parseNonStreamResponse] 模型返回空正文 (stopReason=${normalizedStop || 'none'}, blockReason=${normalizedBlock || 'none'}, reasoningOnly=${hasReasoningPayload})。`,
+            );
+        }
+    };
+
+    const openAiChoice = Array.isArray(data?.choices) ? data.choices[0] : undefined;
+    const openAiContent = openAiChoice?.message?.content;
+    if (typeof openAiContent === 'string' && openAiContent) {
+        warnIfTruncated(openAiContent);
+        return openAiContent;
     }
-    if (data?.content) {
+    if (Array.isArray(openAiContent)) {
+        const text = openAiContent
+            .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+            .map((part: any) => part.text)
+            .join('');
+        if (text) {
+            warnIfTruncated(text);
+        } else {
+            warnIfEmptyNonStream(openAiChoice?.finish_reason);
+        }
+        return text;
+    }
+    if (openAiChoice && (openAiContent === '' || openAiContent === null || openAiContent === undefined) && (openAiChoice?.message || openAiChoice?.finish_reason)) {
+        warnIfEmptyNonStream(openAiChoice?.finish_reason);
+        return null;
+    }
+    // Anthropic Messages 非流式响应：content 为内容块数组，仅拼接 type === 'text'，跳过 thinking 等非正文块。
+    if (Array.isArray(data?.content)) {
+        const text = data.content
+            .filter((part: any) => part && part.type === 'text' && typeof part.text === 'string')
+            .map((part: any) => part.text)
+            .join('');
+        if (text) {
+            warnIfTruncated(text);
+        } else {
+            warnIfEmptyNonStream(data?.stop_reason);
+        }
+        return text;
+    }
+    if (typeof data?.content === 'string') {
+        if (data.content) {
+            warnIfTruncated(data.content);
+        } else {
+            warnIfEmptyNonStream(data?.stop_reason);
+        }
         return data.content;
     }
+    // Gemini generateContent 非流式响应：candidates[0].content.parts[] 拼接 text 并跳过 thought 块。
+    const geminiCandidate = Array.isArray(data?.candidates) ? data.candidates[0] : undefined;
+    const geminiParts = geminiCandidate?.content?.parts;
+    if (Array.isArray(geminiParts)) {
+        const text = geminiParts
+            .filter((part: any) => part && typeof part.text === 'string' && part.thought !== true)
+            .map((part: any) => part.text)
+            .join('');
+        if (text) {
+            warnIfTruncated(text);
+        } else {
+            warnIfEmptyNonStream(geminiCandidate?.finishReason, data?.promptFeedback?.blockReason);
+        }
+        return text;
+    }
+    if (geminiCandidate || data?.promptFeedback?.blockReason) {
+        warnIfEmptyNonStream(geminiCandidate?.finishReason, data?.promptFeedback?.blockReason);
+        return null;
+    }
     if (typeof data === 'string') {
+        warnIfTruncated(data);
         return data;
     }
     logError_ACU('[parseNonStreamResponse] Unknown response format:', data);
@@ -712,6 +905,23 @@ export class RetryableAiResponseError_ACU extends Error {
   }
 
   export async function handleApiResponse_ACU(response: any, signal: AbortSignal | null = null, onUsage?: (usage: AiUsageMetadata_ACU) => void, streaming = settings_ACU.streamingEnabled) {
+    const rawContentType = typeof response?.headers?.get === 'function'
+        ? String(response.headers.get('content-type') || '').toLowerCase()
+        : '';
+    const isEventStream = rawContentType.includes('text/event-stream');
+    const isJsonResponse = rawContentType.includes('application/json') && !isEventStream;
+    const hasReadableStreamBody = typeof response?.body?.getReader === 'function';
+    const hasJsonReader = typeof response?.json === 'function';
+
+    if (!streaming && isEventStream && hasReadableStreamBody) {
+        logWarn_ACU('[handleApiResponse] 非流式请求收到 text/event-stream 响应，自动回退到 SSE 流式解析。');
+        return await streamToText_ACU(response, signal, onUsage);
+    }
+    if (streaming && isJsonResponse && hasJsonReader) {
+        logWarn_ACU('[handleApiResponse] 流式请求收到 application/json 响应，自动回退到非流式 JSON 解析。');
+        return await parseNonStreamResponse_ACU(response, onUsage);
+    }
+
     if (streaming) {
         return await streamToText_ACU(response, signal, onUsage);
     } else {

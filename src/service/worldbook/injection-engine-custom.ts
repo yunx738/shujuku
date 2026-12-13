@@ -6,7 +6,7 @@ import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isVectorPipelineEnabledForCurrentChat_ACU } from '../fill-mode/fill-mode-gate';
 
 import { settings_ACU, currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { isWorldbookApiAvailable_ACU } from '../../data/gateways/worldbook-gateway';
+import { isWorldbookApiAvailable_ACU, WorldbookHostApiUnavailableError_ACU } from '../../data/gateways/worldbook-gateway';
 import { liveTableWorldbookEntryStore_ACU, type TableWorldbookEntryStore_ACU } from './table-worldbook-entry-store';
 import { saveSettings_ACU } from '../settings/settings-service';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
@@ -20,6 +20,7 @@ import { splitKeywordsByComma_ACU } from './injection-engine-entries';
 import { isSqliteMode } from '../table/storage-mode';
 import { buildExternalCustomTableExportComment_ACU, type ExternalCustomTableExportMarker_ACU } from './worldbook-placeholder-classification';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
+import { isHybridAlgoRecallTagColumn_ACU, isSummaryOrOutlineTableForExport_ACU } from './chronicle-blue-light';
 import { getCurrentFlightModeState_ACU } from '../flight-mode/flight-mode-state';
 import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-mode-hidden-rows';
 import type { FlightModeState_ACU } from '../../shared/models/flight-mode-model';
@@ -37,6 +38,17 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
     summaryIndexSourceRowsByScope_ACU.clear();
 }
 
+function getWorldbookExportVisibleColumns_ACU(table: any) {
+    const hideRecallTagColumn = isSummaryOrOutlineTableForExport_ACU(table?.name);
+    return getSheetColumnProjection_ACU(table).visibleColumns.filter(column => {
+        if (column.sourceIndex <= 0) return false;
+        if (hideRecallTagColumn && isHybridAlgoRecallTagColumn_ACU(column.header, column.physicalName)) {
+            return false;
+        }
+        return true;
+    });
+}
+
   // [新增] 处理自定义表格导出逻辑
   // [修复] 当 mergedData 为空/null 时，仍需执行"清理旧自定义导出条目"逻辑，
   // 避免删除楼层回溯到空数据时旧条目残留在世界书中。
@@ -46,8 +58,13 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
       targetLorebookOverride: string | null = null,
       entryStore?: TableWorldbookEntryStore_ACU,
       flightModeOverride?: FlightModeState_ACU,
+      writeOptions?: { throwOnFailure?: boolean },
   ) {
-      if (!entryStore && !isWorldbookApiAvailable_ACU()) return;
+      const shouldThrow = Boolean(entryStore || (writeOptions?.throwOnFailure ?? isImport));
+      if (!entryStore && !isWorldbookApiAvailable_ACU()) {
+          if (shouldThrow) throw new WorldbookHostApiUnavailableError_ACU('get_entries');
+          return;
+      }
       const store = entryStore ?? liveTableWorldbookEntryStore_ACU;
       if (mergedData) {
           const flightMode = flightModeOverride ?? getCurrentFlightModeState_ACU();
@@ -277,8 +294,7 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
               const isCrossfireSummaryEntry = extraIndexSpec.entryName === '纪要索引';
               if (!isImport && isCrossfireSummaryEntry && marker) {
                   const table = mergedData[marker.sheetKey];
-                  const columns = getSheetColumnProjection_ACU(table).visibleColumns
-                      .filter(column => column.sourceIndex > 0);
+                  const columns = getWorldbookExportVisibleColumns_ACU(table);
                   for (const row of table.content.slice(1)) {
                       const rowId = String(row[0] ?? '').trim();
                       const hasData = columns.some(column => String(row[column.sourceIndex] ?? '').trim() !== '');
@@ -340,7 +356,7 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
                   : '';
               const entryPlacement = normalizePlacementConfig_ACU(config.entryPlacement, DEFAULT_ENTRY_PLACEMENT_ACU);
               const extraIndexPlacement = normalizePlacementConfig_ACU(config.extraIndexPlacement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
-              const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+              const visibleColumns = getWorldbookExportVisibleColumns_ACU(table);
               const headers: string[] = visibleColumns.map(column => column.header);
               const rows = table.content.slice(1).map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex]));
               const hasAnyNonEmptyExportCell_ACU = (row: any[]) => Array.isArray(row) && row.some((cell: any) => {
@@ -869,5 +885,6 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
           } else {
               logError_ACU('Failed to update custom table export entries:', error);
           }
+          if (shouldThrow) throw error;
       }
   }

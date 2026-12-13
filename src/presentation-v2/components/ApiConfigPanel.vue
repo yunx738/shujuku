@@ -16,7 +16,7 @@
           :disabled="!store.hasPresets"
           placeholder="未选择 API 预设"
           @update:model-value="selectPreset"
-          @set-default="store.setDefaultPreset($event)"
+          @set-default="setDefaultPreset"
         />
         <AcuIconButton
           icon="fa-solid fa-plus"
@@ -156,6 +156,16 @@
         v-if="activeConnectionMode === 'custom'"
         class="acu-api-config-panel__editor-section"
       >
+        <AcuFormRow
+          label="思维强度"
+          hint="新建与旧预设默认 low；酒馆转发与直连均生效（直连按接口协议自动映射），如模型不支持可在下方「排除主体参数」填入 reasoning_effort。"
+        >
+          <AcuSelect
+            :options="reasoningEffortOptions"
+            :model-value="activeDraft.reasoningEffort"
+            @update:model-value="setReasoningEffort"
+          />
+        </AcuFormRow>
         <AcuFormRow label="附加主体参数" hint="高级项：额外追加到请求里的自定义参数，不懂请留空。">
           <AcuTextarea
             v-model="activeDraft.bodyParams"
@@ -225,6 +235,7 @@ import {
   createEmptyApiPresetDraft,
   setApiPresetDraftPromptPostProcessing,
   setApiPresetDraftCustomApiFormat,
+  setApiPresetDraftReasoningEffort,
   type ApiPresetDraft,
   type ConnectionMode,
 } from "../composables/useApiPresetManagement";
@@ -292,6 +303,14 @@ const customApiFormatOptions: AcuSelectOption[] = [
   { value: "claude_messages", label: "兼容 Claude Messages" },
   { value: "gemini_interactions", label: "兼容 Gemini Interactions" },
 ];
+const reasoningEffortOptions: AcuSelectOption[] = [
+  { value: "none", label: "关闭（none）" },
+  { value: "minimal", label: "极低（minimal）" },
+  { value: "low", label: "低（low，默认）" },
+  { value: "medium", label: "中（medium）" },
+  { value: "high", label: "高（high）" },
+  { value: "xhigh", label: "极高（xhigh）" },
+];
 const modelSelectOptions = computed<AcuSelectOption[]>(() =>
   store.modelOptions.map((m) => ({ value: m, label: m })),
 );
@@ -354,7 +373,17 @@ function startCreateDraft(): void {
 }
 
 function selectPreset(name: string): void {
-  store.setActivePresetForCurrentChat(name);
+  const ok = store.setActivePresetForCurrentChat(name);
+  if (!ok) {
+    toast.error(store.lastWriteError || "切换当前聊天 API 预设失败。", { muteable: false });
+  }
+}
+
+function setDefaultPreset(name: string): void {
+  const ok = store.setDefaultPreset(name);
+  if (!ok) {
+    toast.error(store.lastWriteError || "设置默认 API 预设失败。", { muteable: false });
+  }
 }
 
 async function deletePreset(name: string): Promise<void> {
@@ -365,7 +394,10 @@ async function deletePreset(name: string): Promise<void> {
     confirmVariant: "danger",
   });
   if (!confirmed) return;
-  store.deletePreset(name);
+  const ok = store.deletePreset(name);
+  if (!ok) {
+    toast.error(store.lastWriteError || "删除 API 预设失败。", { muteable: false });
+  }
 }
 
 function presetMeta(preset: AcuV2ApiPreset): string {
@@ -403,13 +435,15 @@ function saveActiveDraft(): void {
   const preset = apiPresetFromDraft(activeDraft);
   const ok = store.savePreset(preset, activeDraftOriginalName.value);
   if (!ok) {
-    activeDraftError.value = "预设保存失败。";
+    activeDraftError.value = store.lastWriteError || "预设保存失败。";
+    toast.error(activeDraftError.value, { muteable: false });
     return;
   }
   if (formMode.value === "create") {
     const activateOk = store.setActivePresetForCurrentChat(preset.name);
     if (!activateOk) {
-      activeDraftError.value = "预设已保存，但切换为当前聊天预设失败。";
+      activeDraftError.value = store.lastWriteError || "预设已保存，但切换为当前聊天预设失败。";
+      toast.error(activeDraftError.value, { muteable: false });
       return;
     }
   }
@@ -431,6 +465,11 @@ function setPromptPostProcessing(value: string): void {
 
 function setCustomApiFormat(value: string): void {
   setApiPresetDraftCustomApiFormat(activeDraft, value);
+  activeDraftSavedAt.value = null;
+}
+
+function setReasoningEffort(value: string): void {
+  setApiPresetDraftReasoningEffort(activeDraft, value);
   activeDraftSavedAt.value = null;
 }
 

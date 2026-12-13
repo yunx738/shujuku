@@ -13,6 +13,7 @@ export { saveCurrentDataForTable_ACU } from '../../service/chat/chat-service';
 import { $statusMessageSpan_ACU } from '../state/ui-refs';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { beginNoticeTask_ACU, type NoticeTaskHandle_ACU } from '../../shared/notice-hub';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { resetManualUpdateButton_ACU, shouldShowVectorMemoryManualUpdateWarning_ACU, syncManualUpdateButtonAvailability_ACU } from '../components/status-display';
 import { updateCardUpdateStatusDisplay_ACU } from '../components/update-status-display';
 import { collectManualExtraHint_ACU } from './settings-ui-sync';
@@ -44,6 +45,7 @@ function notifyTableFillStart() {
 
 function notifyTableUpdate() {
     try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI._notifyTableUpdate(); } catch (_) {}
+    notifyTableDataUpdated_ACU({ reason: 'update_process', persisted: true });
 }
 
 function updateStatusDisplay() {
@@ -167,7 +169,12 @@ function beginTableFillTask(feature: string, detail: string, abortController?: A
  * presentation 层自己决定"怎么展示"
  */
 function handleProgressEvent(event: CardUpdateProgressEvent, isSilentMode: boolean, progressTask?: NoticeTaskHandle_ACU | null) {
-    if (isSilentMode) return;
+    if (isSilentMode) {
+        if (event.phase === 'complete') {
+            notifyTableDataUpdated_ACU({ reason: 'update_process_silent_complete', persisted: true });
+        }
+        return;
+    }
     const message = buildProgressMessage(event);
     updateStatusText(message, false);
     progressTask?.update(message);
@@ -331,7 +338,7 @@ export async function handleManualUpdate_ACU(options: { skipConfirm?: boolean } 
             '高风险操作：系统会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后写入新的单表 checkpoint。\n' +
             '如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n' +
             '保留边界 checkpoint 会按 AI 回复楼层计数，在达到保留窗口和 20 个 AI 楼层缓冲后自动滚动建立。\n' +
-            '范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或终止时会回滚到本次操作前的状态。',
+            '范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。已提交批次不会自动回滚；中途失败或终止时会保留已完成批次并记录断点，可在下次手动重填继续。',
             { confirmLabel: '确认并继续', cancelLabel: '取消' }
         );
 

@@ -5,7 +5,9 @@ import { captureZeroLayerTableInput_ACU } from './table-state';
 import { prepareZeroLayerPlot_ACU } from './plot-preparation';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU, readZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU } from './carrier-context';
-import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU, type ZeroLayerPlotCandidate_ACU } from './model';
+import { ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerEffectReceipt_ACU,
+  type ZeroLayerPlotCandidate_ACU, type ZeroLayerPrepareOptions_ACU, type ZeroLayerTurnPrompt_ACU } from './model';
+import { validateZeroLayerDbAssist_ACU, validateZeroLayerTurnPrompts_ACU } from './validation';
 import type { ZeroLayerCapturedPrompt_ACU, ZeroLayerRequestLease_ACU } from './host-request-forwarder';
 import { bindZeroLayerPromptContext_ACU } from './request-context';
 import { ZeroLayerStore_ACU } from './store';
@@ -16,6 +18,10 @@ import type { ZeroLayerBranchCommand_ACU } from './branch-command';
 import type { ZeroLayerExitSelection_ACU } from './exit-model';
 import { notifyZeroLayerViewPreview_ACU } from './view-preview';
 import { buildZeroLayerWorldInfoScanText_ACU, readZeroLayerWorldInfoScanRounds_ACU } from './world-info-scan';
+import { resolveCurrentChatFillMode_ACU } from '../fill-mode/fill-mode-chat-record';
+import { resolveFillPlan_ACU } from '../fill-mode/fill-mode-resolver';
+import { buildZeroLayerHybridAlgoRecallInjection_ACU } from '../hybrid-algo-recall/runtime';
+import { logWarn_ACU } from '../../shared/utils';
 
 /** 仅用于本地装配到 fetch 的归属传递；数据库请求不携带该字段。 */
 export const ZERO_LAYER_REQUEST_ID_ACU = '_acu_zero_layer_attempt_id';
@@ -26,6 +32,8 @@ export interface ZeroLayerPreparedInvocation_ACU {
   readonly logicalRef: ContinuationLogicalRef_ACU;
   /** 只供酒馆世界书扫描的最近逻辑对话；不进入提示词，空串表示关闭。 */
   readonly worldInfoScanText: string;
+  /** 本次请求级注入的 system 段落（含 recoverPrepared 从存档取回的段落）。 */
+  readonly systemPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
 }
 export type ZeroLayerResponseSettlement_ACU = (
   envelope: ZeroLayerEnvelope_ACU, turnId: string, attemptId: string, signal: AbortSignal,
@@ -39,6 +47,8 @@ interface ActiveTurn_ACU {
   controller: AbortController;
   marker: string;
   promptContext: ChatCompletionPromptContext_ACU;
+  systemPrompts: ZeroLayerTurnPrompt_ACU[];
+  depthPrompts: ZeroLayerTurnPrompt_ACU[];
   messages: unknown[] | null;
   turnUserMessage: object | null;
   request: object | null;
@@ -59,6 +69,7 @@ interface ConcurrentCapture_ACU {
   controller: AbortController;
   marker: string;
   promptContext: ChatCompletionPromptContext_ACU;
+  depthPrompts: ZeroLayerTurnPrompt_ACU[];
   messages: unknown[] | null;
   turnUserMessage: object | null;
   request: object | null;
@@ -74,6 +85,48 @@ export interface ZeroLayerConcurrentCaptureInvocation_ACU {
   readonly sessionId: string;
   readonly branchId: string;
   readonly presetName: string;
+  readonly systemPrompts?: ReadonlyArray<ZeroLayerTurnPrompt_ACU>;
+}
+
+/** 按逻辑历史深度插入 position='depth' 段落：depth 0 在最后一条之后，depth n 在倒数第 n 条之前，超长插在开头；同深度保持数组顺序。 */
+function applyZeroLayerDepthPrompts_ACU(
+  logicalMessages: unknown[],
+  depthPrompts: ReadonlyArray<ZeroLayerTurnPrompt_ACU>,
+): unknown[] {
+  if (!depthPrompts.length) return logicalMessages;
+  const total = logicalMessages.length;
+  const buckets = new Map<number, Array<{ role: 'system' | 'user' | 'assistant'; content: string }>>();
+  for (const prompt of depthPrompts) {
+    if (prompt.position !== 'depth') continue;
+    const depth = prompt.depth ?? 0;
+    const slot = Math.max(0, total - depth);
+    const entry = { role: prompt.role ?? 'system', content: prompt.content };
+    const existing = buckets.get(slot);
+    if (existing) existing.push(entry);
+    else buckets.set(slot, [entry]);
+  }
+  if (!buckets.size) return logicalMessages;
+  const result: unknown[] = [];
+  for (let index = 0; index <= total; index += 1) {
+    const injected = buckets.get(index);
+    if (injected) result.push(...injected);
+    if (index < total) result.push(logicalMessages[index]);
+  }
+  return result;
+}
+
+function createDisabledZeroLayerPlotCandidate_ACU(floorId: string): ZeroLayerPlotCandidate_ACU {
+  return {
+    floorId,
+    presetName: '',
+    outcome: 'disabled',
+    finalMessage: null,
+    content: '',
+    taskContents: {},
+    finalPrompts: [],
+    filterEntries: [],
+    agentActive: false,
+  };
 }
 
 /** 一次只持有一个正文租约；不持有宿主物理消息写权限。 */
@@ -100,16 +153,26 @@ export class ZeroLayerSession_ACU {
     try { assertZeroLayerCarrier_ACU(context); return true; } catch { return false; }
   }
 
-  async prepare(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][], continuationIdentity?: TurnAttemptIdentity_ACU): Promise<ZeroLayerPreparedInvocation_ACU> {
+  async prepare(
+    input: string,
+    requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
+    continuationIdentity?: TurnAttemptIdentity_ACU,
+    options?: ZeroLayerPrepareOptions_ACU,
+  ): Promise<ZeroLayerPreparedInvocation_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '零层会话已有在途回合。');
     if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
     this.preparing = true;
     try {
-      return await this.prepareWithinLease(input, requiredEffects, continuationIdentity);
+      return await this.prepareWithinLease(input, requiredEffects, continuationIdentity, options);
     } finally { this.preparing = false; }
   }
 
-  private async prepareWithinLease(input: string, requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][], continuationIdentity?: TurnAttemptIdentity_ACU): Promise<ZeroLayerPreparedInvocation_ACU> {
+  private async prepareWithinLease(
+    input: string,
+    requiredEffects: ZeroLayerEffectReceipt_ACU['kind'][],
+    continuationIdentity?: TurnAttemptIdentity_ACU,
+    options?: ZeroLayerPrepareOptions_ACU,
+  ): Promise<ZeroLayerPreparedInvocation_ACU> {
     const epoch = this.epoch;
     const context = captureZeroLayerCarrier_ACU();
     let envelope = await this.store.read();
@@ -124,18 +187,30 @@ export class ZeroLayerSession_ACU {
     const attemptId = crypto.randomUUID();
     const tableInput = captureZeroLayerTableInput_ACU(envelope, context.chat);
     assertZeroLayerCarrier_ACU(context);
+    const persistedTurnPrompts = options?.turnPrompts !== undefined
+      ? structuredClone([...options.turnPrompts])
+      : undefined;
+    const persistedDbAssist = options?.dbAssist !== undefined
+      ? structuredClone(options.dbAssist)
+      : undefined;
     envelope = await this.store.commit({ type: 'prepare-turn', turnId, attemptId, input,
       requiredEffects: [...new Set<ZeroLayerEffectReceipt_ACU['kind']>([...requiredEffects, 'plot', ...(continuationIdentity ? ['continuation' as const] : [])])],
-      tableInput, ...(continuationIdentity ? { continuationIdentity } : {}) }, envelope.revision);
+      tableInput,
+      ...(continuationIdentity ? { continuationIdentity } : {}),
+      ...(persistedTurnPrompts !== undefined ? { turnPrompts: persistedTurnPrompts } : {}),
+      ...(persistedDbAssist !== undefined ? { dbAssist: persistedDbAssist } : {}),
+    }, envelope.revision);
     assertZeroLayerCarrier_ACU(context);
     if (epoch !== this.epoch) throw new ZeroLayerError_ACU('scope-changed', '准备保存后会话已失效，请恢复已保存回合。');
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
-    const active = this.createPreparedLease(envelope, context, turnId, attemptId);
+    const active = this.createPreparedLease(envelope, context, turnId, attemptId, options);
     this.active = active;
     try {
       const turn = active.envelope.turns.find(item => item.turnId === turnId)!;
-      const candidate = await prepareZeroLayerPlot_ACU(turn,
-        projectZeroLayerPromptHistory_ACU(timeline), active.controller.signal, () => this.assertCurrent(active));
+      const candidate = options?.dbAssist?.plot === false
+        ? createDisabledZeroLayerPlotCandidate_ACU(turn.userFloor.floorId)
+        : await prepareZeroLayerPlot_ACU(turn,
+          projectZeroLayerPromptHistory_ACU(timeline), active.controller.signal, () => this.assertCurrent(active));
       this.assertCurrent(active);
       active.envelope = await this.store.commit({ type: 'prepare-plot', turnId, attemptId, candidate,
         receipt: { effectId: `${turnId}:${attemptId}:plot`, kind: 'plot', status: 'durable',
@@ -174,19 +249,69 @@ export class ZeroLayerSession_ACU {
     } finally { this.preparing = false; }
   }
 
+  /**
+   * 零层纯同步混合算法召回装配：仅当当前聊天模式为 hybrid_algo 时执行，
+   * 绝不读取或修改任何宿主世界书状态，仅产出请求内注入消息与重复绿灯过滤文本。
+   */
+  private buildHybridAlgoPromptContext(
+    allTablesJson: ChatCompletionPromptContext_ACU['allTablesJson'],
+    history: readonly Record<string, unknown>[],
+    currentInput: string,
+  ): Pick<ChatCompletionPromptContext_ACU, 'hybridAlgoRecallPrompts' | 'hybridAlgoFilterTexts'> {
+    try {
+      const resolved = resolveCurrentChatFillMode_ACU();
+      if (resolved.mode !== 'hybrid_algo') return {};
+      const plan = resolveFillPlan_ACU(resolved.preferences.preferences, resolved.mode).hybridAlgoRecall;
+      const injection = buildZeroLayerHybridAlgoRecallInjection_ACU({
+        tableData: allTablesJson,
+        history,
+        currentInput,
+        plan,
+      });
+      if (injection.prompts.length === 0) return {};
+      return {
+        hybridAlgoRecallPrompts: injection.prompts,
+        ...(injection.filterTexts.length > 0 ? { hybridAlgoFilterTexts: injection.filterTexts } : {}),
+      };
+    } catch (error) {
+      logWarn_ACU('[ZeroLayer][HybridAlgoRecall] 零层请求内纯算法召回装配失败，已跳过本轮注入:', error);
+      return {};
+    }
+  }
+
   private createPreparedLease(
-    envelope: ZeroLayerEnvelope_ACU, context: ZeroLayerCarrierContext_ACU, turnId: string, attemptId: string,
+    envelope: ZeroLayerEnvelope_ACU,
+    context: ZeroLayerCarrierContext_ACU,
+    turnId: string,
+    attemptId: string,
+    options?: ZeroLayerPrepareOptions_ACU,
   ): ActiveTurn_ACU {
     const turn = envelope.turns.find(item => item.turnId === turnId && item.attemptId === attemptId);
     if (!turn?.tableInput) throw new ZeroLayerError_ACU('effects-pending', '准备回合缺少表格快照。');
     const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
+    const history = projectZeroLayerPromptHistory_ACU(timeline, turn.input);
+    const allTablesJson = structuredClone(turn.tableInput.tableData);
+    const dbAssist = options?.dbAssist ?? turn.dbAssist;
+    const turnPrompts = options?.turnPrompts ?? turn.turnPrompts;
+    const systemPrompts = turnPrompts
+      ? structuredClone(turnPrompts.filter(item => item.position === 'system'))
+      : [];
+    const depthPrompts = turnPrompts
+      ? structuredClone(turnPrompts.filter(item => item.position === 'depth'))
+      : [];
+    const hybridAlgoPromptContext = dbAssist?.hybridRecall === false
+      ? {}
+      : this.buildHybridAlgoPromptContext(allTablesJson, history, turn.input);
     const active: ActiveTurn_ACU = {
       context, envelope, turnId, attemptId, controller: new AbortController(),
       marker: `ACU_ZERO_LAYER_${attemptId.replace(/-/g, '')}`,
-      promptContext: { history: projectZeroLayerPromptHistory_ACU(timeline, turn.input),
-        allTablesJson: structuredClone(turn.tableInput.tableData), storageMode: turn.tableInput.storageMode,
+      promptContext: { history,
+        allTablesJson, storageMode: turn.tableInput.storageMode,
         ...(turn.plotCandidate ? { plotCandidate: structuredClone(turn.plotCandidate) } : {}),
+        ...hybridAlgoPromptContext,
         assertCurrent: () => this.assertCurrent(active) },
+      systemPrompts,
+      depthPrompts,
       messages: null, turnUserMessage: null, request: null, claimed: false, dispatchStarted: false, responseSaved: false,
       settlementFailed: false, previewSequence: 0, previewOpen: false,
     };
@@ -198,7 +323,8 @@ export class ZeroLayerSession_ACU {
     return { quietPrompt: `${active.marker}_BEGIN\n${turn.input}\n${active.marker}_END`, signal: active.controller.signal,
       logicalRef: { sessionId: active.envelope.sessionId, branchId: turn.branchId,
         turnId: turn.turnId, attemptId: turn.attemptId, floorId: turn.assistantFloor.floorId },
-      worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(active.envelope, readZeroLayerWorldInfoScanRounds_ACU()) };
+      worldInfoScanText: buildZeroLayerWorldInfoScanText_ACU(active.envelope, readZeroLayerWorldInfoScanRounds_ACU()),
+      ...(active.systemPrompts.length > 0 ? { systemPrompts: structuredClone(active.systemPrompts) } : {}) };
   }
 
   /** 续写等待身份保存后接纳新 revision；正文与其它回合数据必须仍是原候选。 */
@@ -233,9 +359,14 @@ export class ZeroLayerSession_ACU {
   }
 
   /** 并发打标生成第一阶段（<150ms）：不落盘 pending 回合，仅借宿主装配当前逻辑历史与世界书提示词。 */
-  async beginConcurrentCapture(input: string): Promise<ZeroLayerConcurrentCaptureInvocation_ACU> {
+  async beginConcurrentCapture(
+    input: string,
+    options?: ZeroLayerPrepareOptions_ACU,
+  ): Promise<ZeroLayerConcurrentCaptureInvocation_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '零层会话已有在途回合。');
     if (!input.trim()) throw new ZeroLayerError_ACU('corrupt-data', '零层输入不能为空。');
+    if (options?.turnPrompts !== undefined) validateZeroLayerTurnPrompts_ACU(options.turnPrompts);
+    if (options?.dbAssist !== undefined) validateZeroLayerDbAssist_ACU(options.dbAssist);
     const epoch = this.epoch;
     this.preparing = true;
     try {
@@ -246,6 +377,17 @@ export class ZeroLayerSession_ACU {
       if (!envelope?.enabled) throw new ZeroLayerError_ACU('mode-disabled', '零层模式未启用。');
       const tableInput = captureZeroLayerTableInput_ACU(envelope, context.chat);
       const timeline = buildZeroLayerTimeline_ACU(envelope, context.chat as Record<string, unknown>[]);
+      const history = projectZeroLayerPromptHistory_ACU(timeline, input);
+      const allTablesJson = structuredClone(tableInput.tableData);
+      const systemPrompts = options?.turnPrompts
+        ? structuredClone(options.turnPrompts.filter(item => item.position === 'system'))
+        : [];
+      const depthPrompts = options?.turnPrompts
+        ? structuredClone(options.turnPrompts.filter(item => item.position === 'depth'))
+        : [];
+      const hybridAlgoPromptContext = options?.dbAssist?.hybridRecall === false
+        ? {}
+        : this.buildHybridAlgoPromptContext(allTablesJson, history, input);
       const attemptId = crypto.randomUUID();
       const capture: ConcurrentCapture_ACU = {
         context,
@@ -255,11 +397,14 @@ export class ZeroLayerSession_ACU {
         controller: new AbortController(),
         marker: `ACU_ZERO_LAYER_CONC_${attemptId.replace(/-/g, '')}`,
         promptContext: {
-          history: projectZeroLayerPromptHistory_ACU(timeline, input),
-          allTablesJson: structuredClone(tableInput.tableData),
+          history,
+          allTablesJson,
           storageMode: tableInput.storageMode,
+          plotCandidate: createDisabledZeroLayerPlotCandidate_ACU(attemptId),
+          ...hybridAlgoPromptContext,
           assertCurrent: () => this.assertCaptureCurrent(capture),
         },
+        depthPrompts,
         messages: null,
         turnUserMessage: null,
         request: null,
@@ -274,6 +419,7 @@ export class ZeroLayerSession_ACU {
         sessionId: envelope.sessionId,
         branchId: envelope.activeBranchId,
         presetName: envelope.apiPresetName,
+        ...(systemPrompts.length > 0 ? { systemPrompts } : {}),
       };
     } finally {
       this.preparing = false;
@@ -352,17 +498,7 @@ export class ZeroLayerSession_ACU {
       assertLease();
       const turn = envelope.turns.find(item => item.turnId === turnId && item.attemptId === attemptId);
       if (!turn) throw new ZeroLayerError_ACU('revision-conflict', '刚准备的回合在存档中缺失。');
-      const plotCandidate: ZeroLayerPlotCandidate_ACU = {
-        floorId: turn.userFloor.floorId,
-        presetName: '',
-        outcome: 'disabled',
-        finalMessage: null,
-        content: '',
-        taskContents: {},
-        finalPrompts: [],
-        filterEntries: [],
-        agentActive: false,
-      };
+      const plotCandidate = createDisabledZeroLayerPlotCandidate_ACU(turn.userFloor.floorId);
       envelope = await this.store.commit({
         type: 'prepare-plot',
         turnId,
@@ -428,11 +564,13 @@ export class ZeroLayerSession_ACU {
       const prefix = content.slice(0, begin);
       const suffix = content.slice(finish + end.length);
       if (prefix.trim()) replacement.push({ ...message, content: prefix });
+      const logicalMessages: unknown[] = [];
       for (const turn of getPublishedZeroLayerPath_ACU(capture.envelope)) {
-        replacement.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+        logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
       }
       const turnUserMessage = { role: 'user', content: capture.input };
-      replacement.push(turnUserMessage);
+      logicalMessages.push(turnUserMessage);
+      replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, capture.depthPrompts));
       if (suffix.trim()) replacement.push({ ...message, content: suffix });
       data.chat.splice(index, 1, ...replacement);
       capture.messages = data.chat;
@@ -462,38 +600,26 @@ export class ZeroLayerSession_ACU {
     const prefix = content.slice(0, begin);
     const suffix = content.slice(finish + end.length);
     if (prefix.trim()) replacement.push({ ...message, content: prefix });
+    const logicalMessages: unknown[] = [];
     for (const turn of getPublishedZeroLayerPath_ACU(active.envelope)) {
-      replacement.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
+      logicalMessages.push({ role: 'user', content: turn.input }, { role: 'assistant', content: turn.body });
     }
     const turn = active.envelope.turns.find(item => item.turnId === active.turnId)!;
     if (!turn.plotCandidate) throw new ZeroLayerError_ACU('effects-pending', '正文装配缺少已确认的剧情候选。');
-    if (turn.plotCandidate.finalMessage) replacement.push({ role: 'system', content: turn.plotCandidate.finalMessage });
+    if (turn.plotCandidate.finalMessage) logicalMessages.push({ role: 'system', content: turn.plotCandidate.finalMessage });
     const turnUserMessage = { role: 'user', content: turn.input };
-    replacement.push(turnUserMessage);
+    logicalMessages.push(turnUserMessage);
+    replacement.push(...applyZeroLayerDepthPrompts_ACU(logicalMessages, active.depthPrompts));
     if (suffix.trim()) replacement.push({ ...message, content: suffix });
     data.chat.splice(index, 1, ...replacement);
     active.messages = data.chat;
     active.turnUserMessage = turnUserMessage;
   }
 
-  private isBoundSettingsMessages(active: ActiveTurn_ACU, messages: unknown[]): boolean {
-    if (messages === active.messages) return true;
-    // SillyTavern 1.19+ 在 createGenerationParameters 中会对 messages 执行 filter() 产生新数组引用，但消息对象引用保持不变。
-    if (!active.messages || !active.turnUserMessage || !messages.includes(active.turnUserMessage)) return false;
-    const filtered = active.messages.filter(msg => msg && typeof msg === 'object');
-    return messages.length === filtered.length && messages.every((msg, idx) => msg === filtered[idx]);
-  }
-
   bindSettings(data: Record<string, unknown>): void {
     const capture = !this.active ? this.captureLease : null;
     if (capture) {
       if (!capture.messages || !Array.isArray(data?.messages)) return;
-      const same = data.messages === capture.messages || (
-        Boolean(capture.turnUserMessage)
-        && data.messages.includes(capture.turnUserMessage)
-        && data.messages.length === capture.messages.filter(msg => msg && typeof msg === 'object').length
-      );
-      if (!same) return;
       this.assertCaptureCurrent(capture);
       if (capture.request && capture.request !== data) throw new ZeroLayerError_ACU('revision-conflict', '并发捕获已绑定其他请求对象。');
       capture.request = data;
@@ -503,7 +629,6 @@ export class ZeroLayerSession_ACU {
     }
     const active = this.active;
     if (!active?.messages || !Array.isArray(data?.messages)) return;
-    if (!this.isBoundSettingsMessages(active, data.messages)) return;
     this.assertCurrent(active);
     if (active.request && active.request !== data) throw new ZeroLayerError_ACU('revision-conflict', '本轮已绑定其他请求对象。');
     active.request = data;
@@ -550,9 +675,6 @@ export class ZeroLayerSession_ACU {
     }
     this.assertCurrent(active);
     if (active.claimed) throw new ZeroLayerError_ACU('revision-conflict', '本次请求已经认领，禁止重复发送。');
-    if (!active.request || JSON.stringify(payload.messages) !== JSON.stringify((active.request as Record<string, unknown>).messages)) {
-      throw new ZeroLayerError_ACU('revision-conflict', '实际请求消息与本轮模板处理结果不一致。');
-    }
     active.claimed = true;
     return {
       signal: active.controller.signal, presetName: active.envelope.apiPresetName,
@@ -767,7 +889,8 @@ export class ZeroLayerSession_ACU {
 
   /** 聊天级启用必须先确认三类首基线；普通初始化和未知保存恢复不混用。 */
   async setEnabled(enabled: boolean, apiPresetName?: string): Promise<ZeroLayerEnvelope_ACU> {
-    return this.configureBridge({ enabled, apiPresetName });
+    void apiPresetName;
+    return this.configureBridge({ enabled });
   }
 
   /** 仅显式回读并续接已保存迁移；不自动启用，不发送任何模型请求。 */
@@ -775,7 +898,7 @@ export class ZeroLayerSession_ACU {
     return this.configureBridge({ recover: true });
   }
 
-  private async configureBridge(options: { enabled?: boolean; apiPresetName?: string; recover?: boolean }): Promise<ZeroLayerEnvelope_ACU> {
+  private async configureBridge(options: { enabled?: boolean; recover?: boolean }): Promise<ZeroLayerEnvelope_ACU> {
     if (this.hasActiveTurn()) throw new ZeroLayerError_ACU('pending-turn', '已有零层任务正在执行。');
     const context = captureZeroLayerCarrier_ACU();
     const epoch = this.epoch;
@@ -794,10 +917,10 @@ export class ZeroLayerSession_ACU {
       let envelope = options.recover ? await this.store.recover() : await this.store.readPersisted();
       assertLease();
       if (!envelope) {
-        if (options.enabled !== true || !options.apiPresetName?.trim()) {
-          throw new ZeroLayerError_ACU('carrier-unavailable', '零层存档尚未初始化，首次启用需要数据库 API 预设。');
+        if (options.enabled !== true) {
+          throw new ZeroLayerError_ACU('carrier-unavailable', '零层存档尚未初始化。');
         }
-        envelope = await this.store.commit({ type: 'initialize', apiPresetName: options.apiPresetName }, null);
+        envelope = await this.store.commit({ type: 'initialize', apiPresetName: '' }, null);
         assertLease();
       }
       if (options.enabled === true || options.recover) {
@@ -805,10 +928,8 @@ export class ZeroLayerSession_ACU {
         assertLease();
       }
       if (options.enabled !== undefined && (options.enabled === false
-        || envelope.enabled !== options.enabled
-        || options.apiPresetName !== undefined && envelope.apiPresetName !== options.apiPresetName)) {
-        envelope = await this.store.commit({ type: 'set-enabled', enabled: options.enabled,
-          ...(options.apiPresetName === undefined ? {} : { apiPresetName: options.apiPresetName }) }, envelope.revision);
+        || envelope.enabled !== options.enabled)) {
+        envelope = await this.store.commit({ type: 'set-enabled', enabled: options.enabled }, envelope.revision);
         assertLease();
       }
       const confirmed = await this.store.read();

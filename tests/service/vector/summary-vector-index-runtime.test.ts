@@ -76,7 +76,10 @@ vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
   loadVectorIndexRegistry_ACU: async () => ({ files: h.registry }),
   readVectorIndexJsonFile_ACU: (...a: any[]) => h.readSnapshot(...a),
 }));
-vi.mock('../../../src/service/ai/api-call', () => ({callAIWithPreset_ACU: (...a: any[]) => h.callAI(...a) }));
+vi.mock('../../../src/service/ai/api-call', () => ({
+  callAIWithPreset_ACU: (...a: any[]) => h.callAI(...a),
+  isApiPresetUnresolvedError_ACU: (error: any) => error?.name === 'ApiPresetUnresolvedError_ACU',
+}));
 vi.mock('../../../src/data/gateways/vector-embedding-gateway', () => ({ createEmbeddings_ACU: (...a: any[]) => h.createEmbeddings(...a) }));
 vi.mock('../../../src/service/settings/settings-readers', () => ({ getCurrentWorldbookConfig_ACU: () => ({ zeroTkOccupyMode: false, summaryVectorIndexModeEnabled: true }) }));
 vi.mock('../../../src/data/repositories/profile-repo', () => ({ globalMeta_ACU: { summaryVectorIndexModeGlobal: true } }));
@@ -187,6 +190,7 @@ beforeEach(() => {
 });
 
 import {
+  parseKeywords_ACU,
   processSummaryVectorIndexBeforeGeneration_ACU,
   resetSummaryVectorIndexRuntimeDedupeState_ACU,
 } from '../../../src/service/vector/summary-vector-index-runtime';
@@ -758,6 +762,35 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
     expect(applied).toHaveBeenCalledExactlyOnceWith('book', [{ uid: 1, type: 'constant' }, { uid: 2, type: 'constant' }]);
   });
 
+  it('向量模式与交火模式在 Rerank 失败时输出不同文案，且向量查询失败记 logError 并使用「本轮召回已终止」', async () => {
+    setVectorTableFixture_ACU(1);
+    h.vectorPlan = { kind: 'vector', overrides: { topK: 1, minScore: 0.1, candidateLimit: 10 }, rerankRequired: true };
+    h.chunks = h.rows.map((row: any, index: number) => chunk_ACU(row, `text-${index}`, [1, index * 0.1]));
+    h.config = defaultConfig_ACU({ rerankEndpoint: 'https://rerank.example/v1/rerank', rerankModel: 'bge-reranker', topK: 1, summaryIndexMinScore: 0.1, summaryIndexKeywordMinRows: 1, summaryIndexRecentFixedInjectCount: 0 });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('upstream error', { status: 503 })));
+    const vectorResult = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'vector rerank fail' });
+    expect(vectorResult).toMatchObject({ success: false, reason: 'vector_rerank_failed', mode: 'vector' });
+    const vectorLogs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(vectorLogs.some(msg => msg.includes('[向量表格]') && msg.includes('不会回退'))).toBe(true);
+    expect(vectorLogs.some(msg => msg.includes('本轮回退到 Embedding 排序'))).toBe(false);
+
+    vi.mocked(logError_ACU).mockClear();
+    h.vectorPlan = null;
+    h.config = defaultConfig_ACU({ rerankEndpoint: 'https://rerank.example/v1/rerank', rerankModel: 'bge-reranker', topK: 1, summaryIndexMinScore: 0.1, summaryIndexKeywordMinRows: 1, summaryIndexRecentFixedInjectCount: 0 });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('upstream error', { status: 503 })));
+    const crossfireResult = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'crossfire rerank fail' });
+    expect(crossfireResult.mode).toBe('crossfire');
+    const crossfireLogs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(crossfireLogs.some(msg => msg.includes('[交火模式纪要索引]') && msg.includes('本轮回退到 Embedding 排序'))).toBe(true);
+
+    vi.mocked(logError_ACU).mockClear();
+    h.createEmbeddings.mockRejectedValueOnce(new Error('embedding down'));
+    await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'embed fail wording' });
+    const embedLogs = vi.mocked(logError_ACU).mock.calls.map(c => String(c[0]));
+    expect(embedLogs.some(msg => msg.includes('本轮召回已终止'))).toBe(true);
+    expect(embedLogs.some(msg => msg.includes('已中止召回'))).toBe(false);
+  });
+
 });
 
 describe('processSummaryVectorIndexBeforeGeneration_ACU crossfire overwrite columns', () => {
@@ -1238,6 +1271,49 @@ describe.skip('processSummaryVectorIndexBeforeGeneration_ACU invalid snapshot re
     expect(h.writeTagData).not.toHaveBeenCalled();
     expect(h.saveChatStrict).not.toHaveBeenCalled();
     expect(h.clearInvalid).toHaveBeenCalledTimes(1);
+  });
+
+  it('T16：parseKeywords_ACU 先剥离 think/thinking/thought、取最后一个 <keywords>、单行回退且先去重后截断', () => {
+    // 思考块内含干扰 <keywords> 与多块取最后一个 + 属性空白容错
+    const withThink = '<think><keywords>干扰词A, 干扰词B</keywords></think><keywords>旧词</keywords>\n<keywords type="v2" >真词1, 真词2</ keywords >';
+    expect(parseKeywords_ACU(withThink)).toEqual(['真词1', '真词2']);
+
+    // 截断容错：缺闭合 </keywords>
+    expect(parseKeywords_ACU('<thinking>草稿</thinking><keywords >截断词1、截断词2')).toEqual(['截断词1', '截断词2']);
+
+    // 关键词：回退仅匹配当前行，不吞后续说明段落
+    const fallbackText = '<think>推理</think>\n关键词：红杉营地、失窃药箱\n以下是详细解释，不应被吞入关键词列表。';
+    expect(parseKeywords_ACU(fallbackText)).toEqual(['红杉营地', '失窃药箱']);
+
+    // 先去重再 slice(0, 24)：前 20 个重复词不挤占 24 个唯一词配额
+    const repeated = Array.from({ length: 20 }, () => '重复词');
+    const uniques = Array.from({ length: 25 }, (_, i) => `唯一词${i + 1}`);
+    const parsed = parseKeywords_ACU(`<keywords>${[...repeated, ...uniques].join(', ')}</keywords>`);
+    expect(parsed).toHaveLength(24);
+    expect(parsed[0]).toBe('重复词');
+    expect(parsed[23]).toBe('唯一词23');
+  });
+
+  it('T16：buildRecentContext_ACU 传给关键词 AI 前先剥离思考块、StatusPlaceHolderImpl 与 JSONPatch 块', async () => {
+    h.chat = [
+      {
+        is_user: false,
+        mes: '<think>私有思考噪声</think>主线对话<StatusPlaceHolderImpl>状态栏噪声</StatusPlaceHolderImpl><JSONPatch>{"op":"add"}</JSONPatch><b>关键线索</b>',
+      },
+      { is_user: true, mes: '继续调查' },
+    ];
+    h.config.keywordPromptGroup = [
+      { role: 'user', content: 'CTX:\n$RECENT_CONTEXT\nIN:$USER_INPUT' },
+    ];
+
+    await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'secret relic', source: 't16-recent-context' });
+
+    expect(h.callAI).toHaveBeenCalledTimes(1);
+    const promptContent = String(h.callAI.mock.calls[0][0][0].content || '');
+    expect(promptContent).toContain('AI: 主线对话关键线索');
+    expect(promptContent).not.toContain('私有思考噪声');
+    expect(promptContent).not.toContain('状态栏噪声');
+    expect(promptContent).not.toContain('"op":"add"');
   });
 
 });

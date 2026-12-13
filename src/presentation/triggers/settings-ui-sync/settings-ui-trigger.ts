@@ -27,6 +27,7 @@ import {
     waitForJsonTableLoadIdle_ACU,
 } from '../../../service/table/table-service';
 import { topLevelWindow_ACU } from '../../../shared/env';
+import { notifyTableDataUpdated_ACU } from '../../../shared/table-data-update-signal';
 import { logDebug_ACU, logWarn_ACU } from '../../../shared/utils';
 import { resolveCurrentChatFillMode_ACU } from '../../../service/fill-mode/fill-mode-chat-record';
 import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../../service/fill-mode/fill-mode-reconcile';
@@ -85,6 +86,7 @@ async function refreshRuntimeDataAndNotifyAfterAutoUpdate_ACU(): Promise<{ postC
     try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
     } catch (_) {}
+    notifyTableDataUpdated_ACU({ reason: 'auto_update_refresh', persisted: true });
     return postCommitWarnings.length ? { postCommitWarnings } : {};
 }
 
@@ -95,6 +97,7 @@ function handleAutoGroupedProgressEvent_ACU(event: CardUpdateProgressEvent, prog
     switch (event.phase) {
         case 'complete':
             if (typeof updateCardUpdateStatusDisplay_ACU === 'function') updateCardUpdateStatusDisplay_ACU();
+            notifyTableDataUpdated_ACU({ reason: 'auto_update_batch_complete', persisted: true });
             break;
         case 'retry':
             showToastr_ACU('warning', message, { timeOut: 5000 });
@@ -454,11 +457,17 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         failedGroupCount: result.failedGroups, diagnosticCode: result.diagnosticCode,
       });
     }
-    if (!result.aborted && result.failedGroups > 0) {
+    if (!result.aborted && (result.failedGroups > 0 || result.success === false)) {
         const firstError = Array.isArray(result.errors) && result.errors.length > 0 ? result.errors[0] : '';
-        showToastr_ACU('warning', firstError
-            ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
-            : `并发分组更新有 ${result.failedGroups} 组失败，请查看日志。`);
+        const errorCode = typeof result.diagnosticCode === 'string' && result.diagnosticCode.trim()
+            ? result.diagnosticCode.trim()
+            : undefined;
+        const message = result.failedGroups > 0
+            ? (firstError
+                ? `并发分组更新有 ${result.failedGroups} 组失败：${firstError}`
+                : `并发分组更新有 ${result.failedGroups} 组失败，请查看「高级工具 → 运行日志」。`)
+            : (firstError || '自动填表未完成，请查看「高级工具 → 运行日志」。');
+        showToastr_ACU('error', message, errorCode ? { code: errorCode } : {});
     }
     if (result.postCommitWarnings?.length) {
         showToastr_ACU('warning', [...new Set(result.postCommitWarnings.map(warning => warning.message))].join('\n'));
@@ -468,6 +477,9 @@ export function cancelPendingAutoFillEvent_ACU(): void {
         try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI._notifyTableUpdate(); } catch (_) {}
     }
     if (typeof updateCardUpdateStatusDisplay_ACU === 'function') updateCardUpdateStatusDisplay_ACU();
+    if (result.totalGroups > result.failedGroups || result.autoMergeSuccess) {
+        notifyTableDataUpdated_ACU({ reason: 'auto_update_complete', persisted: true });
+    }
     return result.success && !result.aborted && result.failedGroups === 0;
     } finally {
       performanceSpan.end({

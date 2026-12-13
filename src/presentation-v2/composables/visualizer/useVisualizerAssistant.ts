@@ -17,6 +17,7 @@ import {
 } from '../../../service/template-assistant/service';
 import { assertVisualizerDataOpsEditable_ACU } from '../../../service/visualizer/visualizer-data-ops';
 import { useToastStore } from '../../stores/toast-store';
+import { formatTemplateAssistantStopReason } from '../../copy/error-enum-labels';
 import {
   useVisualizerStore,
   type VisualizerAssistantTurnState,
@@ -165,11 +166,26 @@ export function buildVisualizerAssistantHighRiskItems(
   // 必须作为高风险项要求用户显式确认，未确认前不得应用（见 getTurnApplyBlockReason）。
   asList(result?.session?.v3RowIdGuardFindings).forEach((finding, index) => {
     const sheetKey = String(finding?.sheetKey || '').trim();
-    const beforeCount = Number(finding?.beforeRowCount ?? -1);
-    const afterCount = Number(finding?.afterRowCount ?? -1);
+    const missingRowIds = asList(finding?.missingRowIds).map(id => String(id).trim()).filter(Boolean);
+    const rawBefore = finding?.beforeRowCount;
+    const rawAfter = finding?.afterRowCount;
+    const hasCounts = rawBefore !== undefined && rawBefore !== null && rawAfter !== undefined && rawAfter !== null
+      && Number.isFinite(Number(rawBefore)) && Number.isFinite(Number(rawAfter))
+      && Number(rawBefore) >= 0 && Number(rawAfter) >= 0;
+    const missingSummary = missingRowIds.length > 0
+      ? `缺失 ${missingRowIds.length} 行（row_id: ${missingRowIds.slice(0, 5).join(', ')}${missingRowIds.length > 5 ? ' 等' : ''}）`
+      : '';
+    let detail = '';
+    if (hasCounts) {
+      detail = `行数由 ${Number(rawBefore)} 缩减到 ${Number(rawAfter)}${missingSummary ? `，${missingSummary}` : ''}`;
+    } else if (missingSummary) {
+      detail = missingSummary;
+    } else {
+      detail = '存在未请求的数据行缩减';
+    }
     const label = sheetKey
-      ? `row_id 集合缩减：${sheetKey} 的行由 ${beforeCount} 缩减到 ${afterCount}（AI 未显式请求删行，请确认是否允许）`
-      : `row_id 集合缩减：${beforeCount} → ${afterCount}（AI 未显式请求删行，请确认是否允许）`;
+      ? `row_id 集合缩减：${sheetKey} ${detail}（AI 未显式请求删行，请确认是否允许）`
+      : `row_id 集合缩减：${detail}（AI 未显式请求删行，请确认是否允许）`;
     add('v3_row_id_set_reduction', label, `v3-rowid:${index}:${sheetKey}`);
   });
 
@@ -196,23 +212,69 @@ export function buildVisualizerAssistantHighRiskItems(
   return items;
 }
 
+const MAX_ASSISTANT_PRIOR_TURNS = 6;
+const MAX_ASSISTANT_PRIOR_TEXT_CHARS = 2000;
+const MAX_ASSISTANT_PRIOR_FAILURE_RAW_CHARS = 800;
+
+function compactPriorAssistantText(turn: Extract<VisualizerAssistantTurn, { type: 'final' }>): string | undefined {
+  const failure = turn.result.session?.lastFailure;
+  const rawText = String(turn.result.aiRawText || '').trim()
+    || String(failure?.rawText || '').trim();
+  if (!rawText) {
+    const summary = String(turn.result.draft?.summary || '').trim();
+    return summary ? `[历史草稿摘要] ${summary}` : undefined;
+  }
+
+  // 失败轮次：仅保留有限长度的失败原文，避免大段无效输出无限堆叠。
+  if (failure) {
+    if (rawText.length <= MAX_ASSISTANT_PRIOR_FAILURE_RAW_CHARS) return rawText;
+    return `${rawText.slice(0, MAX_ASSISTANT_PRIOR_FAILURE_RAW_CHARS)}…（失败原文过长，已截断，原长 ${rawText.length} 字符）`;
+  }
+
+  // 成功轮次：短输出原样保留；超长输出压缩为结构化摘要 + 变更概览，防止多轮上下文膨胀。
+  if (rawText.length <= MAX_ASSISTANT_PRIOR_TEXT_CHARS) {
+    return rawText;
+  }
+  const draft: any = turn.result.draft;
+  const summary = String(draft?.summary || '').trim() || '已生成改表草稿';
+  const warnings = asList(draft?.warnings).map(item => String(item).trim()).filter(Boolean);
+  const diffGroups = buildVisualizerAssistantDiffGroups(
+    turn.result,
+    getResultAnchorSheetKey(turn.result) || turn.anchorSheetKey,
+  );
+  const diffLines = diffGroups.flatMap(group => group.items.map(item => `- ${group.title}: ${item}`));
+  const lines = [`[历史草稿摘要] ${summary}`];
+  if (draft?.protocolVersion === 3 && draft?.result?.action) {
+    const targetKey = draft.result.sheetKey ? ` (${draft.result.sheetKey})` : '';
+    lines.push(`动作: ${draft.result.action}${targetKey}`);
+  }
+  if (diffLines.length > 0) {
+    lines.push('主要变更:', ...diffLines.slice(0, 12));
+  }
+  if (warnings.length > 0) {
+    lines.push(`警告: ${warnings.join('；')}`);
+  }
+  const compacted = lines.join('\n');
+  return compacted.length <= MAX_ASSISTANT_PRIOR_TEXT_CHARS
+    ? compacted
+    : `${compacted.slice(0, MAX_ASSISTANT_PRIOR_TEXT_CHARS)}…`;
+}
+
 function buildPriorTurns(turns: VisualizerAssistantTurn[], currentSheetKey: string | null | undefined) {
   const anchorKey = String(currentSheetKey || '').trim();
-  return turns
-    .filter((turn): turn is Extract<VisualizerAssistantTurn, { type: 'final' }> =>
-      turn.type === 'final' && (!anchorKey || getResultAnchorSheetKey(turn.result) === anchorKey),
-    )
+  const matched = turns.filter((turn): turn is Extract<VisualizerAssistantTurn, { type: 'final' }> =>
+    turn.type === 'final' && (!anchorKey || getResultAnchorSheetKey(turn.result) === anchorKey),
+  );
+  return matched
+    .slice(-MAX_ASSISTANT_PRIOR_TURNS)
     .map(turn => {
-      const rawText = String(turn.result.aiRawText || '').trim()
-        || String(turn.result.session?.lastFailure?.rawText || '').trim()
-        || undefined;
       const failureMessage = turn.result.session?.lastFailure?.message;
       const user = failureMessage
         ? `${turn.userRequest}\n\n（上一轮输出未通过本地校验：${failureMessage}）`
         : turn.userRequest;
       return {
         user,
-        assistant: rawText,
+        assistant: compactPriorAssistantText(turn),
       };
     });
 }
@@ -372,20 +434,16 @@ export function useVisualizerAssistant() {
     && allHighRiskConfirmed.value
     && isLatestDraftForCurrentSheet.value
     && latestResult.value?.session?.stopReason !== 'repair_retry_capped'
-    && latestResult.value?.session?.stopReason !== 'environment_failure',
+    && latestResult.value?.session?.stopReason !== 'environment_failure'
+    && latestResult.value?.session?.stopReason !== 'context_budget_failure',
   );
 
   const sessionSummary = computed(() => {
     const session = latestResult.value?.session;
     if (!session) return '';
-    const stopReasonLabel: Record<string, string> = {
-      empty_operations: 'AI 未生成任何修改（可继续重试）',
-      repair_retry_capped: '修复重试已达上限',
-      environment_failure: 'SQLite 引擎不可用',
-    };
     const repairPart =
       session.repairRetriesUsed > 0 ? ` · 修复 ${session.repairRetriesUsed} 次` : '';
-    return `${stopReasonLabel[session.stopReason] || session.stopReason}${repairPart}`;
+    return `${formatTemplateAssistantStopReason(session.stopReason)}${repairPart}`;
   });
 
   const lastFailure = computed<TemplateAssistantFailureInfo_ACU | null>(() => {
@@ -396,6 +454,7 @@ export function useVisualizerAssistant() {
 
   const promptSegments = ref<TemplateAssistantPromptSegment_ACU[]>([]);
   const promptDirty = ref(false);
+  const promptMessage = ref<{ kind: 'info' | 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   function loadPromptSegments(): void {
     const saved = settings_ACU.templateAssistantPromptSegments;
@@ -410,22 +469,28 @@ export function useVisualizerAssistant() {
       promptSegments.value = buildPseudoRoleTemplateAssistantPromptSegments_ACU();
     }
     promptDirty.value = false;
+    promptMessage.value = null;
   }
 
   function savePrompt(): boolean {
     const result = setTemplateAssistantPrompt_ACU(promptSegments.value);
     if (!result.ok) {
-      toastStore.error(result.message || '提示词保存失败。', { muteable: false });
+      const text = result.message || '提示词保存失败。';
+      promptMessage.value = { kind: 'error', text };
+      toastStore.error(text, { muteable: false });
       return false;
     }
     promptDirty.value = false;
-    toastStore.success('提示词已保存，下一次会话生效。', { muteable: false });
+    const text = '提示词已保存，下一次会话生效。';
+    promptMessage.value = { kind: 'success', text };
+    toastStore.success(text, { muteable: false });
     return true;
   }
 
   function resetPrompt(): void {
     promptSegments.value = buildPseudoRoleTemplateAssistantPromptSegments_ACU();
     promptDirty.value = true;
+    promptMessage.value = { kind: 'info', text: '已载入默认提示词，保存后生效。' };
   }
 
   function addPromptSegment(position: 'top' | 'bottom'): void {
@@ -465,10 +530,14 @@ export function useVisualizerAssistant() {
           deletable: seg?.deletable !== false,
         }));
         promptDirty.value = true;
-        toastStore.success('提示词 JSON 已载入，保存后生效。', { muteable: false });
+        const text = '提示词 JSON 已载入，保存后生效。';
+        promptMessage.value = { kind: 'success', text };
+        toastStore.success(text, { muteable: false });
       })
       .catch((error: any) => {
-        toastStore.error(error?.message || '提示词 JSON 读取失败。', { muteable: false });
+        const text = error?.message || '提示词 JSON 读取失败。';
+        promptMessage.value = { kind: 'error', text };
+        toastStore.error(text, { muteable: false });
       });
   }
 
@@ -484,8 +553,11 @@ export function useVisualizerAssistant() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      promptMessage.value = { kind: 'success', text: '提示词 JSON 已导出。' };
     } catch (error: any) {
-      toastStore.error(error?.message || '提示词导出失败。', { muteable: false });
+      const text = error?.message || '提示词导出失败。';
+      promptMessage.value = { kind: 'error', text };
+      toastStore.error(text, { muteable: false });
     }
   }
 
@@ -596,7 +668,7 @@ export function useVisualizerAssistant() {
           requestSheetKey,
           result.session?.lastFailure?.rawText,
         );
-        toastStore.warning(visualizer.assistantErrorMessage, { muteable: false });
+        toastStore.error(visualizer.assistantErrorMessage, { muteable: false });
         return false;
       }
       visualizer.assistantLatestResult = result;
@@ -615,9 +687,14 @@ export function useVisualizerAssistant() {
       return true;
     } catch (error) {
       if (error instanceof TemplateAssistantSessionStoppedError_ACU) {
-        visualizer.assistantErrorMessage = error.message;
-        appendErrorTurn(error.message, requestSheetKey, (error as any)?.failureRawText);
-        toastStore.warning(error.message, { muteable: false });
+        const stopReasonText = formatTemplateAssistantStopReason((error as any)?.reason);
+        const displayMessage = error.message || stopReasonText || 'AI 改表助手会话已中断。';
+        visualizer.assistantErrorMessage = displayMessage;
+        appendErrorTurn(displayMessage, requestSheetKey, (error as any)?.failureRawText);
+        const stopCode = typeof (error as any)?.reason === 'string' && (error as any).reason.trim()
+          ? (error as any).reason.trim()
+          : undefined;
+        toastStore.error(displayMessage, stopCode ? { muteable: false, code: stopCode } : { muteable: false });
       } else {
         const message = error instanceof Error ? error.message : 'AI 改表助手执行失败。';
         visualizer.assistantErrorMessage = message;
@@ -788,14 +865,9 @@ export function useVisualizerAssistant() {
     if (turn.type !== 'final') return '';
     const session = turn.result.session;
     if (!session) return '';
-    const stopReasonLabel: Record<string, string> = {
-      empty_operations: 'AI 未生成任何修改（可继续重试）',
-      repair_retry_capped: '修复重试已达上限',
-      environment_failure: 'SQLite 引擎不可用',
-    };
     const repairPart =
       session.repairRetriesUsed > 0 ? ` · 修复 ${session.repairRetriesUsed} 次` : '';
-    return `${stopReasonLabel[session.stopReason] || session.stopReason}${repairPart}`;
+    return `${formatTemplateAssistantStopReason(session.stopReason)}${repairPart}`;
   }
 
   function getTurnWarnings(turn: VisualizerAssistantTurn): string[] {
@@ -851,6 +923,7 @@ export function useVisualizerAssistant() {
     lastFailure,
     promptSegments,
     promptDirty,
+    promptMessage,
     loadPromptSegments,
     savePrompt,
     resetPrompt,

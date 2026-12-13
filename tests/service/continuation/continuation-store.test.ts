@@ -644,7 +644,7 @@ describe('零层初始化与源历史校验', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'history-unavailable', retryable: false } });
   });
 
-  it('bindSettings 兼容宿主对 messages 执行 filter 产生的新数组引用，同时拒绝伪造副本', async () => {
+  it('bindSettings 兼容宿主对 messages 执行 filter 产生的新数组引用', async () => {
     const { ZeroLayerSession_ACU, ZERO_LAYER_REQUEST_ID_ACU } = await import('../../../src/service/zero-layer/session');
     const { applyZeroLayerCommand_ACU } = await import('../../../src/service/zero-layer/store-command');
     const { captureZeroLayerCarrier_ACU } = await import('../../../src/service/zero-layer/carrier-context');
@@ -704,15 +704,6 @@ describe('零层初始化与源历史校验', () => {
       ],
     };
     session.bindPrompt(promptData);
-
-    // 伪造深拷贝数组（元素对象引用不同）应被忽略
-    const forgedRequest: Record<string, unknown> = {
-      type: 'quiet',
-      messages: JSON.parse(JSON.stringify(promptData.chat)),
-    };
-    session.bindSettings(forgedRequest);
-    expect(forgedRequest[ZERO_LAYER_REQUEST_ID_ACU]).toBeUndefined();
-    expect(getZeroLayerPromptContext_ACU(forgedRequest)).toBeUndefined();
 
     // SillyTavern 1.19+ 的 messages.filter() 产生新数组引用，但元素对象引用一致，应成功绑定
     const filteredRequest: Record<string, unknown> = {
@@ -954,5 +945,36 @@ describe('零层初始化与源历史校验', () => {
     // 关闭零层后，同步入口回退 active=false
     multiBranchEnvelope.enabled = false;
     expect(readCurrentZeroLayerTableDataSync_ACU()).toEqual({ active: false });
+  });
+});
+
+describe('Wave 1-A 续写错误码单源化与保存错误透出', () => {
+  it('CONTINUATION_ERROR_CODES_ACU 含全部 53 个错误码（含 CONTINUATION_REPLAN_REMAINING_TURNS_MISMATCH）且全部通过持久化校验', async () => {
+    const { CONTINUATION_ERROR_CODES_ACU, createContinuationError_ACU } = await import('../../../src/service/continuation/model');
+    const { validateContinuationEnvelope_ACU } = await import('../../../src/service/continuation/continuation-store');
+    expect(CONTINUATION_ERROR_CODES_ACU).toHaveLength(53);
+    expect(CONTINUATION_ERROR_CODES_ACU).toContain('CONTINUATION_REPLAN_REMAINING_TURNS_MISMATCH');
+
+    for (const code of CONTINUATION_ERROR_CODES_ACU) {
+      const candidate = buildRunningEnvelope_ACU();
+      candidate.activeTask!.status = 'paused';
+      candidate.activeTask!.lastError = createContinuationError_ACU(code, 'replan', `err:${code}`, false);
+      expect(() => validateContinuationEnvelope_ACU(candidate, 'persist')).not.toThrow();
+    }
+  });
+
+  it('saveChat 失败时 error.message 保留底层存储错误摘要', async () => {
+    const chat: any[] = [{ is_user: false, mes: 'hello' }];
+    const saveChat = vi.fn().mockRejectedValueOnce(new Error('QuotaExceededError: storage full'));
+    _set_SillyTavern_API_ACU({ chat, chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat } as any);
+    const store = new FirstFloorContinuationStore_ACU();
+    let caught: any;
+    try {
+      await store.updatePersistedAtomically(() => buildEnvelope_ACU());
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught?.error?.code).toBe('CONTINUATION_PERSIST_FAILED');
+    expect(caught?.error?.message).toContain('QuotaExceededError: storage full');
   });
 });

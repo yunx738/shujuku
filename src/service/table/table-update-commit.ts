@@ -3,6 +3,7 @@ import { assertTableFillRequestCurrent_ACU, type TableFillRequestGuard_ACU } fro
 import { TableFillTargetStaleError_ACU } from '../../data/gateways/chat-message-snapshot';
 import type { SqlMutationResult } from '../../shared/table-storage-provider';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { notifyTableDataUpdated_ACU } from '../../shared/table-data-update-signal';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { ensureLegacyStorageMigratedBeforeWrite_ACU, persistTablesToChatMessage_ACU } from './table-service';
 import { ensureStorageProviderReady_ACU, reloadStorageProvider } from './table-storage-strategy';
@@ -132,16 +133,31 @@ function cloneTableData_ACU(data: TableDataObject_ACU): TableDataObject_ACU {
 
 /**
  * 原则：回放宽容、写入严格。persist 拒绝写入时按"谁的错"分类，决定调用方能否重试：
- * - 写时严格探针拒绝（本次增量叠加到目标楼层历史上不能严格回放，典型是 AI 重复插行
- *   撞 UNIQUE）→ 'model'：是这份 AI 结果的问题，历史没被写坏，chunk 级重试会把错误反馈
- *   给模型重新生成。
+ * - 写时严格探针拒绝中，若表现为表/列结构不匹配（has no column named / no such table / no such column）
+ *   或早期楼层增量导致后续楼层冲突（导致后续楼层 #N 无法严格回放）→ 'precondition'：
+ *   根因是 live/历史结构或后续楼层历史不兼容，重试 AI 只会继续撞墙，必须立刻停止重试。
+ * - 其余写时严格探针拒绝（典型是 AI 重复插行撞 UNIQUE）→ 'model'：是这份 AI 结果的问题，
+ *   历史没被写坏，chunk 级重试会把错误反馈给模型重新生成。
  * - 兼容只读门闸拒绝（聊天历史本身只能宽容回放）→ 'precondition'：重试 AI 修不好历史，
  *   必须在数据管理中显式恢复；不重试，避免浪费 AI 调用。
  * - 其余 → 'infrastructure'。
  */
-function classifyPersistRejection_ACU(error: string | undefined): TableUpdateCommitErrorCategory_ACU {
-  if (isAppendedOperationsWriteRejection_ACU(error)) return 'model';
+const WRITE_GUARD_NON_RETRYABLE_PATTERN_ACU = /\bhas no column named\b|\bno such table\b|\bno such column\b|导致后续楼层\s*#\d+\s*无法严格回放/i;
+
+export function classifyPersistRejection_ACU(error: string | undefined): TableUpdateCommitErrorCategory_ACU {
+  const message = typeof error === 'string' ? error : '';
+  if (isAppendedOperationsWriteRejection_ACU(error)) {
+    return WRITE_GUARD_NON_RETRYABLE_PATTERN_ACU.test(message) ? 'precondition' : 'model';
+  }
   if (isCompatReadonlyWriteRejection_ACU(error)) return 'precondition';
+  if (
+    message.includes('结构性 replay repair')
+    || message.includes('no full checkpoint anchor')
+    || message.includes('目标聊天已切换')
+    || message.includes('target AI message changed')
+  ) {
+    return 'precondition';
+  }
   return 'infrastructure';
 }
 
@@ -232,7 +248,7 @@ async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCo
   try {
     await runRegisteredRuntimeOnlyPendingFlush_ACU(resolvePendingScope_ACU(options), options.reason);
   } catch (error) {
-    logWarn_ACU(`[TableUpdateCommit] ${options.reason}: 运行时未落盘变更写回聊天失败，继续本次提交。`, error);
+    logError_ACU(`[TableUpdateCommit] ${options.reason}: 运行时未落盘变更写回聊天失败，继续本次提交。`, error);
   }
 }
 
@@ -318,7 +334,16 @@ export async function runTableUpdateCommit_ACU<T>(
         };
       }
       if (migration.migrated) {
-        await reloadStorageProvider();
+        const reloadResult = await reloadStorageProvider();
+        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+          const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+          logError_ACU(`[TableUpdateCommit] ${options.reason}: 旧存储迁移后运行时重载失败或降级：${reloadReason}`, reloadResult);
+          return {
+            success: false,
+            error: `旧存储迁移后运行时重载失败：${reloadReason}`,
+            errorCategory: 'infrastructure',
+          };
+        }
       }
       assertExpectedCommitScope_ACU(options, '迁移后');
       await flushRuntimeOnlyPendingBeforeCommit_ACU(options);
@@ -408,7 +433,13 @@ export async function runTableUpdateCommit_ACU<T>(
             saved = false;
           }
 
-          if (!options.chatView) _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
+          if (!options.chatView) {
+            _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
+            notifyTableDataUpdated_ACU({
+              reason: options.reason,
+              persisted: !options.skipChatSave && saved,
+            });
+          }
           return {
             success: true,
             value: applied.value,
@@ -424,14 +455,21 @@ export async function runTableUpdateCommit_ACU<T>(
       }, () => options.chatView ? [] : commitRevisionWriteSet);
     });
   } catch (error: any) {
+    let reloadFailureDetail = '';
     if (requiresRuntimeReload) {
       try {
-        await reloadStorageProvider();
+        const reloadResult = await reloadStorageProvider();
+        if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+          const reloadReason = [reloadResult.failureCode, reloadResult.error].filter(Boolean).join(': ') || '存储运行时重载失败或已降级';
+          reloadFailureDetail = `（回滚后运行时重载失败/降级：${reloadReason}）`;
+          logError_ACU(`[TableUpdateCommit] ${options.reason} runtime reload degraded/failed after persistence failure: ${reloadReason}`, reloadResult);
+        }
       } catch (reloadError) {
         logError_ACU(`[TableUpdateCommit] ${options.reason} failed to reload runtime after persistence failure:`, reloadError);
       }
     }
-    const message = error?.message || String(error);
+    const baseMessage = error?.message || String(error);
+    const message = reloadFailureDetail ? `${baseMessage}${reloadFailureDetail}` : baseMessage;
     if (error?.name === 'AbortError') {
       return { success: false, aborted: true, error: message, errorCategory: 'precondition' };
     }

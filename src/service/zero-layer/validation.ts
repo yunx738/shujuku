@@ -108,8 +108,11 @@ export function validateZeroLayerTurnPrompts_ACU(raw: unknown): asserts raw is Z
     requireZeroLayerValue_ACU(record_ACU(item), '回合附加提示词段必须为对象。');
     requireZeroLayerValue_ACU(id_ACU(item.id), '回合附加提示词段 id 必须为非空字符串。');
     requireZeroLayerValue_ACU(typeof item.content === 'string', '回合附加提示词段 content 必须为字符串。');
-    requireZeroLayerValue_ACU(item.position === 'system' || item.position === 'depth',
-      '回合附加提示词段 position 必须为 system 或 depth。');
+    requireZeroLayerValue_ACU(item.position === 'system' || item.position === 'depth' || item.position === 'input',
+      '回合附加提示词段 position 必须为 system、depth 或 input。');
+    if (item.position === 'input') {
+      requireZeroLayerValue_ACU(item.content.trim(), 'position 为 input 的回合附加提示词段 content 不能为空。');
+    }
     if (item.position === 'depth') {
       requireZeroLayerValue_ACU(integer_ACU(item.depth),
         'position 为 depth 的回合附加提示词段必须提供非负整数 depth。');
@@ -284,6 +287,8 @@ export function validateZeroLayerEnvelope_ACU(raw: unknown): ZeroLayerEnvelope_A
     && integer_ACU(raw.activationMessageCount) && raw.activationMessageCount > 0, '零层存档序号无效。');
   requireZeroLayerValue_ACU(typeof raw.seedBody === 'string' && typeof raw.enabled === 'boolean'
     && typeof raw.apiPresetName === 'string', '零层配置或开场白无效。');
+  requireZeroLayerValue_ACU(raw.disabledByUser === undefined || typeof raw.disabledByUser === 'boolean',
+    '零层用户关闭标记无效。');
   requireZeroLayerValue_ACU(Array.isArray(raw.branches) && raw.branches.length > 0
     && Array.isArray(raw.turns), '零层分支或回合列表无效。');
   const branchIds = new Set<string>();

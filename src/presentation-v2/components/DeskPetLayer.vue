@@ -148,24 +148,43 @@ function readViewport(): void {
 }
 
 let trackedVisualViewport: VisualViewport | null = null;
+let viewportRafId: number | null = null;
+
+function scheduleReadViewport(): void {
+  if (viewportRafId !== null) return;
+  const win = getAcuHostWindow();
+  if (typeof win.requestAnimationFrame === "function") {
+    viewportRafId = win.requestAnimationFrame(() => {
+      viewportRafId = null;
+      readViewport();
+    });
+  } else {
+    readViewport();
+  }
+}
 
 onMounted(() => {
   portalTarget.value = getAcuHostDocument().body;
   readViewport();
   const win = getAcuHostWindow();
-  win.addEventListener("resize", readViewport);
+  win.addEventListener("resize", scheduleReadViewport, { passive: true });
   if (win.visualViewport) {
     trackedVisualViewport = win.visualViewport;
-    trackedVisualViewport.addEventListener("resize", readViewport);
-    trackedVisualViewport.addEventListener("scroll", readViewport);
+    trackedVisualViewport.addEventListener("resize", scheduleReadViewport, { passive: true });
+    trackedVisualViewport.addEventListener("scroll", scheduleReadViewport, { passive: true });
   }
 });
 
 onBeforeUnmount(() => {
-  getAcuHostWindow().removeEventListener("resize", readViewport);
+  const win = getAcuHostWindow();
+  if (viewportRafId !== null && typeof win.cancelAnimationFrame === "function") {
+    win.cancelAnimationFrame(viewportRafId);
+    viewportRafId = null;
+  }
+  win.removeEventListener("resize", scheduleReadViewport);
   if (trackedVisualViewport) {
-    trackedVisualViewport.removeEventListener("resize", readViewport);
-    trackedVisualViewport.removeEventListener("scroll", readViewport);
+    trackedVisualViewport.removeEventListener("resize", scheduleReadViewport);
+    trackedVisualViewport.removeEventListener("scroll", scheduleReadViewport);
     trackedVisualViewport = null;
   }
 });

@@ -282,6 +282,28 @@ describe('群聊回读 JSONL header', () => {
     expect(request.mock.calls[0][0]).toBe('/api/chats/get');
     expect(mockIsTauriTavernHost).not.toHaveBeenCalled();
   });
+
+  it('verify 回读忽略 Luker 剥离的 extra.luker_generation_id、空 extra、undefined 与键序差异', async () => {
+    const localChat = [
+      { mes: '一', name: 'A', extra: { luker_generation_id: 'gen-1', token_count: 10 }, unused: undefined },
+      { name: 'B', mes: '二', extra: { luker_generation_id: 'gen-2' } },
+    ];
+    const persistedChat = [
+      { name: 'A', extra: { token_count: 10 }, mes: '一' },
+      { name: 'B', mes: '二' },
+    ];
+    Object.assign(mockSillyTavern, { chat: localChat, saveChat: vi.fn().mockResolvedValue(undefined) });
+    respond([header, ...persistedChat]);
+    await expect(saveChatToHostStrict_ACU({ verify: true })).resolves.toBeUndefined();
+  });
+
+  it('verify 回读遇到真实正文或 extra 业务字段差异时仍报错', async () => {
+    const localChat = [{ name: 'A', mes: '一', extra: { luker_generation_id: 'gen-1', custom: 'ok' } }];
+    const persistedChat = [{ name: 'A', mes: '一', extra: { custom: 'changed' } }];
+    Object.assign(mockSillyTavern, { chat: localChat, saveChat: vi.fn().mockResolvedValue(undefined) });
+    respond([header, ...persistedChat]);
+    await expect(saveChatToHostStrict_ACU({ verify: true })).rejects.toThrow('服务器消息与本轮楼层不一致');
+  });
 });
 
 describe('保存后只回读校验指定楼层字段', () => {

@@ -231,9 +231,9 @@ onBeforeUnmount(() => {
     padding: 0;
     border-top: 0;
     border-bottom: 1px solid var(--acu-border-2);
-    background: color-mix(in srgb, var(--acu-bg-0) 94%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: color-mix(in srgb, var(--acu-bg-0) 96%, transparent);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   .acu-mobile-panel-nav::before,

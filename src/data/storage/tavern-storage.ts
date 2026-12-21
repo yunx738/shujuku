@@ -10,6 +10,12 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { isExtensionMode } from '../../shared/runtime-env';
 import { ConfigStorageReadError_ACU, ConfigStorageWriteBlockedError_ACU } from './config-read';
 import { getSettingsPersistenceState_ACU, noteSettingsWrite_ACU, noteSettingsWriteFailed_ACU } from './settings-save-confirm';
+import {
+    _resetTavernSettingsPersistBatch_ACU,
+    isTavernSettingsPersistBatchActive_ACU,
+    markTavernSettingsPersistBatchDirty_ACU,
+    runWithTavernSettingsPersistBatch_ACU,
+} from './tavern-settings-batch';
 
 // ── 常量 ──
 import { idbWriteRequest_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
@@ -310,13 +316,94 @@ export function readSettingsWrittenAt_ACU(entries: any): number {
     return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function stampTavernSettingsWrittenAt_ACU(): void {
-    if (!tavernExtensionSettingsRoot_ACU) return;
+function stampTavernSettingsWrittenAt_ACU(): number {
+    if (!tavernExtensionSettingsRoot_ACU) return 0;
     const ns = getTavernSettingsNamespace_ACU();
-    if (!ns || typeof ns !== 'object') return;
+    if (!ns || typeof ns !== 'object') return 0;
     const previous = readSettingsWrittenAt_ACU(ns);
     if (loadedSettingsWrittenAt_ACU === null) loadedSettingsWrittenAt_ACU = previous;
-    ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU] = Math.max(Date.now(), previous + 1);
+    const next = Math.max(Date.now(), previous + 1);
+    ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU] = next;
+    return next;
+}
+
+function getHostRequestHeadersForVerify_ACU(): Record<string, string> {
+    try {
+        const ctx = (topLevelWindow_ACU as any)?.SillyTavern?.getContext?.();
+        const headers = typeof ctx?.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : null;
+        if (headers && typeof headers === 'object') return { ...headers, 'Content-Type': 'application/json' };
+    } catch { /* ignore */ }
+    return { 'Content-Type': 'application/json' };
+}
+
+/** 仅在保存确认超时准备报警前调用：只读核对服务器设置里的写入标记是否已达 targetWrittenAt。 */
+async function checkServerSettingsWrittenAt_ACU(targetWrittenAt: number): Promise<boolean> {
+    if (!(targetWrittenAt > 0)) return false;
+    const hostWin = topLevelWindow_ACU as any;
+    const fetchFn = typeof hostWin?.fetch === 'function'
+        ? hostWin.fetch.bind(hostWin)
+        : (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+    if (!fetchFn) return false;
+    try {
+        const response = await fetchFn('/api/settings/get', {
+            method: 'POST',
+            headers: getHostRequestHeadersForVerify_ACU(),
+            body: JSON.stringify({}),
+            cache: 'no-cache',
+        });
+        if (!response || !response.ok) return false;
+        const data = await response.json();
+        const rawSettings = data?.settings;
+        const parsed = typeof rawSettings === 'string' ? JSON.parse(rawSettings) : rawSettings;
+        const ns = parsed?.extension_settings?.__userscripts?.[TAVERN_SETTINGS_NAMESPACE_ACU];
+        return readSettingsWrittenAt_ACU(ns) >= targetWrittenAt;
+    } catch {
+        return false;
+    }
+}
+
+/** 合并同一次业务保存流程内的多次命名空间写入（如 globalMeta + profileSettings），仅刷新一次标记并请求一次宿主保存。 */
+export function runWithBatchedTavernSettingsSave_ACU<T>(fn: () => T): T {
+    return runWithTavernSettingsPersistBatch_ACU(fn, () => { persistTavernSettings_ACU(); });
+}
+
+function scheduleTavernSettingsPersist_ACU(): void {
+    if (isTavernSettingsPersistBatchActive_ACU()) {
+        markTavernSettingsPersistBatchDirty_ACU();
+        return;
+    }
+    persistTavernSettings_ACU();
+}
+
+const CANONICAL_COMPARE_MAX_CHARS_ACU = 512_000;
+
+function canonicalizeConfigValue_ACU(value: unknown): unknown {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(item => (item === undefined ? null : canonicalizeConfigValue_ACU(item)));
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+        if (key === TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU) continue;
+        const entry = record[key];
+        if (entry === undefined) continue;
+        out[key] = canonicalizeConfigValue_ACU(entry);
+    }
+    return out;
+}
+
+function areConfigStringsSemanticallyEqual_ACU(existing: unknown, next: string): boolean {
+    if (typeof existing !== 'string') return false;
+    if (existing === next) return true;
+    if (existing.length > CANONICAL_COMPARE_MAX_CHARS_ACU || next.length > CANONICAL_COMPARE_MAX_CHARS_ACU) return false;
+    const trimA = existing.trim();
+    const trimB = next.trim();
+    if (!(trimA.startsWith('{') && trimA.endsWith('}') && trimB.startsWith('{') && trimB.endsWith('}'))) return false;
+    try {
+        return JSON.stringify(canonicalizeConfigValue_ACU(JSON.parse(trimA)))
+            === JSON.stringify(canonicalizeConfigValue_ACU(JSON.parse(trimB)));
+    } catch {
+        return false;
+    }
 }
 
 /** 宿主从磁盘加载的写入标记：本会话首次写入前捕获；尚未写入时只读当前命名空间；酒馆设置不可用时为 null。 */
@@ -332,7 +419,7 @@ export function getLoadedTavernSettingsWrittenAt_ACU(): number | null {
 export function persistTavernSettings_ACU(): number {
     try {
         tryReadBridgeFromTop_ACU();
-        stampTavernSettingsWrittenAt_ACU();
+        const targetWrittenAt = stampTavernSettingsWrittenAt_ACU();
         const hostWindow = topLevelWindow_ACU as any;
         const localWindow: any = typeof window !== 'undefined' ? window : {};
         let save: (() => void) | null = null;
@@ -358,7 +445,12 @@ export function persistTavernSettings_ACU(): number {
         }
         const startedAt = Date.now();
         save();
-        return noteSettingsWrite_ACU({ direct, resave: save, startedAt });
+        return noteSettingsWrite_ACU({
+            direct,
+            resave: save,
+            startedAt,
+            ...(targetWrittenAt > 0 ? { verifyPersisted: () => checkServerSettingsWrittenAt_ACU(targetWrittenAt) } : {}),
+        });
     } catch (e) {
         logError_ACU('[TavernStorage] 持久化到酒馆设置失败, 回退到内存模式:', e);
         return noteSettingsWriteFailed_ACU();
@@ -507,7 +599,7 @@ export function getConfigStorage_ACU(): any {
                 const ns = getTavernSettingsNamespace_ACU();
                 if (ns) {
                     ns[key] = v;
-                    persistTavernSettings_ACU();
+                    scheduleTavernSettingsPersist_ACU();
                 }
             } else if (!FORBID_BROWSER_LOCAL_STORAGE_FOR_CONFIG_ACU && storage_ACU?.setItem) {
                 storage_ACU.setItem(key, v);
@@ -523,7 +615,7 @@ export function getConfigStorage_ACU(): any {
                 const ns = readTavernSettingsNamespace_ACU();
                 if (ns && Object.prototype.hasOwnProperty.call(ns, key)) {
                     delete ns[key];
-                    persistTavernSettings_ACU();
+                    scheduleTavernSettingsPersist_ACU();
                 }
             } else if (!FORBID_BROWSER_LOCAL_STORAGE_FOR_CONFIG_ACU && storage_ACU?.removeItem) {
                 storage_ACU.removeItem(key);
@@ -532,11 +624,11 @@ export function getConfigStorage_ACU(): any {
         },
         _isTavern: hasTavern,
     };
-    /** 酒馆模式下内容未变且没有未落盘写入时跳过，避免加载期重复请求宿主保存；未落盘时照常写入以便重试。 */
+    /** 酒馆模式下内容未变（含 JSON 键序/空白等价）且没有未落盘写入时跳过，避免重复打戳与请求宿主保存；未落盘时照常写入以便重试。 */
     storage.setItemIfChanged = (key: string, value: any): boolean => {
         const v = String(value);
         const ns = hasTavern ? readTavernSettingsNamespace_ACU() : null;
-        if (ns && Object.prototype.hasOwnProperty.call(ns, key) && ns[key] === v) {
+        if (ns && Object.prototype.hasOwnProperty.call(ns, key) && areConfigStringsSemanticallyEqual_ACU(ns[key], v)) {
             const state = getSettingsPersistenceState_ACU();
             if (state === 'confirmed' || state === 'pending') return false;
         }
@@ -589,4 +681,5 @@ export function _resetTavernStorageState_ACU(): void {
     _configLoadBackend_ACU = null;
     _configBackendStaleNotified_ACU = false;
     _configBackendStaleHandler_ACU = null;
+    _resetTavernSettingsPersistBatch_ACU();
 }

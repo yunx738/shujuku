@@ -13,12 +13,14 @@ const VISUALIZER_ACTIONS_SELECTOR_ACU = '.acu-vis-actions';
 const ASSISTANT_BUTTON_ID_ACU = 'acu-vis-assistant-btn';
 const ASSISTANT_HOST_ID_ACU = 'acu-vis-assistant-host';
 const ASSISTANT_DOCK_SELECTOR_ACU = '#acu-vis-assistant-dock';
-const LIFECYCLE_POLL_MS_ACU = 200;
+const LIFECYCLE_POLL_MS_ACU = 1000;
+const OBSERVER_THROTTLE_MS_ACU = 120;
 const DISABLE_AUTO_INIT_FLAG_ACU = '__ACU_DISABLE_TEMPLATE_ASSISTANT_ADDON_AUTO_INIT__';
 
 let addonInitialized_ACU = false;
 let lifecycleTimer_ACU: ReturnType<typeof globalThis.setInterval> | null = null;
 let visualizerObserver_ACU: MutationObserver | null = null;
+let observerSyncTimer_ACU: ReturnType<typeof globalThis.setTimeout> | null = null;
 let lastVisualizerOpen_ACU = false;
 let lastSheetKey_ACU: string | null = null;
 
@@ -112,23 +114,37 @@ export function syncVisualizerTemplateAssistantAddon_ACU(force = false) {
     lastVisualizerOpen_ACU = true;
 }
 
+function scheduleObserverSync_ACU() {
+    if (observerSyncTimer_ACU !== null) return;
+    observerSyncTimer_ACU = globalThis.setTimeout(() => {
+        observerSyncTimer_ACU = null;
+        if (getAddonDocument_ACU()?.hidden === true) return;
+        syncVisualizerTemplateAssistantAddon_ACU();
+    }, OBSERVER_THROTTLE_MS_ACU);
+}
+
 function startVisualizerObserver_ACU() {
     const doc = getAddonDocument_ACU();
     if (!doc?.body || typeof MutationObserver !== 'function') return;
 
     visualizerObserver_ACU = new MutationObserver(() => {
-        syncVisualizerTemplateAssistantAddon_ACU();
+        scheduleObserverSync_ACU();
     });
     visualizerObserver_ACU.observe(doc.body, { childList: true, subtree: true });
 }
 
 function startLifecyclePoll_ACU() {
     lifecycleTimer_ACU = globalThis.setInterval(() => {
+        if (getAddonDocument_ACU()?.hidden === true) return;
         syncVisualizerTemplateAssistantAddon_ACU();
     }, LIFECYCLE_POLL_MS_ACU);
 }
 
 export function stopVisualizerTemplateAssistantAddon_ACU() {
+    if (observerSyncTimer_ACU !== null) {
+        globalThis.clearTimeout(observerSyncTimer_ACU);
+        observerSyncTimer_ACU = null;
+    }
     if (visualizerObserver_ACU) {
         visualizerObserver_ACU.disconnect();
         visualizerObserver_ACU = null;

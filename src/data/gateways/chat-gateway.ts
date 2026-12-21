@@ -10,6 +10,9 @@
 
 import { jQuery_API_ACU, SillyTavern_API_ACU } from '../../shared/host-api';
 import { isTauriTavernHost_ACU } from '../../shared/host-detect';
+import { areChatValuesEquivalentForVerify_ACU } from '../../shared/chat-verify-normalize';
+
+export { areChatValuesEquivalentForVerify_ACU };
 import { cleanChatName_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { bumpTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
 import { getHostRequestHeaders_ACU } from './ai-gateway';
@@ -364,7 +367,7 @@ export async function saveChatToHostStrict_ACU({ verify = false, verifyFields = 
     await api.saveChat();
     if (context) {
         const messages = await readHostChatWithinContext_ACU(context);
-        if (verify && JSON.stringify(messages) !== JSON.stringify(context.chat)) {
+        if (verify && !areChatValuesEquivalentForVerify_ACU(messages, context.chat)) {
             throw new Error('聊天保存未获确认：服务器消息与本轮楼层不一致。');
         }
         if (verifyFields.length > 0) {
@@ -373,7 +376,7 @@ export async function saveChatToHostStrict_ACU({ verify = false, verifyFields = 
             }
             for (const { messageIndex, field } of verifyFields) {
                 const local = context.chat[messageIndex] as Record<string, unknown> | undefined;
-                if (JSON.stringify(messages[messageIndex]?.[field]) !== JSON.stringify(local?.[field])) {
+                if (!areChatValuesEquivalentForVerify_ACU(messages[messageIndex]?.[field], local?.[field], field)) {
                     throw new Error(`聊天保存未获确认：服务器第 ${messageIndex} 楼的 ${field} 与本轮写入不一致。`);
                 }
             }

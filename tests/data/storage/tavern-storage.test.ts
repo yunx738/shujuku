@@ -67,6 +67,7 @@ import {
   tavernSaveSettingsFn_ACU,
   _resetTavernStorageState_ACU,
   persistTavernSettings_ACU,
+  runWithBatchedTavernSettingsSave_ACU,
   getLoadedTavernSettingsWrittenAt_ACU,
   TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU,
 } from '../../../src/data/storage/tavern-storage';
@@ -463,6 +464,25 @@ describe('setItemIfChanged 写回收敛', () => {
     const keys = getConfigStorage_ACU().keys();
     expect(keys).toEqual(expect.arrayContaining(['same_key', 'mirror_only']));
     expect(keys).not.toContain('gone');
+  });
+
+  it('runWithBatchedTavernSettingsSave_ACU 合并多次写入为一次宿主保存与一次打戳', () => {
+    const store = getConfigStorage_ACU();
+    runWithBatchedTavernSettingsSave_ACU(() => {
+      store.setItemIfChanged('meta_key', '{"a":1}');
+      store.setItemIfChanged('profile_key', '{"b":2}');
+    });
+    expect(ns.meta_key).toBe('{"a":1}');
+    expect(ns.profile_key).toBe('{"b":2}');
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]).toBeGreaterThan(0);
+  });
+
+  it('JSON 键序与空白等价时 setItemIfChanged 跳过打戳与宿主保存', () => {
+    ns.json_key = '{ "b": 2, "a": 1 }';
+    expect(getConfigStorage_ACU().setItemIfChanged('json_key', '{"a":1,"b":2}')).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+    expect(ns[TAVERN_SETTINGS_WRITTEN_AT_KEY_ACU]).toBeUndefined();
   });
 });
 

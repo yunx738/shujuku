@@ -24,16 +24,20 @@ export type SettingsPersistenceSnapshot_ACU = {
 export type SettingsWriteOptions_ACU = {
     /** true：宿主 saveSettings 立即保存；false：saveSettingsDebounced 尾触发保存。 */
     direct: boolean;
-    /** 收到早于 confirmAfter 的事件时补发保存。 */
+    /** 收到早于 confirmAfter 的事件或超时静默重试时补发保存。 */
     resave: () => void;
     /** 调用宿主保存函数前记录的时间戳，避免防抖起点早于登记时刻。 */
     startedAt?: number;
+    /** 超时准备报警前可选的只读服务器落盘核对：返回 true 表示服务端已写入目标标记。 */
+    verifyPersisted?: () => Promise<boolean>;
 };
 
 /** ST 与 TT 的 DEFAULT_SAVE_EDIT_TIMEOUT 均为 debounce_timeout.relaxed。 */
 export const HOST_SETTINGS_DEBOUNCE_MS_ACU = 1000;
-export const SETTINGS_CONFIRM_GRACE_MS_ACU = 10_000;
+export const SETTINGS_CONFIRM_GRACE_MS_ACU = 30_000;
+export const SETTINGS_RETRY_CONFIRM_GRACE_MS_ACU = 15_000;
 export const SETTINGS_MAX_RESAVES_ACU = 2;
+export const SETTINGS_MAX_TIMEOUT_RESAVES_ACU = 2;
 
 let state_ACU: SettingsPersistenceState_ACU = 'confirmed';
 let latestWriteSeq_ACU = 0;
@@ -42,6 +46,8 @@ let lastFailedWriteSeq_ACU = 0;
 let lastWriteAt_ACU = 0;
 let confirmAfter_ACU = 0;
 let resaveCount_ACU = 0;
+let timeoutResaveCount_ACU = 0;
+let verifyToken_ACU = 0;
 let pendingWrite_ACU: SettingsWriteOptions_ACU | null = null;
 let timer_ACU: ReturnType<typeof setTimeout> | null = null;
 let installedSource_ACU: any = null;
@@ -107,19 +113,73 @@ function clearTimer_ACU(): void {
     timer_ACU = null;
 }
 
-function armTimeout_ACU(now: number): void {
+function confirmPendingWrite_ACU(): void {
+    verifyToken_ACU += 1;
+    confirmedWriteSeq_ACU = latestWriteSeq_ACU;
+    pendingWrite_ACU = null;
+    timeoutDeferredWhileHidden_ACU = false;
+    resaveCount_ACU = 0;
+    timeoutResaveCount_ACU = 0;
     clearTimer_ACU();
+    setState_ACU('confirmed');
+}
+
+function handleTimeoutAfterVerify_ACU(write: SettingsWriteOptions_ACU, seq: number, token: number, persisted: boolean): void {
+    if (token !== verifyToken_ACU || pendingWrite_ACU !== write || latestWriteSeq_ACU !== seq) return;
+    if (persisted) {
+        confirmPendingWrite_ACU();
+        return;
+    }
+    if (isHostDocumentHidden_ACU()) {
+        timeoutDeferredWhileHidden_ACU = true;
+        return;
+    }
+    if (timeoutResaveCount_ACU < SETTINGS_MAX_TIMEOUT_RESAVES_ACU) {
+        timeoutResaveCount_ACU += 1;
+        logWarn_ACU(`[设置保存确认] 暂未收到宿主确认，正在静默重试设置保存（第 ${timeoutResaveCount_ACU}/${SETTINGS_MAX_TIMEOUT_RESAVES_ACU} 次）。`);
+        try {
+            write.resave();
+        } catch (error) {
+            logError_ACU('[设置保存确认] 超时静默重试设置保存失败:', error);
+            markFailed_ACU(seq);
+            return;
+        }
+        const retryNow = Date.now();
+        confirmAfter_ACU = Math.max(confirmAfter_ACU, retryNow + (write.direct ? 0 : HOST_SETTINGS_DEBOUNCE_MS_ACU));
+        armTimeout_ACU(retryNow, true);
+        return;
+    }
+    logError_ACU('[设置保存确认] 宿主未确认设置保存，配置可能未写入磁盘。');
+    setState_ACU('unsaved');
+}
+
+function armTimeout_ACU(now: number, isRetry = false): void {
+    clearTimer_ACU();
+    const graceMs = isRetry ? SETTINGS_RETRY_CONFIRM_GRACE_MS_ACU : SETTINGS_CONFIRM_GRACE_MS_ACU;
     timer_ACU = setTimeout(() => {
         timer_ACU = null;
-        if (!pendingWrite_ACU) return;
+        const write = pendingWrite_ACU;
+        if (!write) return;
         if (isHostDocumentHidden_ACU()) {
             // 浏览器后台标签页会对防抖定时器与网络请求做唤醒节流；等切回前台后再给予确认宽限期，避免刚恢复可见时闪报“未写入磁盘”。
             timeoutDeferredWhileHidden_ACU = true;
             return;
         }
-        logError_ACU('[设置保存确认] 宿主未确认设置保存，配置可能未写入磁盘。');
-        setState_ACU('unsaved');
-    }, Math.max(0, confirmAfter_ACU - now) + SETTINGS_CONFIRM_GRACE_MS_ACU);
+        const seq = latestWriteSeq_ACU;
+        const token = ++verifyToken_ACU;
+        if (typeof write.verifyPersisted === 'function') {
+            try {
+                Promise.resolve(write.verifyPersisted()).then(
+                    ok => handleTimeoutAfterVerify_ACU(write, seq, token, ok === true),
+                    () => handleTimeoutAfterVerify_ACU(write, seq, token, false),
+                );
+            } catch {
+                handleTimeoutAfterVerify_ACU(write, seq, token, false);
+            }
+            return;
+        }
+        handleTimeoutAfterVerify_ACU(write, seq, token, false);
+    }, Math.max(0, confirmAfter_ACU - now) + graceMs);
 }
 
 function ensureInstalled_ACU(): boolean {
@@ -142,6 +202,7 @@ function ensureInstalled_ACU(): boolean {
 /** 每次调用宿主保存后登记一次写入，返回写入序号。 */
 export function noteSettingsWrite_ACU(options: SettingsWriteOptions_ACU): number {
     const seq = ++latestWriteSeq_ACU;
+    verifyToken_ACU += 1;
     if (!ensureInstalled_ACU()) {
         pendingWrite_ACU = null;
         timeoutDeferredWhileHidden_ACU = false;
@@ -156,6 +217,7 @@ export function noteSettingsWrite_ACU(options: SettingsWriteOptions_ACU): number
     pendingWrite_ACU = options;
     timeoutDeferredWhileHidden_ACU = false;
     resaveCount_ACU = 0;
+    timeoutResaveCount_ACU = 0;
     armTimeout_ACU(now);
     if (state_ACU !== 'unsaved') setState_ACU('pending');
     emitWrite_ACU(seq);
@@ -163,9 +225,11 @@ export function noteSettingsWrite_ACU(options: SettingsWriteOptions_ACU): number
 }
 
 function markFailed_ACU(seq: number): void {
+    verifyToken_ACU += 1;
     lastFailedWriteSeq_ACU = seq;
     pendingWrite_ACU = null;
     timeoutDeferredWhileHidden_ACU = false;
+    timeoutResaveCount_ACU = 0;
     clearTimer_ACU();
     setState_ACU('unsaved');
 }
@@ -184,12 +248,7 @@ export function onSettingsUpdated_ACU(now: number = Date.now()): void {
     const write = pendingWrite_ACU;
     if (!write) return;
     if (now >= confirmAfter_ACU) {
-        confirmedWriteSeq_ACU = latestWriteSeq_ACU;
-        pendingWrite_ACU = null;
-        timeoutDeferredWhileHidden_ACU = false;
-        resaveCount_ACU = 0;
-        clearTimer_ACU();
-        setState_ACU('confirmed');
+        confirmPendingWrite_ACU();
         return;
     }
     if (resaveCount_ACU >= SETTINGS_MAX_RESAVES_ACU) return;
@@ -245,6 +304,8 @@ export function _resetSettingsSaveConfirm_ACU(): void {
     lastWriteAt_ACU = 0;
     confirmAfter_ACU = 0;
     resaveCount_ACU = 0;
+    timeoutResaveCount_ACU = 0;
+    verifyToken_ACU += 1;
     pendingWrite_ACU = null;
     installedSource_ACU = null;
     listeners_ACU.clear();

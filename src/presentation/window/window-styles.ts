@@ -86,6 +86,13 @@ import { topLevelWindow_ACU } from '../../shared/env';
         z-index: 9999;
         animation: acuOverlayFadeIn 0.24s ease-out;
       }
+      @media (max-width: 860px) {
+        .acu-window-overlay {
+          backdrop-filter: none;
+          -webkit-backdrop-filter: none;
+          background: var(--acu-overlay-bg, rgba(0, 0, 0, 0.34));
+        }
+      }
       @keyframes acuOverlayFadeIn {
         from { opacity: 0; }
         to { opacity: 1; }

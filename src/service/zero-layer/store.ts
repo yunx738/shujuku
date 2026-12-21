@@ -1,6 +1,7 @@
 import {
   HostChatSaveNotStartedError_ACU, readChatFromHostStrict_ACU, saveChatToHostStrict_ACU,
 } from '../../data/gateways/chat-gateway';
+import { areChatValuesEquivalentForVerify_ACU } from '../../shared/chat-verify-normalize';
 import {
   assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU, physicalHistoryFingerprint_ACU,
   physicalHistorySnapshot_ACU, readZeroLayerCarrier_ACU, type ZeroLayerCarrierContext_ACU,
@@ -519,7 +520,7 @@ export class ZeroLayerStore_ACU {
         } else if (persisted?.exitManifest?.phase === 'committed') {
           // 已有普通后缀时基线允许沿普通写口演化，不能把旧 assignments 再写回。
           requireExit_ACU(pending ? exitAssignmentsMatch_ACU(messages, journal.assignments, 'after') && localAfter
-            : JSON.stringify(messages) === JSON.stringify(context.chat), '退出存档回读与当前完整聊天不一致。');
+            : areChatValuesEquivalentForVerify_ACU(messages, context.chat), '退出存档回读与当前完整聊天不一致。');
         } else {
           requireExit_ACU(exitAssignmentsMatch_ACU(messages, journal.assignments, 'before') && localBefore,
             '退出意图未保存，但普通来源已变化。');

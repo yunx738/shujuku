@@ -28,7 +28,8 @@ import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage'
 import { ConfigStorageReadError_ACU, readConfigObject_ACU } from '../../data/storage/config-read';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
-import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU} from '../../data/storage/tavern-storage';
+import { runWithTavernSettingsPersistBatch_ACU } from '../../data/storage/tavern-settings-batch';
+import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, isConfigLoadBackendStale_ACU, isTavernBridgeInitSettled_ACU, markConfigLoadBackend_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, setConfigBackendStaleHandler_ACU, _set_pendingSettingsReloadFromIdb_ACU, persistTavernSettings_ACU} from '../../data/storage/tavern-storage';
 import { getSettingsPersistenceSnapshot_ACU, type SettingsPersistenceState_ACU } from '../../data/storage/settings-save-confirm';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
@@ -530,18 +531,20 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
   // [剧情推进] 运行时世界书选择回写到当前角色卡槽位
   syncPlotWorldbookSelectionToCharacterStore_ACU();
 
-  // 业务编排：同步隔离码到 globalMeta + 持久化
+  // 业务编排：合并 globalMeta 与 profileSettings 落盘，单次 saveSettings_ACU 最多触发一次宿主保存与打戳
   const writeSeqBefore = getSettingsPersistenceSnapshot_ACU().latestWriteSeq;
   const code = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '');
-  if (globalMeta_ACU && typeof globalMeta_ACU === 'object') {
-    globalMeta_ACU.activeIsolationCode = code;
-    if (code) addDataIsolationHistory_ACU(code, { save: false });
-    normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
-    saveGlobalMeta_ACU();
-  }
-
-  // 数据层：纯存储持久化
-  if (persistSettingsToStorage_ACU(settings_ACU, code) === false) {
+  const profileSaved = runWithTavernSettingsPersistBatch_ACU(() => {
+    if (globalMeta_ACU && typeof globalMeta_ACU === 'object') {
+      globalMeta_ACU.activeIsolationCode = code;
+      if (code) addDataIsolationHistory_ACU(code, { save: false });
+      normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
+      saveGlobalMeta_ACU();
+    }
+    // 数据层：纯存储持久化
+    return persistSettingsToStorage_ACU(settings_ACU, code);
+  }, () => { persistTavernSettings_ACU(); });
+  if (profileSaved === false) {
       return { saved: false, storageType: 'memory', code: 'storage_error', error: '设置持久化失败。' };
   }
 

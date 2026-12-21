@@ -81,7 +81,10 @@ export function useSqliteRuntimeDiagnostic() {
   }
 
   onMounted(() => {
-    timer = setInterval(refresh, HEALTH_REFRESH_INTERVAL_MS);
+    timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      refresh();
+    }, HEALTH_REFRESH_INTERVAL_MS);
   });
   onUnmounted(() => {
     if (timer !== undefined) clearInterval(timer);

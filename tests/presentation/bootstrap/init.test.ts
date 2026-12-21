@@ -9,7 +9,7 @@ const m = vi.hoisted(() => ({
   chatMutationHandlers: new Map<string, (data: any) => Promise<void>>(),
   generationStarted: undefined as undefined | ((type: any, params: any, dryRun: any) => void),
   generationEnded: undefined as undefined | ((messageId: any) => void),
-  generationStopped: undefined as undefined | (() => void),
+  generationStopped: undefined as undefined | ((...args: any[]) => void),
   messageSent: undefined as undefined | ((messageId: any) => Promise<void>),
   messageReceived: undefined as undefined | ((messageId?: any, type?: any) => void | Promise<boolean>),
   characterMessageRendered: undefined as undefined | ((messageId?: any, type?: any) => void),
@@ -56,7 +56,7 @@ const m = vi.hoisted(() => ({
   optimizationEventEpoch: 0,
   cancelPendingAutoFill: vi.fn(),
   autoFillEventEpoch: 0,
-  generationStoppedHandlers: new Set<() => void>(),
+  generationStoppedHandlers: new Set<(...args: any[]) => void>(),
   bindInternalGeneration: vi.fn(),
   consumeInternalGeneration: vi.fn(() => null),
   bindSimulationInternalGeneration: vi.fn(),
@@ -199,7 +199,7 @@ beforeAll(async () => {
       await m.messageUpdated(args[0]);
       for (const listener of m.messageUpdatedListeners) await listener(args[0]);
     } else if (event === 'generation_stopped') {
-      m.generationStopped?.();
+      m.generationStopped?.(...args);
     } else if (event === 'generation_ended') {
       await m.generationEnded?.(args[0]);
       m.publicCompletionObserver(event, ...args);
@@ -229,9 +229,9 @@ beforeAll(async () => {
     if (event === 'character_message_rendered') m.characterMessageRendered = callback;
     if (event === 'generation_stopped') {
       m.generationStoppedHandlers.add(callback);
-      m.generationStopped = () => {
+      m.generationStopped = (...stopArgs: any[]) => {
         for (const handler of m.generationStoppedHandlers) {
-          try { handler(); } catch { /* 宿主逐监听器隔离异常 */ }
+          try { handler(...stopArgs); } catch { /* 宿主逐监听器隔离异常 */ }
         }
       };
     }
@@ -2739,6 +2739,156 @@ describe('SillyTavern-Auto-Rewrite 原生适配', () => {
     m.autoFillSchedulingPendingCount = 0;
     await m.api.eventSource.emit('message_updated', 1);
     expect(m.syncSwipeBody).toHaveBeenCalledTimes(1);
+  });
+
+  it('AutoRewriteAPI 明确判定本轮不重写时，不延后初稿填表', async () => {
+    vi.useFakeTimers();
+    (globalThis as any)[runtimeSymbol] = { disable: vi.fn() };
+    (globalThis as any).AutoRewriteAPI = {
+      isPendingForMessage: vi.fn(() => false),
+      isRewriting: vi.fn(() => false),
+      subscribe: vi.fn(() => () => {}),
+    };
+    m.api.extensionSettings = {
+      rewrite_writer: { auto: true, feedback: '请重写' },
+    };
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [
+      { is_user: false, is_system: false, mes: '开场白' },
+      { is_user: true, is_system: false, mes: '你好' },
+    ];
+    try {
+      await m.generationStarted!('normal', {}, false);
+      m.api.chat.push({ is_user: false, is_system: false, mes: '初稿A', swipe_id: 0, swipes: ['初稿A'], extra: {} });
+      await m.generationEnded!(2);
+      await m.messageReceived!(2, 'normal');
+      await vi.runAllTimersAsync();
+      expect(m.autoUpdate).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (globalThis as any).AutoRewriteAPI;
+    }
+  });
+
+  it('Auto-Rewrite 初稿被延后后若未结算即取消，自动回退触发填表与优化', async () => {
+    vi.useFakeTimers();
+    const listeners = new Set<(payload: any) => void>();
+    let pending = true;
+    const api = {
+      isPendingForMessage: vi.fn(() => pending),
+      isRewriting: vi.fn(() => false),
+      subscribe: vi.fn((cb: (payload: any) => void) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      }),
+    };
+    (globalThis as any)[runtimeSymbol] = { disable: vi.fn() };
+    (globalThis as any).AutoRewriteAPI = api;
+    m.api.extensionSettings = {
+      rewrite_writer: { auto: true, feedback: '请重写' },
+    };
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [
+      { is_user: false, is_system: false, mes: '开场白' },
+      { is_user: true, is_system: false, mes: '你好' },
+    ];
+    try {
+      await m.generationStarted!('normal', {}, false);
+      m.api.chat.push({ is_user: false, is_system: false, mes: '初稿A', swipe_id: 0, swipes: ['初稿A'], extra: {} });
+      await m.generationEnded!(2);
+      await m.messageReceived!(2, 'normal');
+      await vi.runAllTimersAsync();
+      expect(m.autoUpdate).not.toHaveBeenCalled();
+
+      pending = false;
+      for (const listener of listeners) listener({ pending: false, running: false, index: null });
+      await vi.runAllTimersAsync();
+      expect(m.autoUpdate).toHaveBeenCalledTimes(1);
+      expect(m.handleNewMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (globalThis as any).AutoRewriteAPI;
+    }
+  });
+});
+
+describe('宿主事件串扰防护（TavernHelper GENERATION_STOPPED / 嵌套 quiet / 僵尸上下文）', () => {
+  it('忽略携带字符串 generationId 的外部 GENERATION_STOPPED，避免误清发送意图与在途正文状态', async () => {
+    vi.useFakeTimers();
+    m.currentChatKey = 'chat-a';
+    m.api.chat = [{ is_user: false, is_system: false, mes: '开场白' }];
+    await m.generationStarted!('normal', {}, false);
+    const activeCount = m.gate.activeGenerations.length;
+    m.clearUserSendIntent.mockClear();
+    m.cancelPendingAutoFill.mockClear();
+
+    (m.generationStopped as (id?: unknown) => void)?.('th-quiet-job-1');
+    expect(m.clearUserSendIntent).not.toHaveBeenCalled();
+    expect(m.cancelPendingAutoFill).not.toHaveBeenCalled();
+    expect(m.gate.activeGenerations).toHaveLength(activeCount);
+
+    m.api.chat.push({ is_user: false, is_system: false, mes: '正文完成' });
+    await m.messageReceived!(1, 'normal');
+    await vi.runAllTimersAsync();
+    expect(m.autoUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('GENERATION_AFTER_COMMANDS 在 STARTED 后插入 quiet 上下文时仍绑定到同类型正文上下文', async () => {
+    m.api.chat = [{ is_user: false, is_system: false, mes: '开场白' }];
+    m.input = '用户发送内容';
+    m.isQuiet.mockImplementation((type: any, params: any) => type === 'quiet' || Boolean(params?.quiet_prompt));
+    try {
+      m.generationStarted!('normal', {}, false);
+      const bodyCtx = m.gate.activeGenerations.at(-1);
+      m.generationStarted!('quiet', { quiet_prompt: '后台检索' }, false);
+      m.evaluatePlot.mockReturnValueOnce({ process: true, reason: 'fresh_send_intent' });
+      m.strategy2.mockResolvedValueOnce({ action: 'skip' });
+      await m.api.eventSource.emit('after_commands', 'normal', {}, false);
+      expect(m.evaluatePlot).toHaveBeenCalledWith('normal', {}, false, bodyCtx);
+      expect(m.clearUserSendIntent).toHaveBeenCalledWith(bodyCtx);
+    } finally {
+      m.isQuiet.mockImplementation(() => false);
+    }
+  });
+
+  it('点击发送按钮时仅在停止键隐藏且正文上下文超过 3s 时清理僵尸正文并保留 quiet 上下文', async () => {
+    m.isQuiet.mockImplementation((type: any, params: any) => type === 'quiet' || Boolean(params?.quiet_prompt));
+    let sendBtn = document.getElementById('send_but');
+    if (!sendBtn) {
+      sendBtn = document.createElement('div');
+      sendBtn.id = 'send_but';
+      document.body.appendChild(sendBtn);
+    }
+    let stopBtn = document.getElementById('mes_stop');
+    if (!stopBtn) {
+      stopBtn = document.createElement('div');
+      stopBtn.id = 'mes_stop';
+      document.body.appendChild(stopBtn);
+    }
+    try {
+      const now = Date.now();
+      const staleContent = { seq: 1, type: 'normal', params: {}, dryRun: false, at: now - 5000 };
+      const quietCtx = { seq: 2, type: 'quiet', params: { quiet_prompt: '后台' }, dryRun: false, at: now - 5000 };
+      const freshContent = { seq: 3, type: 'normal', params: {}, dryRun: false, at: now - 500 };
+
+      // 1) 停止键可见时不清理
+      stopBtn.style.display = 'flex';
+      m.gate.activeGenerations = [staleContent, quietCtx];
+      sendBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(m.gate.activeGenerations).toEqual([staleContent, quietCtx]);
+
+      // 2) 停止键隐藏但存在 3s 内新建正文上下文时不清理
+      stopBtn.style.display = 'none';
+      m.gate.activeGenerations = [freshContent, quietCtx];
+      sendBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(m.gate.activeGenerations).toEqual([freshContent, quietCtx]);
+
+      // 3) 停止键隐藏且仅剩陈旧正文上下文时清理僵尸正文、保留 quiet 上下文
+      m.gate.activeGenerations = [staleContent, quietCtx];
+      sendBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(m.gate.activeGenerations).toEqual([quietCtx]);
+    } finally {
+      m.isQuiet.mockImplementation(() => false);
+      stopBtn.style.display = '';
+    }
   });
 });
 

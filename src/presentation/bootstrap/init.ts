@@ -161,6 +161,36 @@ function clearRuntimeForNoActiveChat_ACU(chatFileName: unknown): void {
 }
 
 const sendIntentDocuments_ACU = new WeakSet<Document>();
+const CONTENT_GEN_STALE_MS_ACU = 3000;
+
+/**
+ * 宿主 Generate 在进入 showStopButton 前提前退出（如 slash 指令拦截、pingServer 失败、stale epoch）
+ * 时不会派发 GENERATION_ENDED/GENERATION_STOPPED，导致 activeGenerations 残留“僵尸正文上下文”，
+ * 进而在下次用户点击发送时让 markUserSendIntent_ACU() 静默丢弃意图。
+ * 仅在明确确认宿主空闲（停止键存在且隐藏、非剧情规划中、无 3s 内新建正文上下文）时清理残留正文项，
+ * 保留仍在途的 quiet/dryRun/automatic_trigger 后台上下文。
+ */
+function clearStaleContentGenerationsBeforeSend_ACU(doc: Document): void {
+  if (!hasActiveContentGeneration_ACU() || isProcessing_Plot_ACU || isPlotPlanningInFlight_ACU()) return;
+  if (doc.body?.dataset?.generating === 'true') return;
+  const stopButton = doc.getElementById('mes_stop');
+  if (!stopButton) return;
+  const display = stopButton.style.display || doc.defaultView?.getComputedStyle?.(stopButton)?.display;
+  if (display !== 'none') return;
+  const now = Date.now();
+  const hasRecentOrUnknownContent = generationGate_ACU.activeGenerations.some(item => {
+    const isContent = !item.dryRun
+      && !isQuietLikeGeneration_ACU(item.type, item.params)
+      && !item.params?.automatic_trigger;
+    return isContent && (typeof item.at !== 'number' || !Number.isFinite(item.at) || (now - item.at) < CONTENT_GEN_STALE_MS_ACU);
+  });
+  if (hasRecentOrUnknownContent) return;
+  generationGate_ACU.activeGenerations = generationGate_ACU.activeGenerations.filter(item =>
+    Boolean(item.dryRun)
+    || isQuietLikeGeneration_ACU(item.type, item.params)
+    || Boolean(item.params?.automatic_trigger),
+  );
+}
 
 // MESSAGE_SENT 监听器里用户楼层补写的等待上限：补写经宿主串行保存队列提交，
 // 队列挂起时永不返回；宿主 eventSource.emit 对监听器逐个 await，监听器不返回
@@ -174,7 +204,10 @@ function installSendIntentCaptureHooks_ACU() {
     // 文档级捕获不依赖发送控件的节点身份，宿主重建控件后仍然有效。
     const onSend = (event: Event): void => {
       const target = event.target as Element | null;
-      if (target?.closest?.('#send_but')) markUserSendIntent_ACU();
+      if (target?.closest?.('#send_but')) {
+        clearStaleContentGenerationsBeforeSend_ACU(doc);
+        markUserSendIntent_ACU();
+      }
     };
     for (const eventType of ['click', 'pointerup', 'touchend']) {
       doc.addEventListener(eventType, onSend, true);
@@ -183,7 +216,10 @@ function installSendIntentCaptureHooks_ACU() {
       const target = event.target as Element | null;
       if (!target?.closest?.('#send_textarea') || event.isComposing || event.shiftKey) return;
       const key = event.key || event.code;
-      if (key === 'Enter' || key === 'NumpadEnter') markUserSendIntent_ACU();
+      if (key === 'Enter' || key === 'NumpadEnter') {
+        clearStaleContentGenerationsBeforeSend_ACU(doc);
+        markUserSendIntent_ACU();
+      }
     }, true);
     sendIntentDocuments_ACU.add(doc);
   } catch (e) {
@@ -254,6 +290,100 @@ export   function mainInitialize_ACU() {
           isCurrentChat: () => boolean;
         };
         let pendingAutoRewriteJob: PendingAutoRewriteJob | null = null;
+        type DeferredAutoRewriteTurn = {
+          index: number;
+          chatKey: string;
+          isolationKey: string;
+          generationSeq?: number;
+          isCurrentChat: () => boolean;
+          isCurrentEvent: () => boolean;
+          isOptimizationCurrent: () => boolean;
+          isStopped: () => boolean;
+        };
+        let deferredAutoRewriteTurn: DeferredAutoRewriteTurn | null = null;
+        const subscribedAutoRewriteApis = new WeakSet<object>();
+        const deferredAutoRewriteReceiver = new PassiveCompletionReceiver_ACU();
+        const getHostAutoRewriteApi = (): any => {
+          const hostWin = getHostWindow();
+          return (hostWin as any)?.AutoRewriteAPI ?? (globalThis as any)?.AutoRewriteAPI ?? null;
+        };
+        const ensureAutoRewriteAbortFallback = (): void => {
+          const api = getHostAutoRewriteApi();
+          if (!api || typeof api.subscribe !== 'function' || subscribedAutoRewriteApis.has(api)) return;
+          subscribedAutoRewriteApis.add(api);
+          api.subscribe((payload: any) => {
+            if (!deferredAutoRewriteTurn) return;
+            if (payload?.settled || payload?.pending || payload?.running) return;
+            const turn = deferredAutoRewriteTurn;
+            setTimeout(() => {
+              if (deferredAutoRewriteTurn !== turn) return;
+              if (!turn.isCurrentChat() || !turn.isCurrentEvent() || turn.isStopped()) {
+                deferredAutoRewriteTurn = null;
+                return;
+              }
+              if (pendingAutoRewriteJob || settledAutoRewriteSwipeGuard) {
+                deferredAutoRewriteTurn = null;
+                return;
+              }
+              const liveChat = SillyTavern_API_ACU.chat;
+              if (!Array.isArray(liveChat) || turn.index !== liveChat.length - 1) {
+                deferredAutoRewriteTurn = null;
+                return;
+              }
+              if (findActiveAutoRewriteJob_ACU(liveChat) || readAutoRewriteRevision_ACU(liveChat[turn.index])) {
+                deferredAutoRewriteTurn = null;
+                return;
+              }
+              const currentApi = getHostAutoRewriteApi();
+              if (currentApi?.isPendingForMessage?.(turn.index) || currentApi?.isRewriting?.(turn.index)) {
+                return;
+              }
+              deferredAutoRewriteTurn = null;
+              deferredAutoRewriteReceiver.receive('MESSAGE_RECEIVED', dispatch => {
+                dispatch('auto-fill', async () => {
+                  if (!turn.isCurrentChat() || !turn.isCurrentEvent() || turn.isStopped()) return;
+                  if (isZeroLayerOwnedChat_ACU()) return;
+                  if (hasExistingReplyTableOrSwipeState_ACU(SillyTavern_API_ACU.chat, turn.index, turn.isolationKey)) return;
+                  return triggerAutomaticUpdateIfNeeded_ACU(undefined, {
+                    eventType: 'MESSAGE_RECEIVED',
+                    messageId: turn.index,
+                    chatKey: turn.chatKey,
+                    isolationKey: turn.isolationKey,
+                    isCurrentChat: turn.isCurrentChat,
+                    isCurrentEvent: () => turn.isCurrentEvent() && !turn.isStopped(),
+                  });
+                });
+                const intent = {
+                  eventMessageId: turn.index,
+                  eventMessageIdKind: 'index' as const,
+                  chatKey: turn.chatKey,
+                  isolationKey: turn.isolationKey,
+                  capturedAt: Date.now(),
+                  capturedChatLength: liveChat.length,
+                  capturedAiFloorCount: liveChat.filter((m: any) => m && !m.is_user && m?.extra?.type !== 'narrator').length,
+                  generationSeq: turn.generationSeq,
+                };
+                dispatch('content-optimization', () => {
+                  if (!turn.isCurrentChat() || !turn.isOptimizationCurrent() || turn.isStopped()) return;
+                  if (isZeroLayerOwnedChat_ACU()) return;
+                  return handleContentOptimizationEvent_ACU('MESSAGE_RECEIVED', intent);
+                });
+                if (settings_ACU.worldSimulationPageEnabled === true && !hasWorldSimulationInternalAiInflight_ACU()) {
+                  const simulationIntent = createWorldSimulationCompletionIntentForCurrentChat_ACU(
+                    turn.index,
+                    turn.chatKey,
+                    turn.isolationKey,
+                    turn.generationSeq,
+                  );
+                  dispatch('simulation', () => {
+                    if (!turn.isCurrentChat() || settings_ACU.worldSimulationPageEnabled !== true || turn.isStopped()) return;
+                    return getWorldSimulationRuntime_ACU().handleAssistantCompletion(simulationIntent);
+                  });
+                }
+              });
+            }, 0);
+          });
+        };
         let settledAutoRewriteSwipeGuard: {
           revisionId: string;
           index: number;
@@ -374,6 +504,7 @@ export   function mainInitialize_ACU() {
           const chatEpoch = ++autoFillChatEpoch;
           autoFillBodyGeneration = null;
           pendingAutoRewriteJob = null;
+          deferredAutoRewriteTurn = null;
           settledAutoRewriteSwipeGuard = null;
           nativeSwipeTableIntent = null;
           cancelSwipeRegistration();
@@ -683,6 +814,7 @@ export   function mainInitialize_ACU() {
               return;
             }
             pendingAutoRewriteJob = null;
+            deferredAutoRewriteTurn = null;
             settledAutoRewriteSwipeGuard = null;
             try {
               recordLastUserSend_ACU(messageId);
@@ -765,6 +897,7 @@ export   function mainInitialize_ACU() {
               if (!dryRun && !quietLike) {
                 const activeAutoRewrite = findActiveAutoRewriteJob_ACU(SillyTavern_API_ACU.chat);
                 if (activeAutoRewrite) {
+                  deferredAutoRewriteTurn = null;
                   pendingAutoRewriteJob = {
                     id: activeAutoRewrite.id,
                     index: activeAutoRewrite.index,
@@ -775,6 +908,7 @@ export   function mainInitialize_ACU() {
                   };
                   settledAutoRewriteSwipeGuard = null;
                 } else if (!params?.automatic_trigger) {
+                  deferredAutoRewriteTurn = null;
                   pendingAutoRewriteJob = null;
                   settledAutoRewriteSwipeGuard = null;
                 }
@@ -802,11 +936,15 @@ export   function mainInitialize_ACU() {
           });
         }
         if (SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED) {
-          SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED, () => {
+          SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED, (generationId?: unknown) => {
+            // 酒馆助手 generate/generateRaw（如 MVU 额外解析、Story Oracle 或第三方脚本）会携带字符串 generationId
+            // 派发同名事件；原生宿主停止生成不带参数。忽略外部脚本 ID，防止误清用户发送意图与在途正文状态。
+            if (typeof generationId === 'string' && generationId.trim().length > 0) return;
             try {
               nativeSwipeTableIntent = null;
               cancelSwipeRegistration();
               swipeWorldbookRequest = null;
+              deferredAutoRewriteTurn = null;
               cancelPendingContentOptimizationEvent_ACU();
               cancelPendingAutoFillEvent_ACU();
               if (autoFillBodyGeneration?.isCurrentChat()
@@ -1006,6 +1144,20 @@ export   function mainInitialize_ACU() {
                   return;
                 }
                 if (deferFirstPassForRewrite) {
+                  const deferredIndex = typeof messageId === 'number' ? messageId : Number(messageId);
+                  if (Number.isInteger(deferredIndex) && deferredIndex >= 0) {
+                    deferredAutoRewriteTurn = {
+                      index: deferredIndex,
+                      chatKey,
+                      isolationKey,
+                      generationSeq: bodyGeneration?.seq ?? (generationGate_ACU.generationSeq > 0 ? generationGate_ACU.generationSeq : undefined),
+                      isCurrentChat: isAutoFillCurrent,
+                      isCurrentEvent: isAutoFillEventCurrent,
+                      isOptimizationCurrent,
+                      isStopped: () => bodyGeneration?.stopped === true,
+                    };
+                    ensureAutoRewriteAbortFallback();
+                  }
                   logAutoFillSkip_ACU('auto_rewrite_first_pass_deferred', {
                     eventType: evName, messageId, chatKey, isolationKey,
                   });
@@ -1077,6 +1229,7 @@ export   function mainInitialize_ACU() {
             }
             const settledJob = pendingAutoRewriteJob;
             pendingAutoRewriteJob = null;
+            deferredAutoRewriteTurn = null;
             const chatKey = currentChatFileIdentifier_ACU;
             const isolationKey = getCurrentIsolationKey_ACU();
             settledAutoRewriteSwipeGuard = {
@@ -1395,7 +1548,26 @@ export   function mainInitialize_ACU() {
             if (!isTakeoverEnabled_ACU()) return;
             const takeoverLease = captureTakeoverLease_ACU();
             // 固定本次事件的观察器，规划期间的内部生成不得把后续结果串到别轮。
-            const generationContext = generationGate_ACU.activeGenerations[generationGate_ACU.activeGenerations.length - 1];
+            // 若在 STARTED 与 AFTER_COMMANDS 之间插入了 quiet/dryRun/automatic_trigger 等嵌套上下文，
+            // 优先匹配同类型/同属性的最新上下文，避免被栈顶后台上下文顶替而误报 stale_send_intent。
+            const expectedQuiet = isQuietLikeGeneration_ACU(type, params);
+            const expectedDryRun = Boolean(dryRun);
+            const expectedAutomatic = Boolean(params?.automatic_trigger);
+            let generationContext: GenerationContext_ACU | undefined;
+            for (let i = generationGate_ACU.activeGenerations.length - 1; i >= 0; i -= 1) {
+              const candidate = generationGate_ACU.activeGenerations[i];
+              if (
+                candidate
+                && candidate.type === type
+                && Boolean(candidate.dryRun) === expectedDryRun
+                && isQuietLikeGeneration_ACU(candidate.type, candidate.params) === expectedQuiet
+                && Boolean(candidate.params?.automatic_trigger) === expectedAutomatic
+              ) {
+                generationContext = candidate;
+                break;
+              }
+            }
+            generationContext ??= generationGate_ACU.activeGenerations[generationGate_ACU.activeGenerations.length - 1];
             const debug = generationContext && generationContext.type === type
               && Boolean(generationContext.dryRun) === Boolean(dryRun)
               ? getContinuationHostGenerationBridge_ACU()?.captureGenerationDebug?.(generationContext.seq)
@@ -1708,6 +1880,12 @@ export   function mainInitialize_ACU() {
                         const chat = SillyTavern_API_ACU.chat;
                         if (!Array.isArray(chat) || chat.length <= pendingAutoRewriteJob.index) {
                             pendingAutoRewriteJob = null;
+                        }
+                    }
+                    if (evName === 'MESSAGE_DELETED' && deferredAutoRewriteTurn) {
+                        const chat = SillyTavern_API_ACU.chat;
+                        if (!Array.isArray(chat) || chat.length <= deferredAutoRewriteTurn.index) {
+                            deferredAutoRewriteTurn = null;
                         }
                     }
                     if (pendingSwipeRegistration) await pendingSwipeRegistration.complete();

@@ -245,6 +245,10 @@ export function willAutoRewriteFirstPass_ACU(options: {
 
   if (!isAutoRewriteRuntimeActive_ACU()) return false;
   const hostWin = resolveHostWindow_ACU();
+  const rewriteApi = hostWin?.AutoRewriteAPI ?? (globalThis as any)?.AutoRewriteAPI;
+  if (rewriteApi && typeof rewriteApi.isPendingForMessage === 'function' && typeof rewriteApi.isRewriting === 'function') {
+    if (!rewriteApi.isPendingForMessage(index) && !rewriteApi.isRewriting(index)) return false;
+  }
   const ctx = resolveHostContext_ACU(hostWin);
   if (!isSingleCharacterChat_ACU(ctx)) return false;
   const extensionSettings = ctx?.extensionSettings ?? (SillyTavern_API_ACU as any)?.extensionSettings;

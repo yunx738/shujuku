@@ -497,4 +497,106 @@ describe('FillModePage · 混合算法召回', () => {
 
     mount.__resetAcuV2MountForTests();
   });
+
+  it('决策模型评分默认关闭，开启后展示隐私提示与独立配置项并写入独立持久化键', async () => {
+    const { mount, profileRepo } = await mountFillModePage({
+      initialMode: 'hybrid_algo',
+    });
+
+    // 默认关闭：仅渲染开关，不展开敏感配置项与隐私提示
+    const toggleWrap = document.querySelector('[data-acu-hybrid-algo-decision-toggle="1"]');
+    expect(toggleWrap).not.toBeNull();
+    expect(document.querySelector('[data-acu-hybrid-algo-decision-privacy="1"]')).toBeNull();
+
+    // 点击开启开关
+    const toggleBtn = toggleWrap!.querySelector('button') ?? toggleWrap as HTMLElement;
+    toggleBtn.click();
+    await nextTick();
+    await nextTick();
+
+    expect(document.querySelector('[data-acu-hybrid-algo-decision-privacy="1"]')).not.toBeNull();
+    const apiKeyInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="apiKey"] input',
+    );
+    expect(apiKeyInput).not.toBeNull();
+    expect(apiKeyInput!.type).toBe('password');
+
+    apiKeyInput!.value = 'AIza-demo-key';
+    apiKeyInput!.dispatchEvent(new Event('change'));
+    await nextTick();
+
+    expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
+      enabled: true,
+      protocol: 'gemini',
+      apiKey: 'AIza-demo-key',
+      model: 'gemini-decision-2',
+      minScore: 2,
+      coarseThreshold: 120,
+      fineTopK: 40,
+    });
+    // 切换协议到 OpenAI-compatible Decisions，默认端点与模型自动联动切换
+    const protocolTrigger = document.querySelector<HTMLButtonElement>(
+      '[data-acu-hybrid-algo-decision-field="protocol"] .acu-select__trigger',
+    );
+    expect(protocolTrigger).not.toBeNull();
+    protocolTrigger!.click();
+    await nextTick();
+    const protocolItems = Array.from(
+      document.querySelectorAll<HTMLLIElement>('[data-acu-hybrid-algo-decision-field="protocol"] .acu-select__item'),
+    );
+    const openAiItem = protocolItems.find((item) => item.textContent?.includes('OpenAI-compatible'));
+    expect(openAiItem).toBeDefined();
+    openAiItem!.click();
+    await nextTick();
+
+    const coarseInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="coarseThreshold"] input',
+    );
+    const fineTopKInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="fineTopK"] input',
+    );
+    expect(coarseInput).not.toBeNull();
+    expect(fineTopKInput).not.toBeNull();
+    coarseInput!.value = '180';
+    coarseInput!.dispatchEvent(new Event('change'));
+    fineTopKInput!.value = '50';
+    fineTopKInput!.dispatchEvent(new Event('change'));
+    await nextTick();
+
+    expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
+      enabled: true,
+      protocol: 'openai',
+      transportMode: 'direct',
+      endpoint: 'https://api.openai.com/v1/decisions',
+      model: 'gpt-6-luna',
+      coarseThreshold: 180,
+      fineTopK: 50,
+    });
+
+    // 切换请求方式到「酒馆宿主代理」并校验独立持久化
+    const transportTrigger = document.querySelector<HTMLButtonElement>(
+      '[data-acu-hybrid-algo-decision-field="transportMode"] .acu-select__trigger',
+    );
+    expect(transportTrigger).not.toBeNull();
+    transportTrigger!.click();
+    await nextTick();
+    const transportItems = Array.from(
+      document.querySelectorAll<HTMLLIElement>('[data-acu-hybrid-algo-decision-field="transportMode"] .acu-select__item'),
+    );
+    const hostProxyItem = transportItems.find((item) => item.textContent?.includes('酒馆宿主代理'));
+    expect(hostProxyItem).toBeDefined();
+    hostProxyItem!.click();
+    await nextTick();
+
+    expect(profileRepo.globalMeta_ACU.hybridAlgoDecisionScoringGlobal).toMatchObject({
+      enabled: true,
+      protocol: 'openai',
+      transportMode: 'host_proxy',
+      endpoint: 'https://api.openai.com/v1/decisions',
+    });
+    // 独立存储，不污染既有 formFillPreferencesGlobal.hybridAlgo 结构
+    expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal?.hybridAlgo?.decisionScoring).toBeUndefined();
+
+    mount.__resetAcuV2MountForTests();
+  });
 });

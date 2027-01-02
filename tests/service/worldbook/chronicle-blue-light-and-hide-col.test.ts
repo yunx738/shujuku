@@ -277,6 +277,40 @@ describe('applyChronicleTableBlueLights_ACU', () => {
     await expect(applyChronicleTableBlueLights_ACU(['AM0009'])).resolves.toBe(0);
     expect(h.setEntries).not.toHaveBeenCalled();
   });
+
+  it('存在 纪要-包裹-上 / 纪要-包裹-下 绿灯包裹条目时，随本轮是否命中蓝灯行同步切换与恢复，且不计入行蓝灯数', async () => {
+    h.entries = [
+      { uid: 100, comment: 'TavernDB-ACU-CustomExport-纪要-包裹-上', keys: ['AM0001', 'AM0002'], type: 'selective' },
+      { uid: 101, comment: 'TavernDB-ACU-CustomExport-纪要-1', keys: ['AM0001'], type: 'selective' },
+      { uid: 102, comment: 'TavernDB-ACU-CustomExport-纪要-2', keys: ['AM0002'], type: 'selective' },
+      { uid: 103, comment: 'TavernDB-ACU-CustomExport-纪要-包裹-下', keys: ['AM0001', 'AM0002'], type: 'selective' },
+    ];
+
+    // 1. 向量/混合算法选中 AM0002：纪要-2 与上下包裹同步亮蓝灯，返回行数仍为 1
+    const countHit = await applyChronicleTableBlueLights_ACU(['AM0002']);
+    expect(countHit).toBe(1);
+    expect(h.setEntries).toHaveBeenCalledWith('test-lorebook', expect.arrayContaining([
+      { uid: 102, type: 'constant' },
+      { uid: 100, type: 'constant' },
+      { uid: 103, type: 'constant' },
+    ]));
+
+    // 2. 下一轮 0 命中：上下包裹与纪要-2 一并恢复绿灯，杜绝残留常驻空壳
+    h.entries = [
+      { uid: 100, comment: 'TavernDB-ACU-CustomExport-纪要-包裹-上', keys: ['AM0001', 'AM0002'], type: 'constant' },
+      { uid: 101, comment: 'TavernDB-ACU-CustomExport-纪要-1', keys: ['AM0001'], type: 'keyword' },
+      { uid: 102, comment: 'TavernDB-ACU-CustomExport-纪要-2', keys: ['AM0002'], type: 'constant' },
+      { uid: 103, comment: 'TavernDB-ACU-CustomExport-纪要-包裹-下', keys: ['AM0001', 'AM0002'], type: 'constant' },
+    ];
+    h.setEntries.mockClear();
+    const countZero = await applyChronicleTableBlueLights_ACU([]);
+    expect(countZero).toBe(0);
+    expect(h.setEntries).toHaveBeenCalledWith('test-lorebook', [
+      { uid: 102, type: 'keyword' },
+      { uid: 100, type: 'keyword' },
+      { uid: 103, type: 'keyword' },
+    ]);
+  });
 });
 
 describe('世界书导出隐藏纪要表「召回标签」列', () => {

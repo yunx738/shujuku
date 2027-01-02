@@ -463,40 +463,13 @@ function getWorldbookExportVisibleColumns_ACU(table: any) {
                   const use3DepthWrapperGroup = !!(useWrapperEntries && (hasWrapperBefore || hasWrapperAfter));
                   const needsHeader = (!use3DepthWrapperGroup && mainHeaders.length > 0);
                   const hasExtraIndexEntry = !!(extraIndexSpec && extraIndexSpec.indexCols.length > 0);
-                  const blockSpan = (use3DepthWrapperGroup ? 3 : (needsHeader ? 2 : 1));
-                  const leadingSlots = (use3DepthWrapperGroup && hasWrapperBefore) ? 1 : ((!useWrapperEntries && mainHeaders.length > 0) ? 1 : 0);
-                  const preferredMainOrder = toIntOrFallback_ACU(entryPlacement.order, nextCustomExportOrder);
-                  const preferredBlockStart = calcPreferredBlockStart_ACU(preferredMainOrder, leadingSlots, nextCustomExportOrder);
-                  const baseOrder = allocConsecutiveOrderBlock_ACU(usedOrders, Math.max(1, blockSpan), preferredBlockStart, 1, 99999);
-                  let orderCursor = baseOrder;
-                  
-                  // 准备表头markdown
-                  const headerMarkdown = mainHeaders.length
-                      ? `# ${tableName}\n\n${buildMarkdownTableFromRows_ACU(mainHeaders, [])}`
-                      : `# ${tableName}`;
 
-                  // 在拆分模式下，如果存在包裹模板，先追加前置常量条目（包含表头）
-                  if (use3DepthWrapperGroup && hasWrapperBefore) {
-                      const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-上`, { ...markerBase, role: 'wrapper_before' });
-                      newGeneratedNames.push(wrapperName);
-                      postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
-                      const wrapperContent = [wrapperParts.before, headerMarkdown].filter(Boolean).join('\n\n').trim();
-                      rowEntries.push(applyPlacementToEntry_ACU({
-                          comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
-                      }, entryPlacement));
-                  } else if (!useWrapperEntries && mainHeaders.length > 0) {
-                      const headerName = getImportEntryName(`${(config.entryName || tableName)}-表头`, { ...markerBase, role: 'header' });
-                      newGeneratedNames.push(headerName);
-                      postCreateOrderFixPlan.push({ comment: headerName, order: orderCursor, placement: entryPlacement });
-                      rowEntries.push(applyPlacementToEntry_ACU({
-                          comment: headerName, content: headerMarkdown, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
-                      }, entryPlacement));
-                  }
-
-                  const dataOrder = orderCursor++;
+                  const exportedDataRows: Array<{ entryName: string; rowIndex: number; keys: string[]; finalContent: string }> = [];
+                  const allRowKeys: string[] = [];
+                  const seenRowKeys = new Set<string>();
                   mainRows.forEach((rowData: any[], i: number) => {
                       const entryName = config.entryName ? `${config.entryName}-${i + 1}` : `${tableName}-${i + 1}`;
-                      let keys: string[] = [];
+                      const keys: string[] = [];
                       if (config.keywords) {
                           const keywordList = splitKeywordsByComma_ACU(config.keywords);
                           keywordList.forEach((k: string) => {
@@ -510,9 +483,75 @@ function getWorldbookExportVisibleColumns_ACU(table: any) {
                       }
                       if (config.entryType === 'keyword' && keys.length === 0) return;
 
+                      keys.forEach((key: string) => {
+                          if (!seenRowKeys.has(key)) {
+                              seenRowKeys.add(key);
+                              allRowKeys.push(key);
+                          }
+                      });
                       const rowTableMarkdown = mainHeaders.length > 0 ? `| ${rowData.join(' | ')} |\n` : '';
                       const finalContent = buildEntryContent(entryName, rowTableMarkdown, config.injectionTemplate, useWrapperEntries, null, true);
-                      const fullComment = getImportEntryName(entryName, { ...markerBase, role: 'row', rowIndex: i + 1 });
+                      exportedDataRows.push({
+                          entryName,
+                          rowIndex: i + 1,
+                          keys,
+                          finalContent,
+                      });
+                  });
+
+                  if (config.entryType === 'keyword' && exportedDataRows.length === 0) {
+                      if (hasExtraIndexEntry) {
+                          const extraBlock = buildExtraIndexEntryBlock_ACU({
+                              exportPrefix, extraIndexSpec, templateStr: config.extraIndexInjectionTemplate,
+                              startOrder: toIntOrFallback_ACU(extraIndexPlacement.order, nextCustomExportOrder),
+                              placement: extraIndexPlacement, usedOrderSet: usedOrders, enabled: extraIndexEntryEnabled,
+                              marker: markerBase,
+                          });
+                          newGeneratedNames.push(...extraBlock.names);
+                          postCreateOrderFixPlan.push(...extraBlock.plans);
+                          entriesToCreate.push(...extraBlock.entries);
+                          nextCustomExportOrder = extraBlock.nextOrder + CUSTOM_EXPORT_ORDER_GAP;
+                      }
+                      return;
+                  }
+
+                  const blockSpan = (use3DepthWrapperGroup ? 3 : (needsHeader ? 2 : 1));
+                  const leadingSlots = (use3DepthWrapperGroup && hasWrapperBefore) ? 1 : ((!useWrapperEntries && mainHeaders.length > 0) ? 1 : 0);
+                  const preferredMainOrder = toIntOrFallback_ACU(entryPlacement.order, nextCustomExportOrder);
+                  const preferredBlockStart = calcPreferredBlockStart_ACU(preferredMainOrder, leadingSlots, nextCustomExportOrder);
+                  const baseOrder = allocConsecutiveOrderBlock_ACU(usedOrders, Math.max(1, blockSpan), preferredBlockStart, 1, 99999);
+                  let orderCursor = baseOrder;
+                  
+                  // 准备表头markdown
+                  const headerMarkdown = mainHeaders.length
+                      ? `# ${tableName}\n\n${buildMarkdownTableFromRows_ACU(mainHeaders, [])}`
+                      : `# ${tableName}`;
+
+                  const syncWrapperWithRowKeywords = use3DepthWrapperGroup && entryType === 'selective' && allRowKeys.length > 0;
+                  const wrapperEntryType = syncWrapperWithRowKeywords ? 'selective' : 'constant';
+                  const wrapperEntryKeys = syncWrapperWithRowKeywords ? allRowKeys : [];
+
+                  // 在拆分模式下，如果存在包裹模板，先追加前置包裹条目（包含表头）；绿灯模式下与所有有效行关键词并集同步触发，避免无命中时注入空表壳
+                  if (use3DepthWrapperGroup && hasWrapperBefore) {
+                      const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-上`, { ...markerBase, role: 'wrapper_before' });
+                      newGeneratedNames.push(wrapperName);
+                      postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
+                      const wrapperContent = [wrapperParts.before, headerMarkdown].filter(Boolean).join('\n\n').trim();
+                      rowEntries.push(applyPlacementToEntry_ACU({
+                          comment: wrapperName, content: wrapperContent, keys: [...wrapperEntryKeys], enabled: true, type: wrapperEntryType, prevent_recursion: true, order: orderCursor++
+                      }, entryPlacement));
+                  } else if (!useWrapperEntries && mainHeaders.length > 0) {
+                      const headerName = getImportEntryName(`${(config.entryName || tableName)}-表头`, { ...markerBase, role: 'header' });
+                      newGeneratedNames.push(headerName);
+                      postCreateOrderFixPlan.push({ comment: headerName, order: orderCursor, placement: entryPlacement });
+                      rowEntries.push(applyPlacementToEntry_ACU({
+                          comment: headerName, content: headerMarkdown, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
+                      }, entryPlacement));
+                  }
+
+                  const dataOrder = orderCursor++;
+                  exportedDataRows.forEach(({ entryName, rowIndex, keys, finalContent }) => {
+                      const fullComment = getImportEntryName(entryName, { ...markerBase, role: 'row', rowIndex });
                       newGeneratedNames.push(fullComment);
                       postCreateOrderFixPlan.push({ comment: fullComment, order: dataOrder, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
@@ -526,7 +565,7 @@ function getWorldbookExportVisibleColumns_ACU(table: any) {
                       newGeneratedNames.push(wrapperName);
                       postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
-                          comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
+                          comment: wrapperName, content: wrapperParts.after, keys: [...wrapperEntryKeys], enabled: true, type: wrapperEntryType, prevent_recursion: true, order: orderCursor++
                       }, entryPlacement));
                   }
 

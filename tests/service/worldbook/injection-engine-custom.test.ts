@@ -488,6 +488,178 @@ describe('updateCustomTableExports_ACU', () => {
       ]));
       expect(createdEntries.some((entry: any) => String(entry.comment).includes('人物关系表-'))).toBe(false);
     });
+
+    it('splitByRow + keyword 模式下所有行关键词列为空时不导出孤立 包裹-上/表头/包裹-下 空壳（启用附加索引时仅导出索引）', async () => {
+      const mergedData: any = {
+        sheet_chronicle: {
+          name: '纪要表',
+          content: [
+            ['row_id', '时间跨度', '地点', '纪要', '编码索引'],
+            ['1', '第1天', '玄关', '尚未生成有效编码', '   '],
+          ],
+          exportConfig: {
+            enabled: true,
+            splitByRow: true,
+            entryName: '纪要',
+            entryType: 'keyword',
+            keywords: '编码索引',
+            injectionTemplate: '<记忆回溯>\n$1\n</记忆回溯>',
+          },
+        },
+        sheet_skills: {
+          name: '主角技能表',
+          content: [
+            ['row_id', '技能名', '说明'],
+            ['1', '', '仅有说明无技能名关键词'],
+          ],
+          exportConfig: {
+            enabled: true,
+            splitByRow: true,
+            entryName: '主角技能表',
+            entryType: 'keyword',
+            keywords: '技能名',
+            injectionTemplate: '',
+          },
+        },
+      };
+      mockGetSortedSheetKeys.mockReturnValue(['sheet_chronicle', 'sheet_skills']);
+      mockEnsureExportConfigDefaults.mockImplementation((raw: any) => ({
+        preventRecursion: true,
+        extraIndexEnabled: false,
+        extraIndexColumns: [],
+        extraIndexColumnModes: {},
+        extraIndexInjectionTemplate: '',
+        entryPlacement: { position: 'at_depth_as_system', depth: 999, order: 10000 },
+        extraIndexPlacement: { position: 'at_depth_as_system', depth: 1000, order: 10010 },
+        ...raw,
+      }));
+
+      await updateCustomTableExports_ACU(mergedData);
+      expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
+
+      // 若启用了 extraIndexEnabled，仍应正常导出附加索引，但不得导出孤立 包裹-上 / 包裹-下 / 表头 空壳
+      mergedData.sheet_chronicle.exportConfig.extraIndexEnabled = true;
+      mergedData.sheet_chronicle.exportConfig.extraIndexEntryName = '纪要索引';
+      mergedData.sheet_chronicle.exportConfig.extraIndexColumns = ['时间跨度', '纪要'];
+      mergedData.sheet_chronicle.exportConfig.extraIndexInjectionTemplate = '<已发生的事件概览>\n$1\n</已发生的事件概览>';
+
+      await updateCustomTableExports_ACU(mergedData);
+      expect(mockCreateLorebookEntries).toHaveBeenCalledTimes(1);
+      const createdEntries = mockCreateLorebookEntries.mock.calls[0][1];
+      expect(createdEntries).toHaveLength(1);
+      expect(createdEntries[0]).toMatchObject({
+        comment: 'TavernDB-ACU-CustomExport-纪要索引',
+        type: 'constant',
+      });
+      expect(createdEntries.some((e: any) => /包裹-上|包裹-下|-表头/.test(String(e.comment)))).toBe(false);
+    });
+
+    it('splitByRow + keyword + <记忆回溯> 包裹模板有有效行关键词时，包裹-上与包裹-下同步为 selective 且 keys 为去重并集', async () => {
+      const mergedData: any = {
+        sheet_chronicle: {
+          name: '纪要表',
+          content: [
+            ['row_id', '时间跨度', '地点', '纪要', '编码索引'],
+            ['1', '2011-04-15 17:30', '玄关', '桐乃出门撞上京介', 'AM0001, 高坂宅'],
+            ['2', '2011-04-15 18:00', '千叶站前', '会合绫濑', 'AM0002, 高坂宅'],
+            ['3', '2011-04-15 19:00', '客厅', '空编码行应跳过', ''],
+          ],
+          exportConfig: {
+            enabled: true,
+            splitByRow: true,
+            entryName: '纪要',
+            entryType: 'keyword',
+            keywords: '编码索引',
+            injectionTemplate: '<记忆回溯>\n$1\n</记忆回溯>',
+          },
+        },
+      };
+      mockGetSortedSheetKeys.mockReturnValue(['sheet_chronicle']);
+      mockEnsureExportConfigDefaults.mockImplementation((raw: any) => ({
+        preventRecursion: true,
+        extraIndexEnabled: false,
+        extraIndexColumns: [],
+        extraIndexColumnModes: {},
+        extraIndexInjectionTemplate: '',
+        entryPlacement: { position: 'at_depth_as_system', depth: 999, order: 10000 },
+        extraIndexPlacement: { position: 'at_depth_as_system', depth: 1000, order: 10010 },
+        ...raw,
+      }));
+
+      await updateCustomTableExports_ACU(mergedData);
+
+      expect(mockCreateLorebookEntries).toHaveBeenCalledTimes(1);
+      const createdEntries = mockCreateLorebookEntries.mock.calls[0][1];
+      expect(createdEntries).toHaveLength(4);
+
+      const wrapperBefore = createdEntries.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-包裹-上');
+      const row1 = createdEntries.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-1');
+      const row2 = createdEntries.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-2');
+      const wrapperAfter = createdEntries.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-包裹-下');
+
+      expect(wrapperBefore).toMatchObject({
+        type: 'selective',
+        keys: ['AM0001', '高坂宅', 'AM0002'],
+        prevent_recursion: true,
+      });
+      expect(wrapperBefore.content).toContain('<记忆回溯>');
+      expect(wrapperBefore.content).toContain('# 纪要表');
+      expect(row1).toMatchObject({ type: 'selective', keys: ['AM0001', '高坂宅'] });
+      expect(row2).toMatchObject({ type: 'selective', keys: ['AM0002', '高坂宅'] });
+      expect(wrapperAfter).toMatchObject({
+        type: 'selective',
+        keys: ['AM0001', '高坂宅', 'AM0002'],
+        content: '</记忆回溯>',
+        prevent_recursion: true,
+      });
+      const rawEntriesBeforePlacement = mockApplyPlacementToEntry.mock.calls.map((c: any[]) => c[0]);
+      const rawBefore = rawEntriesBeforePlacement.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-包裹-上');
+      const rawRow1 = rawEntriesBeforePlacement.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-1');
+      const rawRow2 = rawEntriesBeforePlacement.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-2');
+      const rawAfter = rawEntriesBeforePlacement.find((e: any) => e.comment === 'TavernDB-ACU-CustomExport-纪要-包裹-下');
+      expect(rawRow1.order).toBe(rawBefore.order + 1);
+      expect(rawRow2.order).toBe(rawBefore.order + 1);
+      expect(rawAfter.order).toBe(rawBefore.order + 2);
+    });
+
+    it('无包裹模板 (!useWrapperEntries) 且有有效关键词行时，-表头 保持 constant 兼容旧行为', async () => {
+      const mergedData: any = {
+        sheet_items: {
+          name: '重要物品表',
+          content: [
+            ['row_id', '物品名', '描述'],
+            ['1', '星屑怀表', '停在午夜的银怀表'],
+          ],
+          exportConfig: {
+            enabled: true,
+            splitByRow: true,
+            entryName: '重要物品',
+            entryType: 'keyword',
+            keywords: '物品名',
+            injectionTemplate: '',
+          },
+        },
+      };
+      mockGetSortedSheetKeys.mockReturnValue(['sheet_items']);
+      mockEnsureExportConfigDefaults.mockImplementation((raw: any) => ({
+        preventRecursion: true,
+        extraIndexEnabled: false,
+        extraIndexColumns: [],
+        extraIndexColumnModes: {},
+        extraIndexInjectionTemplate: '',
+        entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
+        ...raw,
+      }));
+
+      await updateCustomTableExports_ACU(mergedData);
+
+      const createdEntries = mockCreateLorebookEntries.mock.calls[0][1];
+      expect(createdEntries).toEqual([
+        expect.objectContaining({ comment: 'TavernDB-ACU-CustomExport-重要物品-表头', type: 'constant', keys: [] }),
+        expect.objectContaining({ comment: 'TavernDB-ACU-CustomExport-重要物品-1', type: 'selective', keys: ['星屑怀表'] }),
+      ]);
+    });
   });
 
   // ═══ 隔离模式 ═══

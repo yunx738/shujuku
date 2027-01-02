@@ -117,20 +117,47 @@ export async function applyChronicleTableBlueLights_ACU(
     const rowPrefix = [injectionEngine.getIsolationPrefix_ACU(), 'TavernDB-ACU-CustomExport-', entryName, '-'].join('');
     const isChronicleRowComment = (comment: string): boolean =>
         comment.startsWith(rowPrefix) && /^\d+$/.test(comment.slice(rowPrefix.length));
+    const isChronicleWrapperComment = (comment: string): boolean => {
+        if (!comment.startsWith(rowPrefix)) return false;
+        const suffix = comment.slice(rowPrefix.length);
+        return suffix === '包裹-上' || suffix === '包裹-下';
+    };
+    const isSelectiveLikeType = (type: unknown): boolean => {
+        const normalized = normalizeColumnIdentifier_ACU(type);
+        return normalized === 'keyword' || normalized === 'selective';
+    };
     const selectedCodes = extractSelectedIndexCodes_ACU(selectedIndexCodes);
     const entries = await worldbookService.getLorebookEntries_ACU(targetLorebook);
     options.assertActive?.();
     const updates: Array<{ uid: any; type: string }> = [];
     const applied: ChronicleBlueLightAppliedEntry_ACU[] = [];
+    const wrapperEntries: any[] = [];
     let blueLightCount = 0;
     for (const entry of Array.isArray(entries) ? entries : []) {
-        if (entry?.uid == null || !isChronicleRowComment(String(entry?.comment || ''))) continue;
+        if (entry?.uid == null) continue;
+        const comment = String(entry?.comment || '');
+        if (isChronicleWrapperComment(comment)) {
+            wrapperEntries.push(entry);
+            continue;
+        }
+        if (!isChronicleRowComment(comment)) continue;
         const keys = Array.isArray(entry.keys) ? entry.keys.map((key: any) => normalizeText_ACU(key)) : [];
         const selected = options.all === true || keys.some((key: string) => selectedCodes.has(key));
         if (selected) blueLightCount += 1;
         const nextType = selected ? 'constant' : restoreType;
         applied.push({ uid: entry.uid, type: nextType });
         if (entry.type !== nextType) updates.push({ uid: entry.uid, type: nextType });
+    }
+    if (wrapperEntries.length > 0) {
+        const wrapperNextType = blueLightCount > 0 ? 'constant' : restoreType;
+        for (const wrapperEntry of wrapperEntries) {
+            const alreadyEquivalent = wrapperEntry.type === wrapperNextType
+                || (isSelectiveLikeType(wrapperEntry.type) && isSelectiveLikeType(wrapperNextType));
+            applied.push({ uid: wrapperEntry.uid, type: alreadyEquivalent ? wrapperEntry.type : wrapperNextType });
+            if (!alreadyEquivalent) {
+                updates.push({ uid: wrapperEntry.uid, type: wrapperNextType });
+            }
+        }
     }
     options.assertActive?.();
     if (updates.length > 0) await worldbookService.setLorebookEntries_ACU(targetLorebook, updates);

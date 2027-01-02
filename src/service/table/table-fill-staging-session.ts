@@ -1,4 +1,6 @@
 import type { SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
+import type { RuntimeEffectiveSchema_ACU } from '../../data/sqlite/sync-bridge';
+import { getRuntimeEffectiveSchema_ACU } from '../../shared/ddl-utils';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
@@ -6,7 +8,7 @@ import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers
 import { parseAndApplyTableEditsToData_ACU } from '../ai/prompt-builder';
 import { getCurrentStorageMode, isSqliteMode } from './storage-mode';
 import { createDetachedSqlTableService_ACU } from './table-storage-strategy';
-import type { SqlTableService } from './sql-table-service';
+import { SqliteWasmRecoveryAbortedError_ACU, type SqlTableService } from './sql-table-service';
 import {
   assembleBucketWorkingView_ACU,
   mergeTargetOverlayFromBucket_ACU,
@@ -23,6 +25,8 @@ export interface StagingBucketInput_ACU {
   dslResponses?: Array<{ aiResponse: string; targetSheetKeys: readonly string[] }>;
   /** 调用方已在隔离副本上应用 DSL 时，直接收口 overlay，不再二次应用。 */
   appliedTableData?: Record<string, any>;
+  /** 本批实际填写的目标表键；传入时仅更新这些表的 overlay，不把其他表从旧基底拷入暂存。 */
+  targetSheetKeys?: readonly string[];
   sqlApplyScope?: SqlTableApplyScope_ACU;
 }
 
@@ -54,7 +58,7 @@ export function createTableFillStagingSession_ACU(
     }
     if (String(currentChatFileIdentifier_ACU || '') !== String(run.chatKey || '')
       || String(getCurrentIsolationKey_ACU() || '') !== String(run.isolationKey || '')) {
-      return { ok: false, error: `staging session ${phase} 检测到聊天或隔离标识已切换。`, errorCategory: 'precondition' };
+      return { ok: false, error: `staging session ${phase} 检测到聊天已切换。`, errorCategory: 'precondition' };
     }
     return null;
   };
@@ -87,10 +91,19 @@ export function createTableFillStagingSession_ACU(
       } else if (input.logicalTarget || !Number.isSafeInteger(input.saveTargetIndex) || input.saveTargetIndex! < 0) {
         return { ok: false, error: 'staging session 物理目标下标无效。', errorCategory: 'precondition' };
       }
+      const bucketTargetSheetKeys = Array.isArray(input.targetSheetKeys)
+        ? input.targetSheetKeys.filter(sheetKey => run.targetSheetKeys.includes(sheetKey))
+        : undefined;
       const mergeOverlay = (data: Record<string, any>) => {
         const stale = assertScope('mergeOverlay');
         if (stale?.ok === false) throw new Error(stale.error);
-        return mergeTargetOverlayFromBucket_ACU(run.overlay, data, input.saveTargetIndex ?? null, input.logicalTarget);
+        return mergeTargetOverlayFromBucket_ACU(
+          run.overlay,
+          data,
+          input.saveTargetIndex ?? null,
+          input.logicalTarget,
+          bucketTargetSheetKeys,
+        );
       };
       const workingView = assembleBucketWorkingView_ACU(input.historicalBase, run.overlay);
       try {
@@ -112,11 +125,24 @@ export function createTableFillStagingSession_ACU(
           }
           const stale = assertScope('afterLoad');
           if (stale) { await releaseDetached(); return stale; }
-          const parseResult = detachedProvider.applyEditsWithSystemRowIds(
-            input.sqlTexts,
-            input.updateMode,
-            input.sqlApplyScope,
-          );
+          const parseResult = typeof detachedProvider.applyEditsWithSystemRowIdsRecoverable_ACU === 'function'
+            ? await detachedProvider.applyEditsWithSystemRowIdsRecoverable_ACU(
+              input.sqlTexts,
+              input.updateMode,
+              input.sqlApplyScope,
+              {
+                expectedChatKey: String(run.chatKey || ''),
+                expectedIsolationKey: String(run.isolationKey || ''),
+                fallbackData: workingView as TableDataObject_ACU,
+              },
+            )
+            : detachedProvider.applyEditsWithSystemRowIds(
+              input.sqlTexts,
+              input.updateMode,
+              input.sqlApplyScope,
+            );
+          const staleAfterApply = assertScope('afterApply');
+          if (staleAfterApply) { await releaseDetached(); return staleAfterApply; }
           if (!parseResult?.success || !parseResult.tableData) {
             await releaseDetached();
             return {
@@ -127,8 +153,28 @@ export function createTableFillStagingSession_ACU(
           }
           const tableData = parseResult.tableData as Record<string, any>;
           const targetScopedView: Record<string, any> = {};
-          for (const sheetKey of run.targetSheetKeys) {
+          for (const sheetKey of (bucketTargetSheetKeys ?? run.targetSheetKeys)) {
             if (tableData[sheetKey] && typeof tableData[sheetKey] === 'object') {
+              if (run.overlay.preBoundaryBaseBySheet?.[sheetKey]) {
+                // SELECT * 按物理列序导出；建表映射按 DDL 顺序给出唯一的工作视图下标。
+                // 只有两边所有列都已映射时才还原，列不齐时直接沿用 SQLite 的完整导出。
+                const exported = tableData[sheetKey];
+                const schema = getRuntimeEffectiveSchema_ACU(exported) as RuntimeEffectiveSchema_ACU | undefined;
+                const mappings = schema?.columnMap.mappings;
+                const original = workingView[sheetKey];
+                const header = original.content[0];
+                const content = exported.content;
+                if (mappings && mappings.length === header.length && mappings.length === content[0].length) {
+                  content[0] = header;
+                  if (mappings.some(({ sourceIndex }, i) => sourceIndex !== i)) {
+                    for (let i = 1; i < content.length; i++) {
+                      const row = content[i].slice();
+                      mappings.forEach(({ sourceIndex }, j) => { content[i][sourceIndex] = row[j]; });
+                    }
+                  }
+                  tableData[sheetKey] = { ...original, content };
+                }
+              }
               targetScopedView[sheetKey] = tableData[sheetKey];
             }
           }
@@ -175,10 +221,11 @@ export function createTableFillStagingSession_ACU(
         return { ok: true, overlay: run.overlay, tableData: workingTableData };
       } catch (error: any) {
         await releaseDetached();
+        const isPreconditionAbort = error instanceof SqliteWasmRecoveryAbortedError_ACU;
         return {
           ok: false,
           error: error?.message || String(error),
-          errorCategory: 'infrastructure',
+          errorCategory: isPreconditionAbort ? 'precondition' : 'infrastructure',
         };
       }
     },

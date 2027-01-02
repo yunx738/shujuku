@@ -5,7 +5,8 @@
  * 策略：通过模块级可变变量控制 mock provider 的 loadFromChat 行为，
  * 验证 initStorageProvider/switchStorageMode/reloadStorageProvider 的编排逻辑
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { captureChatOperationScope_ACU } from '../../../src/service/runtime/chat-operation-scope';
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
 import { _resetTableWriteTransactionLocksForTest_ACU, captureTableRuntimeRevisionForWriteSet_ACU, runTableWriteTransaction_ACU } from '../../../src/service/table/table-write-transaction';
 
 // ═══════════════════════════════════════════════════════════════
@@ -91,6 +92,7 @@ function createMockProvider(mode: 'native' | 'sqlite') {
 // mock SqlTableService 和 NativeTableServiceAdapter
 vi.mock('../../../src/service/table/sql-table-service', () => ({
   SqlTableService: vi.fn(() => createMockProvider('sqlite')),
+  SqliteWasmRecoveryBlockedError_ACU: class extends Error {},
 }));
 
 vi.mock('../../../src/service/table/native-table-service-adapter', () => ({
@@ -109,12 +111,34 @@ import {
   getCurrentProviderMode,
   getStorageRuntimeHealth_ACU,
   isStorageRuntimeReadyForSyncRead_ACU,
+  isSqliteRuntimeReadyForCurrentChat_ACU,
   didSqliteFallbackAfterReload_ACU,
   getRuntimeLifecycleEpoch_ACU,
   hydrateStorageProviderFromSnapshot_ACU,
 } from '../../../src/service/table/table-storage-strategy';
+import { SqliteWasmRecoveryBlockedError_ACU } from '../../../src/service/table/sql-table-service';
+import {
+  clearRuntimeOnlyPendingSheets_ACU,
+  markRuntimeOnlyPendingSheets_ACU,
+  readRuntimeOnlyPendingSheets_ACU,
+} from '../../../src/service/table/runtime-only-pending-state';
 import { createCanonicalSnapshotEnvelope_ACU } from '../../../src/service/table/canonical-snapshot-envelope';
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../../../src/service/runtime/state-manager';
+import {
+  _set_currentChatFileIdentifier_ACU,
+  _set_currentJsonTableData_ACU,
+  currentChatFileIdentifier_ACU,
+  currentJsonTableData_ACU,
+  getCurrentIsolationKey_ACU,
+} from '../../../src/service/runtime/state-manager';
+import { _set_SillyTavern_API_ACU, SillyTavern_API_ACU } from '../../../src/shared/host-api';
+
+function setMockChatScope_ACU(chatId: string) {
+  _set_currentChatFileIdentifier_ACU(chatId);
+  _set_SillyTavern_API_ACU({
+    chat: [{ is_user: false, name: 'AI', send_date: '1', mes: `greeting-${chatId}` }],
+    getCurrentChatId: () => chatId,
+  } as any);
+}
 
 function deferred_ACU<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -153,9 +177,21 @@ describe('table-storage-strategy', () => {
       expect(provider.mode).toBe('native');
     });
 
+    it('设置先变化时读取仍返回原实例且不触发 dispose 或创建', () => {
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'sqlite';
+      expect(getStorageProvider()).toBe(original);
+      expect(original?.dispose).not.toHaveBeenCalled();
+      expect(allCreatedProviders).toHaveLength(0);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(false);
+    });
+
     it('懒初始化：未初始化时自动创建', () => {
+      disposeStorageProvider();
+      mockStorageMode = 'sqlite';
       const provider = getStorageProvider();
       expect(provider).not.toBeNull();
+      expect(provider.mode).toBe('sqlite');
     });
   });
 
@@ -428,7 +464,9 @@ describe('table-storage-strategy', () => {
       await initStorageProvider();
       sqliteLoadResult = { loaded: false, source: 'empty' };
 
-      await expect(switchStorageMode('sqlite')).resolves.toBeUndefined();
+      await expect(switchStorageMode('sqlite')).resolves.toMatchObject({
+        switched: true, mode: 'sqlite', activeMode: 'sqlite', source: 'empty',
+      });
 
       expect(getCurrentProviderMode()).toBe('sqlite');
       expect(getActiveStorageProvider()!.isReady()).toBe(true);
@@ -484,12 +522,264 @@ describe('table-storage-strategy', () => {
       sqliteLoadResult = { loaded: false, source: 'empty' };
 
       mockStorageMode = 'sqlite';
-      await expect(switchStorageMode('sqlite')).resolves.toBeUndefined();
+      await expect(switchStorageMode('sqlite')).resolves.toMatchObject({
+        switched: true, mode: 'sqlite', activeMode: 'sqlite', source: 'empty',
+      });
 
       expect(getStorageRuntimeHealth_ACU()).toMatchObject({
         status: 'ready', expectedMode: 'sqlite', activeMode: 'sqlite', source: 'empty',
       });
       expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
+    it.each(['清空', '未清空', '另行发布'])('R9 切到 native 抛错，原实例完好且数据%s时同步读取仍可用', async stage => {
+      const previous = currentJsonTableData_ACU;
+      onTestFinished(() => _set_currentJsonTableData_ACU(previous));
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const original = getActiveStorageProvider();
+      const health = getStorageRuntimeHealth_ACU();
+      const data = { mate: {}, sheet_0: { content: [['row_id'], ['1']] } };
+      const published = { mate: {}, sheet_0: { content: [['row_id'], ['2']] } };
+      _set_currentJsonTableData_ACU(data);
+      mockStorageMode = 'native';
+      nativeReloadStarted = () => {
+        if (stage === '清空') _set_currentJsonTableData_ACU(null);
+        if (stage === '另行发布') _set_currentJsonTableData_ACU(published);
+      };
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      mockStorageMode = 'sqlite';
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      expect(currentJsonTableData_ACU).toBe(stage === '另行发布' ? published : stage === '清空' ? null : data);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+      await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
+    });
+
+    it.each(['ready', 'loading'] as const)('R10 旧切换异常晚到时不覆盖重载的 %s 状态和 JSON', async phase => {
+      const previous = currentJsonTableData_ACU;
+      onTestFinished(() => _set_currentJsonTableData_ACU(previous));
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const oldData = { mate: {}, sheet_0: { content: [['row_id'], ['1']] } };
+      const newData = { mate: {}, sheet_0: { content: [['row_id'], ['2']] } };
+      _set_currentJsonTableData_ACU(oldData);
+
+      const failSwitch = deferred_ACU();
+      nativeReloadGate = failSwitch.promise.then(() => { throw new Error('旧切换合并失败'); });
+      mockStorageMode = 'native';
+      const switching = switchStorageMode('native');
+      mockStorageMode = 'sqlite';
+      const started = deferred_ACU();
+      const release = deferred_ACU();
+      mockLoadOrCreateJsonTableFromChatHistory.mockImplementationOnce(async () => {
+        _set_currentJsonTableData_ACU(null);
+        started.resolve();
+        await release.promise;
+        _set_currentJsonTableData_ACU(newData);
+        return { loaded: true, source: 'merged', data: newData };
+      });
+      const reload = reloadStorageProvider();
+      await started.promise;
+      try {
+        if (phase === 'ready') {
+          release.resolve();
+          await reload;
+        }
+        const health = getStorageRuntimeHealth_ACU();
+        expect(health.status).toBe(phase);
+        failSwitch.resolve();
+        await expect(switching).rejects.toThrow('旧切换合并失败');
+        expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+        expect(currentJsonTableData_ACU).toBe(phase === 'ready' ? newData : null);
+        expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(phase === 'ready');
+      } finally {
+        release.resolve();
+        await reload;
+      }
+      expect(currentJsonTableData_ACU).toBe(newData);
+      expect(getActiveStorageProvider()?.getCurrentData()).toEqual(newData);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
+    it('R9 切到 native 时读取不更换实例，失败回滚后 ensure 复用原 SQLite', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const original = getActiveStorageProvider();
+      const health = getStorageRuntimeHealth_ACU();
+      mockStorageMode = 'native';
+      const read = vi.fn(getStorageProvider);
+      nativeReloadStarted = read;
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      expect(read).toHaveReturnedWith(original);
+      expect(getActiveStorageProvider()).toBe(original);
+      expect(original?.dispose).not.toHaveBeenCalled();
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(false);
+      nativeReloadGate = null;
+      mockStorageMode = 'sqlite';
+      await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
+      expect(original?.loadFromData).toHaveBeenCalledOnce();
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
+    it('R8 切聊后旧 native 异常不改 health，回滚到 SQLite 显式重载新聊天', async () => {
+      const chatKey = currentChatFileIdentifier_ACU;
+      onTestFinished(() => _set_currentChatFileIdentifier_ACU(chatKey));
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const original = getActiveStorageProvider();
+      const health = getStorageRuntimeHealth_ACU();
+      mockStorageMode = 'native';
+      nativeReloadStarted = () => _set_currentChatFileIdentifier_ACU(`${chatKey}-changed`);
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      expect(getActiveStorageProvider()).toBe(original);
+
+      mockStorageMode = 'sqlite';
+      const data = { mate: {}, sheet_0: { name: 'beta', content: [['row_id', '值'], ['1', '7']] } };
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({ loaded: true, source: 'merged', data });
+      expect((await reloadStorageProvider()).ok).toBe(true);
+      const provider = await ensureStorageProviderReady_ACU();
+      expect(provider).not.toBe(original);
+      expect(provider.getCurrentData()).toEqual(data);
+      expect(provider.applyEdits('updateRow(0, 0, {1: 67})').success).toBe(true);
+      expect(isStorageRuntimeReadyForSyncRead_ACU()).toBe(true);
+    });
+
+    it('R11 重载因切聊提前退出，旧切换异常不发布 health，旧实例不能用于新聊天写入', async () => {
+      const api = SillyTavern_API_ACU;
+      const key = currentChatFileIdentifier_ACU;
+      onTestFinished(() => {
+        _set_SillyTavern_API_ACU(api);
+        _set_currentChatFileIdentifier_ACU(key);
+      });
+      setMockChatScope_ACU('chat-a');
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const health = getStorageRuntimeHealth_ACU();
+      const original = getActiveStorageProvider();
+      const fail = deferred_ACU();
+      nativeReloadGate = fail.promise.then(() => { throw new Error('合并失败'); });
+      mockStorageMode = 'native';
+      const switching = switchStorageMode('native');
+      mockStorageMode = 'sqlite';
+      const reload = reloadStorageProvider();
+      setMockChatScope_ACU('chat-b');
+      await expect(reload).resolves.toMatchObject({ ok: false, scopeChanged: true, failureCode: 'stale_load_discarded' });
+      fail.resolve();
+      await expect(switching).rejects.toThrow('合并失败');
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      expect(getActiveStorageProvider()).toBe(original);
+      expect(isSqliteRuntimeReadyForCurrentChat_ACU(SillyTavern_API_ACU?.chat, '')).toBe(false);
+    });
+
+    it.each(['拒绝', '取消'])('R11 pending 导致重载%s后，旧切换抛错保留原实例和登记', async reason => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() };
+      const pending = { all: false, sheetKeys: ['sheet_0'] };
+      onTestFinished(() => clearRuntimeOnlyPendingSheets_ACU(scope));
+      const health = getStorageRuntimeHealth_ACU();
+      const original = getActiveStorageProvider();
+      const fail = deferred_ACU();
+      nativeReloadGate = fail.promise.then(() => { throw new Error('合并失败'); });
+      mockStorageMode = 'native';
+      const switching = switchStorageMode('native');
+      mockStorageMode = 'sqlite';
+      markRuntimeOnlyPendingSheets_ACU(scope, pending);
+      const result = await reloadStorageProvider(reason === '取消' ? { confirmDiscard: async () => false } : {});
+      expect(result.error).toContain('未落盘');
+      fail.resolve();
+      await expect(switching).rejects.toThrow('合并失败');
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
+      mockStorageMode = 'native';
+      await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ ...pending, scope: captureChatOperationScope_ACU() });
+    });
+
+    it('R9 切换准入后原实例新增 pending，加载抛错后 ensure 拒绝覆盖', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'native';
+      const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() };
+      const pending = { all: false, sheetKeys: ['sheet_0'] };
+      onTestFinished(() => clearRuntimeOnlyPendingSheets_ACU(scope));
+      nativeReloadStarted = () => markRuntimeOnlyPendingSheets_ACU(scope, pending);
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      mockStorageMode = 'sqlite';
+      await expect(ensureStorageProviderReady_ACU()).resolves.toBe(original);
+      mockStorageMode = 'native';
+      await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
+      expect(getActiveStorageProvider()).toBe(original);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ ...pending, scope: captureChatOperationScope_ACU() });
+    });
+
+    it('R8 切到 native 时读取保留原实例，加载抛错后，ensure 遇到 pending 拒绝重载并保留登记', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider();
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'native';
+      nativeReloadStarted = () => { getStorageProvider(); };
+      nativeReloadGate = Promise.reject(new Error('合并失败'));
+      await expect(switchStorageMode('native')).rejects.toThrow('合并失败');
+      nativeReloadGate = null;
+      const active = getActiveStorageProvider();
+      expect(active).toBe(original);
+      expect(active?.mode).toBe('sqlite');
+      const scope = { chatKey: currentChatFileIdentifier_ACU, isolationKey: getCurrentIsolationKey_ACU() };
+      const pending = { all: false, sheetKeys: ['sheet_0'] };
+      markRuntimeOnlyPendingSheets_ACU(scope, pending);
+      try {
+        await expect(ensureStorageProviderReady_ACU()).rejects.toBeInstanceOf(SqliteWasmRecoveryBlockedError_ACU);
+        expect(getActiveStorageProvider()).toBe(active);
+        expect(readRuntimeOnlyPendingSheets_ACU(scope)).toEqual({ ...pending, scope: captureChatOperationScope_ACU() });
+      } finally {
+        clearRuntimeOnlyPendingSheets_ACU(scope);
+      }
+    });
+
+    it.each(['抛错', '返回失败'])('SQLite 候选%s时不能降级覆盖已接管的运行时', async failure => {
+      const release = deferred_ACU();
+      mockLoadOrCreateJsonTableFromChatHistory.mockImplementationOnce(async () => {
+        await release.promise;
+        if (failure === '抛错') throw new Error('旧候选异常');
+        return { loaded: true, source: 'merged', data: { mate: {} } };
+      });
+      const switching = switchStorageMode('sqlite');
+      const candidate = allCreatedProviders[0];
+      if (failure === '抛错') {
+        disposeStorageProvider();
+      } else {
+        await initStorageProvider();
+        sqliteLoadResult = { loaded: false, source: 'empty', error: '旧候选失败' };
+      }
+      const owner = getActiveStorageProvider();
+      const health = getStorageRuntimeHealth_ACU();
+      expect(health.status).toBe(failure === '抛错' ? 'disposed' : 'ready');
+      release.resolve();
+      await expect(switching).rejects.toThrow('旧候选');
+      expect(candidate.dispose).toHaveBeenCalledOnce();
+      expect(getActiveStorageProvider()).toBe(owner);
+      expect(getStorageRuntimeHealth_ACU()).toEqual(health);
+      if (owner) expect(owner.dispose).not.toHaveBeenCalled();
+    });
+
+    it('R8 切到 SQLite 合并抛错仍替换为新的 native 实例并标记降级', async () => {
+      const original = getActiveStorageProvider();
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory.mockRejectedValueOnce(new Error('合并失败'));
+      await expect(switchStorageMode('sqlite')).rejects.toThrow('合并失败');
+      expect(getActiveStorageProvider()).not.toBe(original);
+      expect(getCurrentProviderMode()).toBe('native');
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'degraded', expectedMode: 'sqlite', activeMode: 'native', failureCode: 'provider_fallback',
+      });
     });
 
     it('SQLite 切换加载失败时 degraded health，同步读取门禁为 false', async () => {
@@ -1105,6 +1395,396 @@ describe('table-storage-strategy', () => {
       expect(sqliteCandidates[sqliteCandidates.length - 1].dispose).toHaveBeenCalled();
       expect(getActiveStorageProvider()).not.toBe(activeBefore);
       expect(getActiveStorageProvider()?.mode).not.toBe('sqlite');
+    });
+  });
+
+  describe('R2A 问题3与问题4：健康状态退出 loading 与模式切换明确结果', () => {
+    it('R2A 问题3：initStorageProvider 遇到 scopeChanged 且 epoch 未变时退出 loading 并登记 stale_load_discarded', async () => {
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({
+        loaded: false,
+        source: 'empty',
+        scopeChanged: true,
+      });
+
+      const result = await initStorageProvider({ forceNewFlight: true });
+
+      expect(result).toMatchObject({
+        ok: false,
+        degraded: false,
+        failureCode: 'stale_load_discarded',
+        scopeChanged: true,
+      });
+      const health = getStorageRuntimeHealth_ACU();
+      expect(health.status).not.toBe('loading');
+      expect(health.failureCode).toBe('stale_load_discarded');
+    });
+
+    it('R2A 问题3：initStorageProvider 遇到 epoch 过期时不得覆盖新一轮加载的 ready 状态', async () => {
+      mockStorageMode = 'sqlite';
+      const firstGate = deferred_ACU<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; scopeChanged?: boolean }>();
+      mockLoadOrCreateJsonTableFromChatHistory
+        .mockImplementationOnce(() => firstGate.promise)
+        .mockResolvedValueOnce({ loaded: true, source: 'merged', data: { mate: {} } });
+
+      const firstFlight = initStorageProvider({ forceNewFlight: true });
+      disposeStorageProvider();
+      const secondResult = await initStorageProvider({ forceNewFlight: true });
+      expect(secondResult).toMatchObject({ ok: true, degraded: false, source: 'merged' });
+      expect(getStorageRuntimeHealth_ACU().status).toBe('ready');
+
+      firstGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+      const firstResult = await firstFlight;
+
+      expect(firstResult).toMatchObject({ ok: false, degraded: false, failureCode: 'stale_load_discarded' });
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'ready',
+        expectedMode: 'sqlite',
+        activeMode: 'sqlite',
+      });
+    });
+
+    it('R2A 问题3：reloadStorageProvider 遇到 scopeChanged 且 epoch 未变时退出 loading 并登记 stale_load_discarded', async () => {
+      mockStorageMode = 'sqlite';
+      await initStorageProvider({ forceNewFlight: true });
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({
+        loaded: false,
+        source: 'empty',
+        scopeChanged: true,
+      });
+
+      const result = await reloadStorageProvider();
+
+      expect(result).toMatchObject({
+        ok: false,
+        degraded: false,
+        failureCode: 'stale_load_discarded',
+        scopeChanged: true,
+      });
+      const health = getStorageRuntimeHealth_ACU();
+      expect(health.status).not.toBe('loading');
+      expect(health.failureCode).toBe('stale_load_discarded');
+    });
+
+    it('R2A 问题4：switchStorageMode 首次加载遇到 scopeChanged 时为当前聊天补做一次重新加载，成功后返回明确 switched:true', async () => {
+      mockStorageMode = 'native';
+      await initStorageProvider({ forceNewFlight: true });
+      mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory
+        .mockResolvedValueOnce({ loaded: false, source: 'empty', scopeChanged: true })
+        .mockResolvedValueOnce({ loaded: true, source: 'merged', data: { mate: {} } });
+
+      const result = await switchStorageMode('sqlite');
+
+      expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({
+        switched: true,
+        mode: 'sqlite',
+        activeMode: 'sqlite',
+        source: 'merged',
+        scopeChanged: true,
+        reloadedForCurrentChat: true,
+      });
+      expect(getCurrentProviderMode()).toBe('sqlite');
+      expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+        status: 'ready',
+        expectedMode: 'sqlite',
+        activeMode: 'sqlite',
+      });
+    });
+
+    it('R2A 问题4：switchStorageMode 连续两次遇到 scopeChanged 时最多补载一次不循环，返回明确 switched:false', async () => {
+      mockStorageMode = 'native';
+      await initStorageProvider({ forceNewFlight: true });
+      mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+      mockStorageMode = 'sqlite';
+      mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValue({
+        loaded: false,
+        source: 'empty',
+        scopeChanged: true,
+      });
+
+      const result = await switchStorageMode('sqlite');
+
+      expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({
+        switched: false,
+        mode: 'sqlite',
+        activeMode: 'native',
+        scopeChanged: true,
+        reloadedForCurrentChat: true,
+        failureCode: 'stale_load_discarded',
+      });
+      expect(getCurrentProviderMode()).toBe('native');
+      expect(getStorageRuntimeHealth_ACU().status).not.toBe('loading');
+    });
+
+    it('R2B 低频项3：旧聊天重载在途时切换聊天并调用 reloadStorageProvider，不得搭上旧航班而漏载新聊天', async () => {
+      mockStorageMode = 'sqlite';
+      const prevChatId = currentChatFileIdentifier_ACU;
+      const prevSillyTavernApi = SillyTavern_API_ACU;
+      try {
+        setMockChatScope_ACU('chat-alpha');
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        const betaData = { mate: {}, sheet_beta: { name: '新聊天表', content: [['row_id', '值'], ['1', 'beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        // 1. 旧聊天 chat-alpha 开始重载并在回放中挂起
+        const alphaReloadPromise = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 2. 切换聊天到 chat-beta 并发起新重载
+        setMockChatScope_ACU('chat-beta');
+        const betaReloadPromise = reloadStorageProvider();
+
+        // 3. 放行旧航班（旧航班因切换聊天返回 scopeChanged: true）
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+
+        const [alphaResult, betaResult] = await Promise.all([alphaReloadPromise, betaReloadPromise]);
+
+        expect(alphaResult.ok).toBe(false);
+        expect(betaResult).toMatchObject({ ok: true, degraded: false, source: 'merged' });
+        expect(mockLoadOrCreateJsonTableFromChatHistory).toHaveBeenCalledTimes(2);
+        expect(getActiveStorageProvider()?.getCurrentData()).toEqual(betaData);
+        expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+          status: 'ready',
+          expectedMode: 'sqlite',
+          activeMode: 'sqlite',
+        });
+      } finally {
+        _set_currentChatFileIdentifier_ACU(prevChatId);
+        _set_SillyTavern_API_ACU(prevSillyTavernApi);
+      }
+    });
+
+    it('R2B 复核阻断1：切换聊天后旧重载航班被新航班推进 epoch 作废时仍保留 scopeChanged: true，避免调用方误报 SQLite 重载失败', async () => {
+      mockStorageMode = 'sqlite';
+      const prevChatId = currentChatFileIdentifier_ACU;
+      const prevSillyTavernApi = SillyTavern_API_ACU;
+      try {
+        setMockChatScope_ACU('chat-alpha');
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        const betaData = { mate: {}, sheet_beta: { name: '新聊天表', content: [['row_id', '值'], ['1', 'beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        const alphaReloadPromise = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 切到 chat-beta 并发起新重载，推进 initializationEpoch_ACU
+        setMockChatScope_ACU('chat-beta');
+        const betaReloadPromise = reloadStorageProvider();
+        const betaResult = await betaReloadPromise;
+        expect(betaResult).toMatchObject({ ok: true, degraded: false });
+
+        // 放行旧航班：即使此时 epoch 已过期，也必须保留 scopeChanged: true
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        const alphaResult = await alphaReloadPromise;
+
+        expect(alphaResult).toMatchObject({
+          ok: false,
+          degraded: false,
+          scopeChanged: true,
+          failureCode: 'stale_load_discarded',
+        });
+      } finally {
+        _set_currentChatFileIdentifier_ACU(prevChatId);
+        _set_SillyTavern_API_ACU(prevSillyTavernApi);
+      }
+    });
+
+    it('R2B 复核阻断2：切聊天后新重载作废旧航班，等锁期间再次切聊天而提前返回时，未有更新航班接管则复位 loading 为 idle，已有更新航班则不得覆盖其状态', async () => {
+      mockStorageMode = 'sqlite';
+      const prevChatId = currentChatFileIdentifier_ACU;
+      const prevSillyTavernApi = SillyTavern_API_ACU;
+      try {
+        // 场景 A：无更新航班接管 -> 提前返回必须把停在 loading 的健康状态复位为 idle + stale_load_discarded
+        setMockChatScope_ACU('chat-alpha');
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        mockLoadOrCreateJsonTableFromChatHistory.mockImplementationOnce(async () => {
+          alphaEntered.resolve();
+          return alphaGate.promise;
+        });
+
+        const alphaReload = reloadStorageProvider();
+        await alphaEntered.promise;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        // 占用 chat-beta 写锁，使 chat-beta 重载在作废旧航班后排队等锁
+        const betaLockGate = deferred_ACU<void>();
+        const betaLockEntered = deferred_ACU<void>();
+        const betaBlocker = runTableWriteTransaction_ACU({
+          source: 'system',
+          reason: 'hold_beta_lock',
+          chatKey: 'chat-beta',
+          writeSet: [{ kind: 'all' }],
+          maintenanceMode: 'exclusive',
+        }, async () => {
+          betaLockEntered.resolve();
+          await betaLockGate.promise;
+        });
+        await betaLockEntered.promise;
+
+        setMockChatScope_ACU('chat-beta');
+        const betaReload = reloadStorageProvider();
+
+        // 放行被作废的 alpha 航班（因 epoch 过期不会更新 health，此时仍停在 loading）
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        await alphaReload;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        // 再次切到 chat-gamma，但不发起新重载；释放 beta 锁让 beta 提前返回
+        setMockChatScope_ACU('chat-gamma');
+        betaLockGate.resolve();
+        await betaBlocker;
+        const betaResult = await betaReload;
+
+        expect(betaResult).toMatchObject({
+          ok: false,
+          degraded: false,
+          scopeChanged: true,
+          failureCode: 'stale_load_discarded',
+        });
+        expect(getStorageRuntimeHealth_ACU()).toMatchObject({
+          status: 'idle',
+          failureCode: 'stale_load_discarded',
+        });
+
+        // 场景 B：更新的 chat-gamma 航班已接管并进入 ready/loading -> 旧 beta 提前返回不得覆盖新航班状态
+        setMockChatScope_ACU('chat-alpha');
+        const gammaData = { mate: {}, sheet_g: { content: [['row_id'], ['g']] } };
+        const alphaGate2 = deferred_ACU<any>();
+        const alphaEntered2 = deferred_ACU<void>();
+        const gammaGate = deferred_ACU<any>();
+        const gammaEntered = deferred_ACU<void>();
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered2.resolve();
+            return alphaGate2.promise;
+          })
+          .mockImplementationOnce(async () => {
+            gammaEntered.resolve();
+            return gammaGate.promise;
+          });
+
+        const alphaReload2 = reloadStorageProvider();
+        await alphaEntered2.promise;
+
+        const betaLockGate2 = deferred_ACU<void>();
+        const betaLockEntered2 = deferred_ACU<void>();
+        const betaBlocker2 = runTableWriteTransaction_ACU({
+          source: 'system',
+          reason: 'hold_beta_lock_2',
+          chatKey: 'chat-beta',
+          writeSet: [{ kind: 'all' }],
+          maintenanceMode: 'exclusive',
+        }, async () => {
+          betaLockEntered2.resolve();
+          await betaLockGate2.promise;
+        });
+        await betaLockEntered2.promise;
+
+        setMockChatScope_ACU('chat-beta');
+        const betaReload2 = reloadStorageProvider();
+
+        alphaGate2.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        await alphaReload2;
+
+        // 切到 chat-gamma 并发起更新航班，使其推进 epoch 并处于 loading
+        setMockChatScope_ACU('chat-gamma');
+        const gammaReload = reloadStorageProvider();
+        await gammaEntered.promise;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        // 释放 beta 锁让旧 beta 提前返回：绝不能把正在进行的 gamma 的 loading 复位成 idle
+        betaLockGate2.resolve();
+        await betaBlocker2;
+        await betaReload2;
+        expect(getStorageRuntimeHealth_ACU().status).toBe('loading');
+
+        gammaGate.resolve({ loaded: true, source: 'merged', data: gammaData });
+        const gammaResult = await gammaReload;
+        expect(gammaResult).toMatchObject({ ok: true, degraded: false });
+        expect(getStorageRuntimeHealth_ACU().status).toBe('ready');
+      } finally {
+        _set_currentChatFileIdentifier_ACU(prevChatId);
+        _set_SillyTavern_API_ACU(prevSillyTavernApi);
+      }
+    });
+
+    it('R2B 复核阻断3：旧聊天重载晚于新聊天完成后，不得误推新聊天的 RuntimeRevision', async () => {
+      mockStorageMode = 'sqlite';
+      const prevChatId = currentChatFileIdentifier_ACU;
+      const prevSillyTavernApi = SillyTavern_API_ACU;
+      try {
+        setMockChatScope_ACU('chat-alpha');
+        const alphaData = { mate: {}, sheet_a: { content: [['row_id'], ['alpha']] } };
+        const betaData = { mate: {}, sheet_b: { content: [['row_id'], ['beta']] } };
+        mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValueOnce({ loaded: true, source: 'merged', data: alphaData });
+        await initStorageProvider({ forceNewFlight: true });
+        mockLoadOrCreateJsonTableFromChatHistory.mockClear();
+
+        const alphaGate = deferred_ACU<any>();
+        const alphaEntered = deferred_ACU<void>();
+        mockLoadOrCreateJsonTableFromChatHistory
+          .mockImplementationOnce(async () => {
+            alphaEntered.resolve();
+            return alphaGate.promise;
+          })
+          .mockResolvedValueOnce({ loaded: true, source: 'merged', data: betaData });
+
+        // 1. chat-alpha 开始重载（此时 beforeIdentity 为 alphaData）
+        const alphaReload = reloadStorageProvider();
+        await alphaEntered.promise;
+
+        // 2. 切到 chat-beta 并完成重载（currentProvider 现为 betaData）
+        setMockChatScope_ACU('chat-beta');
+        const betaResult = await reloadStorageProvider();
+        expect(betaResult).toMatchObject({ ok: true, degraded: false });
+
+        const betaRevBeforeAlphaFinishes = captureTableRuntimeRevisionForWriteSet_ACU(
+          [{ kind: 'all' }],
+          { chatKey: 'chat-beta' },
+        );
+
+        // 3. 放行旧 chat-alpha 航班
+        alphaGate.resolve({ loaded: false, source: 'empty', scopeChanged: true });
+        const alphaResult = await alphaReload;
+        expect(alphaResult.ok).toBe(false);
+
+        const betaRevAfterAlphaFinishes = captureTableRuntimeRevisionForWriteSet_ACU(
+          [{ kind: 'all' }],
+          { chatKey: 'chat-beta' },
+        );
+        expect(betaRevAfterAlphaFinishes).toBe(betaRevBeforeAlphaFinishes);
+      } finally {
+        _set_currentChatFileIdentifier_ACU(prevChatId);
+        _set_SillyTavern_API_ACU(prevSillyTavernApi);
+      }
     });
   });
 

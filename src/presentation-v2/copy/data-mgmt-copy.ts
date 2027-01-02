@@ -1,22 +1,17 @@
 export const dataMgmtCopy = {
   panels: {
-    isolation: {
-      title: "数据隔离（已退役）",
-      description:
-        "标签隔离已停用，留空即可。旧隔离码仅保留用于读取历史数据。",
-    },
     backup: {
       title: "备份与恢复",
       description:
-        "用于当前聊天的 Checkpoint 备份与恢复，以及 V2 表格数据恢复诊断。同一 AI 楼层的不同 Swipe 分支共用同一份表格数据。",
+        "用于当前聊天的 Checkpoint 备份与恢复，以及原始 V2 数据帧备份导出。同一 AI 楼层的不同 Swipe 分支共用同一份表格数据。",
       sqliteRuntime: {
         title: "SQLite 运行时诊断",
         description:
           "显示当前聊天的运行状态。重新初始化只重建内存数据，不会改动聊天、Checkpoint、模板或世界书。",
         reloadLabel: "重新初始化当前聊天 SQLite 运行时",
         reloadSuccess: "当前聊天 SQLite 内存运行时已重新初始化。",
-        reloadDegraded: "SQLite 内存运行时重初始化后已降级为原生 JSON；请查看「高级工具 → 运行日志」。",
-        reloadFailed: "SQLite 内存运行时重新初始化失败；请查看「高级工具 → 运行日志」。",
+        reloadDegraded: "SQLite 内存运行时重初始化后已降级为原生 JSON；请查看「运行日志」页。",
+        reloadFailed: "SQLite 内存运行时重新初始化失败；请查看「运行日志」页。",
         healthSnapshot: {
           status: "状态",
           expectedMode: "期望模式",

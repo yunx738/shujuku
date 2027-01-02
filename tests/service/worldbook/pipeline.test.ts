@@ -184,6 +184,7 @@ vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
 }));
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
+  getChatArray_ACU: vi.fn(() => mockAllChatMessages.value),
   getChatLength_ACU: mockGetChatLength,
 }));
 
@@ -215,6 +216,10 @@ vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   formatJsonToReadable_ACU: mockFormatJsonToReadable,
   maybeLiftWorldbookSuppression_ACU: mockMaybeLiftWorldbookSuppression,
   mergeAllIndependentTables_ACU: mockMergeAllIndependentTables,
+  mergeAllIndependentTablesDetailed_ACU: async () => ({
+    data: await mockMergeAllIndependentTables(),
+    scopeChanged: false,
+  }),
   consumeLastMergeQuarantinedSheetKeys_ACU: mockConsumeLastMergeQuarantinedSheetKeys,
   consumeLastMergeWarnings_ACU: mockConsumeLastMergeWarnings,
   shouldSuppressWorldbookInjection_ACU: mockShouldSuppressWorldbookInjection,
@@ -247,6 +252,7 @@ vi.mock('../../../src/service/worldbook/injection-engine', () => ({
 import {
   isImportTaggedLorebookEntry_ACU,
   getWorldbookCommentInfo_ACU,
+  renderTableWorldbookEntriesForRequest_ACU,
   getWorldbookEntryKeywords_ACU,
   getWorldbookEntryPlaceholderSortKey_ACU,
   compareWorldbookEntriesForPlaceholder_ACU,
@@ -1181,31 +1187,17 @@ describe('deleteAllGeneratedEntries_ACU', () => {
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [2]);
   });
 
-  it('隔离模式下只删除匹配前缀的条目', async () => {
+  it('即使设置残留旧隔离字段，仍只清理默认生成的条目且保留历史 ACU-[ 前缀与外部导入条目', async () => {
     mockSettings.dataIsolationEnabled = true;
     mockSettings.dataIsolationCode = 'test';
-    mockGetIsolationPrefix.mockReturnValue('ACU-[test]-');
     mockGwGetLorebookEntries.mockResolvedValue([
       { uid: 1, comment: 'ACU-[test]-TavernDB-ACU-ReadableDataTable' },
       { uid: 2, comment: 'ACU-[other]-TavernDB-ACU-ReadableDataTable' },
-      { uid: 3, comment: 'TavernDB-ACU-ReadableDataTable' },
+      { uid: 3, comment: '外部导入-TavernDB-ACU-ReadableDataTable' },
+      { uid: 4, comment: 'TavernDB-ACU-ReadableDataTable' },
     ]);
     await deleteAllGeneratedEntries_ACU();
-    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [1]);
-  });
-
-  it('隔离模式下不删除当前隔离前缀内的外部导入条目', async () => {
-    mockSettings.dataIsolationEnabled = true;
-    mockSettings.dataIsolationCode = 'test';
-    mockGetIsolationPrefix.mockReturnValue('ACU-[test]-');
-    mockGwGetLorebookEntries.mockResolvedValue([
-      { uid: 1, comment: 'ACU-[test]-外部导入-TavernDB-ACU-ReadableDataTable' },
-      { uid: 2, comment: 'ACU-[test]-外部导入-TavernDB-ACU-WrapperStart' },
-      { uid: 3, comment: 'ACU-[test]-TavernDB-ACU-ReadableDataTable' },
-      { uid: 4, comment: 'ACU-[other]-TavernDB-ACU-ReadableDataTable' },
-    ]);
-    await deleteAllGeneratedEntries_ACU();
-    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [3]);
+    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [4]);
   });
 
   it('使用稳定导入前缀保护非默认前缀的已知自定义条目', async () => {
@@ -2273,5 +2265,203 @@ describe('getCombinedWorldbookContent_ACU', () => {
     await expect(getCombinedWorldbookContent_ACU('', {
       agentGreenlights: [{ bookName: differentName, uid: 1 }],
     })).resolves.toBe('');
+  });
+});
+
+describe('R2A 问题2：世界书清理与同步内部等待切聊天保护', () => {
+  it('deleteAllGeneratedEntries_ACU：取得目标世界书期间切聊天，不读取也不删除新聊天世界书', async () => {
+    const entriesByBook: Record<string, any[]> = {
+      'book-B': [{ uid: 10, comment: 'TavernDB-ACU-ReadableDataTable', content: 'B条目' }],
+    };
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockGetInjectionTargetLorebook.mockImplementationOnce(async () => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      mockAllChatMessages.value.splice(0, mockAllChatMessages.value.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+      return 'book-B';
+    });
+    mockGwGetLorebookEntries.mockImplementation(async (book: string) => structuredClone(entriesByBook[book] ?? []));
+    mockGwDeleteLorebookEntries.mockImplementation(async (book: string, uids: number[]) => {
+      entriesByBook[book] = (entriesByBook[book] ?? []).filter(e => !uids.includes(e.uid));
+    });
+
+    await deleteAllGeneratedEntries_ACU();
+
+    expect(mockGwGetLorebookEntries).not.toHaveBeenCalled();
+    expect(entriesByBook['book-B']).toHaveLength(1);
+  });
+
+  it('deleteAllGeneratedEntries_ACU：读取条目期间切聊天，不删除新聊天条目也不改写 knownCustomEntryNames', async () => {
+    const entriesByBook: Record<string, any[]> = {
+      'book-A': [{ uid: 1, comment: 'TavernDB-ACU-ReadableDataTable', content: '条目' }],
+    };
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockSettings.knownCustomEntryNames = ['TavernDB-ACU-CustomExport-B表'];
+    mockGetInjectionTargetLorebook.mockResolvedValueOnce('book-A');
+    mockGwGetLorebookEntries.mockImplementationOnce(async (book: string) => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      mockAllChatMessages.value.splice(0, mockAllChatMessages.value.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+      return structuredClone(entriesByBook[book] ?? []);
+    });
+    mockGwDeleteLorebookEntries.mockImplementation(async (book: string, uids: number[]) => {
+      entriesByBook[book] = (entriesByBook[book] ?? []).filter(e => !uids.includes(e.uid));
+    });
+
+    await deleteAllGeneratedEntries_ACU();
+
+    expect(entriesByBook['book-A']).toHaveLength(1);
+    expect(mockSettings.knownCustomEntryNames).toEqual(['TavernDB-ACU-CustomExport-B表']);
+    expect(mockSaveSettings).not.toHaveBeenCalled();
+  });
+
+  it('deleteAllGeneratedEntries_ACU：删除等待期间切聊天，不改写新聊天的 knownCustomEntryNames 也不 saveSettings', async () => {
+    const entriesByBook: Record<string, any[]> = {
+      'book-A': [{ uid: 1, comment: 'TavernDB-ACU-ReadableDataTable', content: '条目' }],
+    };
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockSettings.knownCustomEntryNames = ['TavernDB-ACU-CustomExport-B表'];
+    mockGetInjectionTargetLorebook.mockResolvedValueOnce('book-A');
+    mockGwGetLorebookEntries.mockResolvedValueOnce(structuredClone(entriesByBook['book-A']));
+    mockGwDeleteLorebookEntries.mockImplementationOnce(async (book: string, uids: number[]) => {
+      entriesByBook[book] = (entriesByBook[book] ?? []).filter(e => !uids.includes(e.uid));
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      mockAllChatMessages.value.splice(0, mockAllChatMessages.value.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+    });
+
+    await deleteAllGeneratedEntries_ACU();
+
+    expect(mockSettings.knownCustomEntryNames).toEqual(['TavernDB-ACU-CustomExport-B表']);
+    expect(mockSaveSettings).not.toHaveBeenCalled();
+  });
+
+  it('deleteAllGeneratedEntries_ACU：显式传入 targetLorebook 清理指定旧世界书时，等待期间作用域变化仍能完成清理', async () => {
+    const entriesByBook: Record<string, any[]> = {
+      'old-book': [{ uid: 7, comment: 'TavernDB-ACU-ReadableDataTable', content: '旧目标条目' }],
+    };
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockGwGetLorebookEntries.mockImplementationOnce(async (book: string) => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      mockAllChatMessages.value.splice(0, mockAllChatMessages.value.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+      return structuredClone(entriesByBook[book] ?? []);
+    });
+    mockGwDeleteLorebookEntries.mockImplementation(async (book: string, uids: number[]) => {
+      entriesByBook[book] = (entriesByBook[book] ?? []).filter(e => !uids.includes(e.uid));
+    });
+
+    await deleteAllGeneratedEntries_ACU('old-book');
+
+    expect(entriesByBook['old-book']).toHaveLength(0);
+
+    // 用户手动清理（skipScopeCheck: true）在等待期间作用域变化同样完成清理
+    entriesByBook['manual-book'] = [{ uid: 8, comment: 'TavernDB-ACU-ReadableDataTable', content: '手动待清条目' }];
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockGetInjectionTargetLorebook.mockImplementationOnce(async () => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      return 'manual-book';
+    });
+    mockGwGetLorebookEntries.mockImplementationOnce(async (book: string) => structuredClone(entriesByBook[book] ?? []));
+
+    await deleteAllGeneratedEntries_ACU(null, { skipScopeCheck: true });
+
+    expect(entriesByBook['manual-book']).toHaveLength(0);
+  });
+
+  it('syncReadableTableWorldbookEntries_ACU 实时写入：在子写入器、取目标世界书和读条目等待期间切聊天时不改写 B 的条目；外部导入和 entryStore 行为不变', async () => {
+    const dataA = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: { name: '背包', content: [['row_id', '物品'], ['1', 'A物品']] },
+    };
+    mockFormatJsonToReadable.mockReturnValue({
+      readableText: '# 背包\nA物品',
+      importantPersonsTable: null,
+      summaryTable: null,
+      outlineTable: null,
+    });
+
+    // 1. 子写入器等待期间切聊天：后续子写入器和全局写入全部停止
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockUpdateImportantPersonsRelatedEntries.mockImplementationOnce(async () => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      mockAllChatMessages.value.splice(0, mockAllChatMessages.value.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+    });
+
+    await updateReadableLorebookEntry_ACU(true, false, null, dataA);
+
+    expect(mockUpdateSummaryTableEntries).not.toHaveBeenCalled();
+    expect(mockUpdateOutlineTableEntry).not.toHaveBeenCalled();
+    expect(mockUpdateCustomTableExports).not.toHaveBeenCalled();
+    expect(mockGwGetLorebookEntries).not.toHaveBeenCalled();
+    expect(mockGwCreateLorebookEntries).not.toHaveBeenCalled();
+
+    // 2. 读取条目等待期间切聊天：不创建/更新/删除 B 的世界书条目
+    vi.clearAllMocks();
+    const entriesByBook: Record<string, any[]> = {
+      'book-B': [{ uid: 20, comment: 'TavernDB-ACU-ReadableDataTable', content: 'B原有内容' }],
+    };
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockGetInjectionTargetLorebook.mockResolvedValueOnce('book-B');
+    mockGwGetLorebookEntries.mockImplementationOnce(async (book: string) => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      mockAllChatMessages.value.splice(0, mockAllChatMessages.value.length, { is_user: false, name: 'B', send_date: '2', mes: 'B首楼' });
+      return structuredClone(entriesByBook[book] ?? []);
+    });
+    mockGwSetLorebookEntries.mockImplementation(async (book: string, updates: any[]) => {
+      for (const u of updates) {
+        const idx = (entriesByBook[book] ?? []).findIndex(e => e.uid === u.uid);
+        if (idx >= 0) entriesByBook[book][idx] = { ...entriesByBook[book][idx], ...u };
+      }
+    });
+    mockGwCreateLorebookEntries.mockImplementation(async (book: string, created: any[]) => {
+      (entriesByBook[book] ??= []).push(...created);
+    });
+    mockIsEntryPlacementMatched.mockReturnValue(false);
+
+    await updateReadableLorebookEntry_ACU(true, false, null, dataA);
+
+    expect(entriesByBook['book-B']).toEqual([{ uid: 20, comment: 'TavernDB-ACU-ReadableDataTable', content: 'B原有内容' }]);
+    expect(mockGwSetLorebookEntries).not.toHaveBeenCalled();
+    expect(mockGwCreateLorebookEntries).not.toHaveBeenCalled();
+
+    // 3. 外部导入（isImport=true）行为不变：不受作用域切换拦截
+    vi.clearAllMocks();
+    const importBookEntries: any[] = [];
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    mockAllChatMessages.value = [{ is_user: false, name: 'A', send_date: '1', mes: 'A首楼' }];
+    mockCurrentJsonTableData.value = dataA;
+    mockGwGetLorebookEntries.mockImplementationOnce(async () => {
+      mockCurrentChatFileIdentifier.value = 'chat-B';
+      return [];
+    });
+    mockGwCreateLorebookEntries.mockImplementation(async (_book: string, created: any[]) => {
+      importBookEntries.push(...created);
+    });
+
+    await updateReadableLorebookEntry_ACU(true, true, 'import-book', null);
+
+    expect(importBookEntries.length).toBeGreaterThan(0);
+
+    // 4. entryStore 离屏路径（renderTableWorldbookEntriesForRequest_ACU）行为不变
+    vi.clearAllMocks();
+    mockCurrentChatFileIdentifier.value = 'chat-A';
+    const requestEntries: any[] = [];
+    const memoryStore = {
+      get: vi.fn(async () => {
+        mockCurrentChatFileIdentifier.value = 'chat-B';
+        return structuredClone(requestEntries);
+      }),
+      create: vi.fn(async (_book: string, created: any[]) => {
+        requestEntries.push(...created);
+      }),
+      set: vi.fn(async () => {}),
+      remove: vi.fn(async () => {}),
+    };
+    await renderTableWorldbookEntriesForRequest_ACU(dataA, 'request-book', memoryStore as any);
+    expect(requestEntries.length).toBeGreaterThan(0);
   });
 });

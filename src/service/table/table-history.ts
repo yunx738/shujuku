@@ -3,14 +3,19 @@ import { hasAnyTableData_ACU, readIsolatedTagData_ACU } from '../../data/reposit
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { getV2ImportBaselineAiFloor_ACU } from './table-import-baseline';
 import { getLatestFrameSheetCheckpoint_ACU } from './storage-frame-v2-sheet-events';
+import { hasTransitionCheckpointTagData_ACU, redirectReplaySheetKey_ACU, resolveProgressIdentity_ACU } from './storage-frame-v2-replay';
+import { mergeNewColumnProgress_ACU } from './new-column-fill';
+import { isReplayableV2TagData_ACU, type V2FrameRef_ACU } from './storage-frame-v2-root';
 
 export interface TableHistoryState_ACU {
+    newColumns?: import('./new-column-fill').NewColumnFill_ACU[];
+    introductionFloor?: number;
     latestAiMessageIndex: number;
     latestDataMessageIndex: number;
     lastTrackedUpdateMessageIndex: number;
     latestDataAiFloor: number;
     lastTrackedUpdateAiFloor: number;
-    /** 导入快照覆盖的楼层，与实际填表完成记录分开。 */
+    /** 导入快照或后来加入的表所覆盖的楼层，与实际填表完成记录分开。 */
     lastImportBaselineAiFloor: number;
     /** 自动填表与追平共用的已覆盖前沿。 */
     lastCompletedAiFloor: number;
@@ -70,6 +75,8 @@ function v2ScheduleFilledFloor_ACU(tagData: any, sheetKey: string): number {
 }
 
 function v2EntryAiFloor_ACU(entry: any, fallbackAiFloor: number): number {
+    // 普通批次跟随承载帧移动，只有存档上的更正才有独立的填写楼层。
+    if (entry?.ownerMessageIndex === undefined) return fallbackAiFloor;
     const value = Number(entry?.aiFloor);
     return Number.isFinite(value) && value > 0 ? value : fallbackAiFloor;
 }
@@ -303,6 +310,9 @@ export function resolveTableHistoryStatesFromChat_ACU(
         uniqueOptions.set(options.sheetKey, options);
     }
 
+    const framesByIsolation = new Map<string, V2FrameRef_ACU[]>();
+    const transitions = new Set<string>();
+    for (const { isolationKey } of uniqueOptions.values()) framesByIsolation.set(isolationKey, []);
     const aiFloorByMessageIndex = new Array<number>(safeChat.length).fill(0);
     const importBaselineBySheetKey = new Map<string, number>();
     let aiFloor = 0;
@@ -311,22 +321,55 @@ export function resolveTableHistoryStatesFromChat_ACU(
         if (safeChat[index] && !safeChat[index].is_user) {
             aiFloor += 1;
             latestAiMessageIndex = index;
-            const tagsByIsolationKey = new Map<string, any>();
-            for (const [sheetKey, options] of uniqueOptions) {
-                if (!tagsByIsolationKey.has(options.isolationKey)) {
-                    tagsByIsolationKey.set(options.isolationKey, readIsolatedTagData_ACU(safeChat[index], options.isolationKey));
-                }
-                const tagData = tagsByIsolationKey.get(options.isolationKey);
-                if (!isV2TagData_ACU(tagData)) continue;
-                const baseline = getV2ImportBaselineAiFloor_ACU(tagData.storageFrame, sheetKey, aiFloor);
-                importBaselineBySheetKey.set(sheetKey, Math.max(importBaselineBySheetKey.get(sheetKey) || 0, baseline));
+            for (const [isolationKey, refs] of framesByIsolation) {
+                const tag = readIsolatedTagData_ACU(safeChat[index], isolationKey);
+                if (hasTransitionCheckpointTagData_ACU(tag)) transitions.add(isolationKey);
+                if (isReplayableV2TagData_ACU(tag)) refs.push({ messageIndex: index, aiFloor, frame: tag.storageFrame });
             }
         }
         aiFloorByMessageIndex[index] = aiFloor;
     }
 
+    // 只展开本次回放确实重定向的键。旧版独立数据仍按原键匹配。
+    const introductionFloors = new Map<string, number>();
+    const newColumns = new Map<string, import('./new-column-fill').NewColumnFill_ACU[]>();
+    const mergedKeys = new Map<string, string[]>();
+    for (const [isolationKey, frameRefs] of framesByIsolation) {
+        if (!frameRefs.length) continue;
+        const identity = resolveProgressIdentity_ACU(safeChat, isolationKey, transitions.has(isolationKey) ? undefined : frameRefs);
+        for (const [key, floor] of identity.introductionFloors ?? []) {
+            const target = redirectReplaySheetKey_ACU(identity, key);
+            if (uniqueOptions.get(target)?.isolationKey === isolationKey) {
+                introductionFloors.set(target, floor);
+                importBaselineBySheetKey.set(target, Math.max(importBaselineBySheetKey.get(target) ?? 0, floor));
+            }
+        }
+        for (const source of identity.keyRedirects.keys()) {
+            const target = redirectReplaySheetKey_ACU(identity, source);
+            if (target === source || uniqueOptions.get(target)?.isolationKey !== isolationKey) continue;
+            const sources = mergedKeys.get(target) ?? [];
+            sources.push(source);
+            mergedKeys.set(target, sources);
+        }
+    }
     const mutable = new Map<string, MutableTableHistoryState_ACU>();
-    for (const sheetKey of uniqueOptions.keys()) {
+    for (const [sheetKey, options] of uniqueOptions) {
+        let baseline = importBaselineBySheetKey.get(sheetKey) ?? 0;
+        const keys = [sheetKey, ...(mergedKeys.get(sheetKey) ?? [])];
+        for (const { frame, aiFloor } of framesByIsolation.get(options.isolationKey)!) {
+            if (!isV2TagData_ACU({ storageFrame: frame })) continue;
+            for (const key of keys) {
+                // 旧导入存档可能只有表数据、没有该键的摘要。换键后保留这份导入起点，
+                // 不把它当作填表记录，也不覆盖显式保存的进度。
+                const imported = getV2ImportBaselineAiFloor_ACU(frame, key, aiFloor);
+                const inheritedImport = keys.length > 1 && frame.checkpoint?.reason === 'import'
+                    && frame.checkpoint.data[key] && !frame.checkpoint.scheduleSummary?.[key];
+                baseline = Math.max(baseline, inheritedImport ? aiFloor : imported);
+                const columns = frame.newColumnProgress?.[key] ?? frame.checkpoint?.scheduleSummary?.[key]?.newColumns;
+                if (Array.isArray(columns)) newColumns.set(sheetKey, mergeNewColumnProgress_ACU(newColumns.get(sheetKey), columns));
+            }
+        }
+        importBaselineBySheetKey.set(sheetKey, baseline);
         mutable.set(sheetKey, {
             latestDataMessageIndex: -1,
             lastTrackedUpdateMessageIndex: -1,
@@ -342,20 +385,35 @@ export function resolveTableHistoryStatesFromChat_ACU(
 
         for (const [sheetKey, options] of uniqueOptions) {
             const state = mutable.get(sheetKey)!;
-            const wasResolved = state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateMessageIndex !== -1;
-            if (wasResolved) continue;
+            const sources = mergedKeys.get(sheetKey);
+            if (sources) {
+                const tag = readIsolatedTagData_ACU(message, options.isolationKey);
+                for (const source of sources) {
+                    if (state.latestDataMessageIndex === -1 && v2FrameHasSheetData_ACU(tag, source)) {
+                        state.latestDataMessageIndex = index;
+                    }
+                    const tracked = v2FrameTrackedUpdateFloor_ACU(tag, source, messageAiFloor);
+                    if (tracked > state.lastTrackedUpdateAiFloor) {
+                        state.lastTrackedUpdateMessageIndex = index;
+                        state.lastTrackedUpdateAiFloor = tracked;
+                    }
+                }
+            }
+            // 后续结构快照可能携带落后的填写摘要；继续回看，直到更早楼层不可能推进前沿。
+            const wasResolved = state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateAiFloor >= messageAiFloor;
+            if (wasResolved && !sources) continue;
 
             if (state.latestDataMessageIndex === -1 && hasTableDataInMessage_ACU(message, options)) {
                 state.latestDataMessageIndex = index;
             }
-            if (state.lastTrackedUpdateMessageIndex === -1) {
+            if (state.lastTrackedUpdateAiFloor < messageAiFloor || sources) {
                 const trackedFloor = getTrackedUpdateFloorInMessage_ACU(message, options, messageAiFloor);
-                if (trackedFloor > 0) {
+                if (trackedFloor > state.lastTrackedUpdateAiFloor) {
                     state.lastTrackedUpdateMessageIndex = index;
                     state.lastTrackedUpdateAiFloor = trackedFloor;
                 }
             }
-            if (state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateMessageIndex !== -1) {
+            if (!sources && state.latestDataMessageIndex !== -1 && state.lastTrackedUpdateAiFloor >= messageAiFloor - 1) {
                 unresolvedCount -= 1;
             }
         }
@@ -363,7 +421,11 @@ export function resolveTableHistoryStatesFromChat_ACU(
 
     const result = new Map<string, TableHistoryState_ACU>();
     for (const [sheetKey, state] of mutable) {
+        // 正常进度包含手动填表，补列资格只读提交时记录的值。
+        const columns = newColumns.get(sheetKey);
         result.set(sheetKey, {
+            ...(columns?.length ? { newColumns: columns } : {}),
+            ...(introductionFloors.has(sheetKey) ? { introductionFloor: introductionFloors.get(sheetKey) } : {}),
             latestAiMessageIndex,
             latestDataMessageIndex: state.latestDataMessageIndex,
             lastTrackedUpdateMessageIndex: state.lastTrackedUpdateMessageIndex,

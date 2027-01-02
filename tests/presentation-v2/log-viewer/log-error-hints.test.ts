@@ -14,6 +14,30 @@ function hintIdFor(message: string, tag = '未分类'): string | undefined {
 }
 
 describe('resolveLogErrorHint', () => {
+  it.each([
+    ['当前表格数据里找不到表「角色」。', 'identity-missing'],
+    ['当前模板里找不到表「角色」。', 'identity-missing'],
+    ['该楼层还没有表「角色」。', 'identity-missing'],
+    ['无法区分「角色」对应的多张表：「甲」、「乙」。', 'identity-conflict'],
+    ['读不出当前表格数据中的表「角色」。', 'identity-unreadable'],
+    ['表身份重绑定失败：别名「sheet_x」无法证明其在当前基底中的对应表。', 'identity-missing'],
+    ['表身份重绑定失败：无法解析别名「sheet_x」。', 'identity-missing'],
+    ['表身份重绑定失败：当前基底不可用。', 'identity-unreadable'],
+    ['表身份重绑定失败：别名「x」对应的物理表不在当前基底中。', 'identity-unreadable'],
+    ['表身份重绑定失败：别名「x」多个别名证据指向不同物理表。', 'identity-conflict'],
+    ['表「角色」的显式历史别名同时匹配多张当前聊天表，无法唯一协调。', 'identity-conflict'],
+    ['当前聊天表别名规范化重复：两张表都声明了「角色」。', 'identity-conflict'],
+    ['导入模板表名规范化重复：规范化后同名「角色」。', 'identity-conflict'],
+  ])('新旧表格提示：%s', (message, id) => {
+    const hint = resolveErrorTextHint(`填表失败：${message}`);
+    expect(hint.id).toBe(id);
+    expect([hint.summary, ...hint.steps].join('')).not.toMatch(/key|恢复页|重绑定|物理表|基底|终止/i);
+    if (id === 'identity-missing') expect(hint.summary).not.toMatch(/冲突|损坏/);
+  });
+
+  it('历史楼层跳过缺表仍为警告，不给错误提示', () => {
+    expect(resolveLogErrorHint({ level: 'warn', tag: '填表', message: '该楼层还没有表「角色」，本批跳过。' })).toBeNull();
+  });
   it('只对 error 级日志给建议', () => {
     expect(resolveLogErrorHint({ level: 'warn', tag: 'SQL', message: 'API请求失败: 429' })).toBeNull();
     expect(resolveLogErrorHint({ level: 'debug', tag: 'SQL', message: 'API请求失败: 429' })).toBeNull();
@@ -62,7 +86,7 @@ describe('resolveLogErrorHint', () => {
     ['[SQLite引擎] query 执行失败: SELECT * FROM x | 错误: no such table: x', 'table-not-found'],
     ['[SQLite引擎] run 执行失败: INSERT ... | 错误: UNIQUE constraint failed: t.row_id', 'sql-constraint'],
     // V2 历史回放 / 恢复：正文带 UNIQUE constraint failed，但根因是历史只能宽容回放，必须先于 sql-constraint 命中。
-    ['[TableUpdateCommit] applyUnifiedGroupFillResponses:snapshot failed: TableUpdateCommitError: V2 写入前检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：[V2 Replay] operation failed: messageIndex=20, seq=2, operationIndex=0, kind=sql_sheet_batch: 第 1 条语句失败: INSERT INTO zhujuexinxi (row_id, character_name) VALUES (1, \'李长风\') → UNIQUE constraint failed: zhujuexinxi.row_id），不能继续写入；请在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根后重试。', 'v2-compat-readonly'],
+    ['[TableUpdateCommit] applyUnifiedGroupFillResponses:snapshot failed: TableUpdateCommitError: V2 写入前检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：[V2 Replay] operation failed: messageIndex=20, seq=2, operationIndex=0, kind=sql_sheet_batch: 第 1 条语句失败: INSERT INTO zhujuexinxi (row_id, character_name) VALUES (1, \'李长风\') → UNIQUE constraint failed: zhujuexinxi.row_id），不能继续写入；请通过手动追平或切换模板在当前操作处完成修复（自动填表不会自动改写历史），或先到「数据管理」页导出原始数据帧备份。', 'v2-compat-readonly'],
     ['V2 replay 仅可经兼容宽容回放读出（严格回放失败：x），不能作为填表基底', 'v2-compat-readonly'],
     ['[TableUpdateCommit] fill failed: V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致），已阻止写出不可严格回放的历史：第 1 条语句失败: INSERT INTO t (row_id) VALUES (1) → UNIQUE constraint failed: t.row_id', 'v2-write-guard'],
     ['[TableUpdateCommit] applyUnifiedGroupFillResponses:runtime_sql failed: V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致），已阻止写出不可严格回放的历史：第 1 条语句失败: INSERT INTO zhujuexinxibiao (row_id, location_name) VALUES (1, \'王城\') → table zhujuexinxibiao has no column named location_name', 'v2-write-guard-schema-mismatch'],
@@ -87,7 +111,10 @@ describe('resolveLogErrorHint', () => {
     ['存储模式切换失败: Error: busy', 'storage-mode-switch'],
     ['[SQLite] CHAT_CHANGED: snapshot hydrate 失败: unknown', 'checkpoint-replay'],
     ['[V2 Replay] 应用日志失败: messageIndex=3, seq=2', 'checkpoint-replay'],
+    ['V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Retry from manual catch-up or template switch to run in-place recovery, or export raw data frames backup first.', 'checkpoint-replay'],
+    ['恢复计划作用域已变化，请重新发起当前操作。', 'checkpoint-replay'],
     ['Failed to persist settings to storage: QuotaExceededError', 'storage-quota'],
+    ['Browser storage is full, cannot save settings', 'storage-quota'],
     ['Failed to load or parse settings, using defaults: SyntaxError', 'settings-persist'],
     // 世界书
     ['Failed to populate worldbook list: TypeError: Cannot read properties of undefined', 'worldbook'],
@@ -254,6 +281,9 @@ describe('真实生产日志误判防护矩阵', () => {
     expect(withCode.id).toBe('config-storage');
 
     expect(hintIdFor('ConfigStorageReadError_ACU: 配置读取发现损坏，已停止覆盖写入，请恢复原始配置后重新加载。')).toBe('config-storage');
+    expect(hintIdFor('ConfigStorageReadError_ACU: 配置读取失败，已停止覆盖写入，请重试或重新加载。（stage=idb_open, cause=InvalidStateError）')).toBe('config-storage-read-failed');
+    expect(resolveErrorTextHint('配置读取失败（stage=idb_cursor）', 'CONFIG_STORAGE_READ_FAILED').id).toBe('config-storage-read-failed');
+    expect(resolveErrorTextHint('配置读取发现损坏（stage=config_parse）', 'CONFIG_STORAGE_READ_FAILED').id).toBe('config-storage');
     expect(hintIdFor('ConfigStorageWriteBlockedError_ACU: 已连接酒馆设置，但当前配置来自本浏览器的本地副本，已阻止写入以免覆盖酒馆中的配置')).toBe('config-storage');
     expect(resolveErrorTextHint('未找到全局配置记录，存储中仍有配置档：alpha。', 'CONFIG_PROFILE_RECOVERY_REQUIRED').id).toBe('config-storage');
   });

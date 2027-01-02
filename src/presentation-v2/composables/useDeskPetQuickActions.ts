@@ -1,3 +1,4 @@
+import { isIndependentModuleEnabled_ACU } from '../../service/settings/independent-modules-service';
 /**
  * useDeskPetQuickActions — 桌宠动作菜单的快捷动作实现。
  *
@@ -29,6 +30,11 @@ import {
 import { getSortedSheetKeys_ACU } from '../../service/template/chat-scope';
 import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../../service/runtime/state-manager';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../../service/runtime/chat-operation-scope';
 import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
 import {
   getLastHybridAlgoRecallDiagnostic_ACU,
@@ -42,12 +48,17 @@ import {
 } from '../../service/vector/summary-vector-index-recall-status';
 import { getAcuV2PiniaForBridge, openAcuV2App } from '../bootstrap/mount';
 import { getAcuHostDocument, getAcuHostWindow } from '../bootstrap/host-document';
+import { useDialogStore } from '../stores/dialog-store';
 import { useRouterStore } from '../stores/router-store';
+import { useToastStore } from '../stores/toast-store';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
 import {
   buildDeskPetConfigInspection,
   formatDeskPetConfigReport,
 } from './desk-pet-config-inspector';
+import { buildInPlaceV2RecoveryConfirmDialogOptions_ACU } from './useTemplateRecoveryGuard';
+import { runUnreadableRecoveryChoiceFlow_ACU } from './useUnreadableRecoveryChoiceFlow';
+import type { V2RecoverySummary_ACU } from '../../service/table/table-v2-recovery-service';
 import type {
   DeskPetMenuConfigView,
   DeskPetMenuConfirm,
@@ -101,7 +112,7 @@ function progressLabel(event: CardUpdateProgressEvent): string {
 
 interface PendingCatchUp {
   snapshotKeys: string[];
-  scopeKey: string;
+  scope: ChatOperationScopeSnapshot_ACU;
   plan: ManualCatchUpPlan_ACU;
 }
 
@@ -419,13 +430,45 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
   const unsubscribeVectorRecall = subscribeVectorTableRecallDiagnostic_ACU(() => {
     recallVersion.value += 1;
   });
+  const captureScope = () => captureChatOperationScope_ACU();
+  let pending: PendingCatchUp | null = null;
+  let pendingRecoveryConfirm: {
+    resolve: (confirmed: boolean) => void;
+    scope: ChatOperationScopeSnapshot_ACU;
+    cleanupAbort?: () => void;
+  } | null = null;
+  let abortController: AbortController | null = null;
+  let planningGeneration = 0;
+  let disposed = false;
+
+  function settlePendingRecoveryConfirm(confirmed: boolean): void {
+    if (!pendingRecoveryConfirm) return;
+    const currentRecovery = pendingRecoveryConfirm;
+    pendingRecoveryConfirm = null;
+    currentRecovery.cleanupAbort?.();
+    confirm.value = null;
+    currentRecovery.resolve(confirmed);
+  }
+
+  function cancelPendingIfScopeChanged(): void {
+    if (pending && !chatOperationScopeMatches_ACU(pending.scope)) {
+      pending = null;
+      confirm.value = null;
+    }
+    if (pendingRecoveryConfirm && !chatOperationScopeMatches_ACU(pendingRecoveryConfirm.scope)) {
+      settlePendingRecoveryConfirm(false);
+    }
+  }
+
   const unsubscribeChatConfig = subscribeChatConfigurationChanges_ACU(() => {
     recallVersion.value += 1;
     detectVersion.value += 1;
+    cancelPendingIfScopeChanged();
   });
   const unsubscribeChatReload = subscribeChatRuntimeReloaded_ACU(() => {
     recallVersion.value += 1;
     detectVersion.value += 1;
+    cancelPendingIfScopeChanged();
   });
   const unsubscribeTableDataUpdated = subscribeTableDataUpdated_ACU(() => {
     recallVersion.value += 1;
@@ -441,13 +484,14 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       lastSettingsVersion = nextSettingsVersion;
       recallVersion.value += 1;
       detectVersion.value += 1;
+      cancelPendingIfScopeChanged();
+      if (!isIndependentModuleEnabled_ACU('deskPet')) {
+        pending = null;
+        confirm.value = null;
+        settlePendingRecoveryConfirm(false);
+      }
     }
   });
-  let pending: PendingCatchUp | null = null;
-  let abortController: AbortController | null = null;
-  let planningGeneration = 0;
-  let disposed = false;
-  const scopeKey = () => JSON.stringify([currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU()]);
   const runningElsewhere = () => getNoticeHubSnapshot_ACU().tasks.some(
     task => task.busy && task.feature === MANUAL_CATCH_UP_FEATURE,
   );
@@ -514,7 +558,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         if (!pinia) throw new Error('v2 app was not mounted.');
         useRouterStore(pinia).setActivePage(LOG_PAGE_ID);
       } catch {
-        notify_ACU('warning', '运行日志打开失败，请在仪表盘里手动进入高级工具页。', { title: '打开日志' });
+        notify_ACU('warning', '运行日志打开失败，请手动进入「运行日志」页。', { title: '打开日志' });
       }
     })();
   }
@@ -534,6 +578,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     planningBusy.value = false;
     pending = null;
     confirm.value = null;
+    settlePendingRecoveryConfirm(false);
   }
 
   async function requestCatchUp(): Promise<void> {
@@ -549,11 +594,11 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     }
     planningBusy.value = true;
     const generation = ++planningGeneration;
-    const planningScope = scopeKey();
+    const planningScope = captureScope();
     try {
       const planning = await prepareManualCatchUpPlan_ACU(targetKeys);
       if (disposed || generation !== planningGeneration) return;
-      if (scopeKey() !== planningScope || !sameKeySet(runtimeSheetKeys(), targetKeys)) {
+      if (!chatOperationScopeMatches_ACU(planningScope) || !sameKeySet(runtimeSheetKeys(), targetKeys)) {
         finishCatchUp('warning', '规划期间聊天或表格有变化，请重新发起补填。');
         return;
       }
@@ -572,7 +617,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
       ).join('\n') + (plan.waves.length > 3 ? `\n…共 ${plan.waves.length} 批` : '');
       const skipFloors = Number(settings_ACU.skipUpdateFloors) || 0;
       const skipLine = skipFloors > 0 ? `· 跳过最新 ${skipFloors} 条 AI 回复（最新的先不补）\n` : '';
-      pending = { snapshotKeys: targetKeys.slice(), scopeKey: planningScope, plan };
+      pending = { snapshotKeys: targetKeys.slice(), scope: planningScope, plan };
       confirm.value = {
         title: '补齐还没填的内容',
         message: `准备补齐 ${targetKeys.length} 张表还没填的内容。\n· 范围：${formatReplyRange(plan.waves[0].startAiFloor, plan.waves[plan.waves.length - 1].endAiFloor)}，分 ${plan.waves.length} 批处理\n${skipLine}· 只补上次填完之后的新内容，已经填好的部分不会重填\n\n${waveSummary}\n\n开始前会再核对一次表格状态；如果发现表格有变化、可能影响已填内容，会在开始前停下，不会改动任何数据。`,
@@ -592,13 +637,46 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
     notify_ACU(kind, text, code ? { title: CATCH_UP_TITLE, code } : { title: CATCH_UP_TITLE });
   }
 
+  function requestInlineV2RecoveryConfirm(
+    summary: V2RecoverySummary_ACU,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    // 新的确认请求到来前，先将旧的等待确认结算为 false，避免悬挂。
+    settlePendingRecoveryConfirm(false);
+    if (disposed || signal?.aborted || !isIndependentModuleEnabled_ACU('deskPet')) {
+      return Promise.resolve(false);
+    }
+    const dialogOptions = buildInPlaceV2RecoveryConfirmDialogOptions_ACU(summary, 'manual-catch-up');
+    const confirmScope = captureScope();
+    return new Promise<boolean>((resolve) => {
+      const onAbort = () => settlePendingRecoveryConfirm(false);
+      let cleanupAbort: (() => void) | undefined;
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+      pendingRecoveryConfirm = { resolve, scope: confirmScope, cleanupAbort };
+      confirm.value = {
+        title: dialogOptions.title,
+        message: `${dialogOptions.message}\n\n${dialogOptions.dangerMessage}`,
+        confirmLabel: dialogOptions.confirmLabel,
+        cancelLabel: dialogOptions.cancelLabel,
+      };
+    });
+  }
+
   function acceptCatchUp(): void {
+    if (pendingRecoveryConfirm) {
+      const canConfirm = !disposed && chatOperationScopeMatches_ACU(pendingRecoveryConfirm.scope);
+      settlePendingRecoveryConfirm(canConfirm);
+      return;
+    }
     const current = pending;
     if (disposed || !current || catchUpBusy.value) return;
     confirm.value = null;
     pending = null;
-    if (scopeKey() !== current.scopeKey) {
-      finishCatchUp('warning', '确认期间聊天或隔离标签已切换，请重新发起补填。');
+    if (!chatOperationScopeMatches_ACU(current.scope)) {
+      finishCatchUp('warning', '确认期间已切换聊天，请重新发起补填。');
       return;
     }
     if (runningElsewhere()) {
@@ -622,6 +700,7 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
         label: '终止',
         variant: 'danger',
         run: () => {
+          settlePendingRecoveryConfirm(false);
           if (!controller.signal.aborted) controller.abort();
         },
       },
@@ -635,6 +714,45 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
             abortController: controller,
             onProgress: event => task.update(progressLabel(event)),
             executionSnapshot: { sheetKeys: current.snapshotKeys },
+            confirmedPlan: current.plan,
+            confirmV2Recovery: summary => requestInlineV2RecoveryConfirm(summary, controller.signal),
+            resolveUnreadableRecoveryChoice: async (request) => {
+              if (disposed || controller.signal.aborted) {
+                return {
+                  status: 'stopped',
+                  outcome: 'aborted',
+                  committedToOriginalChat: false,
+                  error: '追平已停止，未改动数据。',
+                };
+              }
+              // 桌宠内联确认卡无法承载多选项，打开主弹窗宿主并复用统一选择流程。
+              try {
+                await openAcuV2App();
+              } catch { /* 忽略宿主打开异常，继续尝试当前可用 pinia */ }
+              if (disposed || controller.signal.aborted) {
+                return {
+                  status: 'stopped',
+                  outcome: 'aborted',
+                  committedToOriginalChat: false,
+                  error: '追平已停止，未改动数据。',
+                };
+              }
+              const pinia = getAcuV2PiniaForBridge();
+              const dialogStore = pinia ? useDialogStore(pinia) : useDialogStore();
+              const toastStore = pinia ? useToastStore(pinia) : useToastStore();
+              return runUnreadableRecoveryChoiceFlow_ACU({
+                actionText: request.actionText,
+                isolationKey: request.isolationKey,
+                scopeBefore: request.scopeBefore,
+                rewriteState: request.rewriteState,
+                runtimeTableData: request.runtimeTableData,
+                abortSignal: controller.signal,
+                shouldAbortBeforeCommit: () => disposed || controller.signal.aborted,
+                showOutcomeFeedback: true,
+                dialogStore,
+                toastStore,
+              });
+            },
           },
         );
         if (result.dataCommitted === true) {
@@ -644,7 +762,9 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
           notifyTableDataUpdated_ACU({ reason: 'desk_pet_catch_up_complete', persisted: true });
         }
         const ended = result.outcome === 'complete' || result.outcome === 'no_work' || result.success;
-        if (result.outcome === 'sync_pending') {
+        if (result.cancelled) {
+          finishCatchUp('info', '已取消，未改动数据。');
+        } else if (result.outcome === 'sync_pending') {
           finishCatchUp('warning', '内容已经写入，但世界书同步未完成；可以到「世界书」页或「填表工作台」刷新重试同步。');
         } else if (result.outcome === 'no_work') {
           finishCatchUp('info', '所有表都已经是最新的，不用再补了。');
@@ -654,15 +774,15 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
           const msg = result.diagnosticCode
             ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '写入后校验未通过')
             : (result.error
-                ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。`
-                : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。可以到「数据管理」→「诊断 V2 数据恢复」检查。');
+                ? `写入后发现数据不一致（${result.error}），已经恢复成聊天里上次保存的内容。请先到「数据管理」页导出原始数据帧备份后再排查。`
+                : '写入后发现数据不一致，已经恢复成聊天里上次保存的内容。请先到「数据管理」页导出原始数据帧备份后再排查。');
           finishCatchUp('error', msg, result.diagnosticCode);
         } else if (result.outcome === 'blocked') {
           const msg = result.diagnosticCode
             ? formatManualUpdateDiagnosticMessage(result.diagnosticCode, result.error, '这次补填在开始前停下了')
             : (result.error
-                ? `为了不覆盖已有内容，这次补填在开始前停下了：${result.error}。可以先到「数据管理」→「诊断 V2 数据恢复」检查。`
-                : '为了不覆盖已有内容，这次补填在开始前停下了。可以先到「数据管理」→「诊断 V2 数据恢复」检查。');
+                ? `为了不覆盖已有内容，这次补填在开始前停下了：${result.error}`
+                : '为了不覆盖已有内容，这次补填在开始前停下了。请先到「数据管理」页导出原始数据帧备份后再排查。');
           finishCatchUp('error', msg, result.diagnosticCode);
         } else if (result.outcome === 'stopped' || controller.signal.aborted) {
           finishCatchUp('warning', `已停止；已经写好的 ${result.committedBucketCount || 0} 段保留了。`);
@@ -674,10 +794,14 @@ export function useDeskPetQuickActions(): DeskPetQuickActions {
             : (result.error ? `补填没有完成：${result.error}` : '补填没有完成，请稍后再试。');
           finishCatchUp('error', msg, result.diagnosticCode);
         }
+        if ((ended || result.outcome === 'sync_pending' || result.outcome === 'progress_metadata_failed') && result.currentTableArchiveNotice) {
+          notify_ACU('info', result.currentTableArchiveNotice, { title: CATCH_UP_TITLE, alwaysShowContent: true });
+        }
       } catch (error) {
         logError_ACU('[ACU-V2] deskPet acceptCatchUp failed', error);
         finishCatchUp('error', `补填过程中出错了：${formatErrorDetail(error)}`);
       } finally {
+        settlePendingRecoveryConfirm(false);
         task.end();
         abortController = null;
         catchUpBusy.value = false;

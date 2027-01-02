@@ -54,7 +54,7 @@ function httpRule(statusTest: (status: number) => boolean, fallback?: RegExp): (
 
 const RETRY_LATER = '稍等片刻后重试一次，很多问题是服务商偶发抖动。';
 const SEE_PREVIOUS_LOG = '查看紧邻的上一条日志，通常会给出更具体的原因（HTTP 状态码、解析失败的内容等）。';
-const EXPORT_LOGS = '如果反复出现，到「高级工具」→「运行日志」点「导出」，把日志连同复现步骤反馈给作者。';
+const EXPORT_LOGS = '如果反复出现，到「运行日志」页点「导出」，把日志连同复现步骤反馈给作者。';
 
 /** 内部流程中止/回放保护的负向排除词：绝不能被当作「用户主动中止」。 */
 const ABORT_EXCLUSION_RE = /v2 replay|checkpoint|compaction|避免写出冲突|避免恢复链断裂|回放失败|事务已中止|已终止本轮召回|召回已终止/;
@@ -72,14 +72,27 @@ const TIMEOUT_OR_NETWORK_RE = new RegExp(
 const EMBEDDED_STRUCTURED_CODE_RE = /\b((?:CONFIG_STORAGE|CONFIG_PROFILE|WORLD_SIMULATION|CONTINUATION|MANUAL_UPDATE|TABLE_UPDATE|API_PRESET|SCHEMA_MISSING|WORLDBOOK|VECTOR)_[A-Z0-9_]+)\b/;
 
 const RULES: HintRule[] = [
-  // ─── 配置读取 / 写保护 / 未落盘（排在 aborted、storage-quota、export 之前）───
+  // ─── 配置读取失败（区别于内容损坏：常见于浏览器本地副本 IndexedDB 暂不可用）───
+  {
+    id: 'config-storage-read-failed',
+    test: ({ text }) => !/发现损坏|内容损坏|\bcorrupt\b/.test(text)
+      && /(?:配置读取失败|本地配置副本[^\n]{0,20}不可用|indexeddb[^\n]{0,20}配置缓存加载失败|模板预设库读取受阻|禁止写入全局模板)/.test(text),
+    summary: '配置存储暂时读取失败（不代表配置内容已损坏）；为避免默认值覆盖原配置，插件已暂停相关覆盖写入。',
+    steps: [
+      '这通常是浏览器本地副本（IndexedDB）暂时不可用或存储读取异常所致，不要因此清空或重置原配置。',
+      '请点击本地配置副本提示中的「处理」，查看哪些内容能保留，再决定是否重建。聊天里的表格不受影响。',
+      '也可以再次点击保存或触发重试；若酒馆设置本身完整，普通设置可直接保存到酒馆。',
+      '若反复出现，检查浏览器隐私/无痕模式、存储权限或磁盘空间，必要时导出日志排查具体阶段（stage）与原因（cause）。',
+    ],
+  },
+  // ─── 配置损坏 / 写保护 / 未落盘（排在 aborted、storage-quota、export 之前）───
   {
     id: 'config-storage',
     test: /configstoragereaderror|configstoragewriteblockederror|config_storage_(?:read_failed|write_blocked|unsaved)|config_profile_recovery_required|配置读取发现损坏|配置读取失败|已阻止写入|配置未写入磁盘|未落盘|配置保存(?:失败|异常|未写入)|未找到全局配置记录[^\n]{0,40}配置档/,
-    summary: '配置读取异常、写保护拦截或尚未写入磁盘；为防止覆盖丢失，插件已暂停自动覆盖写入。',
+    summary: '检测到配置内容损坏、写保护拦截或尚未写入磁盘；为防止覆盖丢失，插件已暂停自动覆盖写入。',
     steps: [
       '切勿在未备份前直接刷新页面：先点击气泡上的「导出当前配置」保留当前内存配置。',
-      '若提示「配置读取发现损坏」或「已阻止写入」，说明检测到配置损坏或本地副本与酒馆设置不一致，请先确认酒馆设置正常并等待重新加载，或用先前导出的配置备份恢复。',
+      '若提示「配置读取发现损坏」或「已阻止写入」，说明检测到配置内容损坏或本地副本与酒馆设置不一致，请先确认酒馆设置正常并等待重新加载，或用先前导出的配置备份恢复。',
       '若提示「未找到全局配置记录，存储中仍有配置档」，请到「数据管理」页选择要恢复的配置档（选择前不会覆盖全局配置）。',
       '确认酒馆服务端运行正常且具备配置文件写入权限；待磁盘写入确认后再刷新页面。',
     ],
@@ -100,10 +113,10 @@ const RULES: HintRule[] = [
   {
     id: 'storage-quota',
     test: ({ status, text }) => status === null
-      && /quotaexceeded|(?:storage|browser|indexeddb|localstorage|cache|disk)[^\n.]{0,40}exceeded the quota|exceeded the quota[^\n.]{0,30}(?:storage|indexeddb|localstorage|browser)|storage[^\n.]{0,30}full|out of storage|存储空间不足|localstorage[^\n.]{0,40}(?:full|quota|已满|空间不足)/.test(text),
+      && /quotaexceeded|(?:storage|browser|indexeddb|localstorage|cache|disk)[^\n.]{0,40}exceeded the quota|exceeded the quota[^\n.]{0,30}(?:storage|indexeddb|localstorage|browser)|storage[^\n.]{0,30}full(?!\s+checkpoint)|out of storage|存储空间不足|localstorage[^\n.]{0,40}(?:full|quota|已满|空间不足)/.test(text),
     summary: '浏览器本地存储空间不足，设置或缓存写不进去。',
     steps: [
-      '如需清理外部导入缓存，请在顶栏切换至「进阶模式」后，到「外部导入」页点击「清空缓存」。',
+      '如需清理外部导入缓存，请在「模块中心」开启外部导入（进阶模式及以上）后，到「外部导入」页点击「清空缓存」。',
       '清理浏览器里其他站点或扩展占用的存储空间。',
       '隐私 / 无痕模式下存储配额会被大幅限制，请改用普通窗口。',
     ],
@@ -326,7 +339,7 @@ const RULES: HintRule[] = [
     summary: '连接建立后被中途断开（连接被重置），通常是代理、中转站或服务商主动断开。',
     steps: [
       RETRY_LATER,
-      '长时间没有数据的流式请求容易被中间代理掐断：可到「仪表盘」→「开关」→「基础设置」关闭「开启流式输出」，或换一条更稳定的线路。',
+      '长时间没有数据的流式请求容易被中间代理掐断：可到「仪表盘」→「开关」关闭「开启流式输出」，或换一条更稳定的线路。',
       '持续出现时换一条 API 渠道，或联系中转站确认服务是否稳定。',
     ],
   },
@@ -449,7 +462,7 @@ const RULES: HintRule[] = [
       && /格林推演|world_simulation|world-simulation/.test(text),
     summary: '格林推演（世界推演）执行受阻或状态校验未通过。',
     steps: [
-      '在顶栏切换至「高级模式」后打开「格林推演」页，查看时间线与运行状态中的具体错误说明。',
+      '在「模块中心」确认已开启格林推演（高级模式）后，打开「格林推演」页，查看时间线与运行状态中的具体错误说明。',
       '若提示账本 / 锚点过期（LEDGER_STALE / ANCHOR_STALE / REVISION_CONFLICT）或权限拦截（FORBIDDEN / UNAUTHORIZED），说明聊天楼层或账本状态已更新，刷新状态后重新发起即可。',
       '若提示协议或子代理异常（AGENT_*），检查「格林推演」页各 Agent 渠道绑定的 API 预设是否可用，优先选用指令遵循更稳定的模型。',
     ],
@@ -461,7 +474,7 @@ const RULES: HintRule[] = [
       && /agent_decision_shard_|agent_request_error|\[agent决策\]|getagentpromptconfig|agent世界书/.test(text),
     summary: 'Agent 世界书智能决策失败（分片请求或决策结果解析异常）。',
     steps: [
-      '在顶栏切换至「进阶模式」后到「Agent」页，确认所选 API 预设可用且接管的世界书配置正确。',
+      '在「模块中心」确认已开启 Agent 世界书（进阶模式及以上）后，到「Agent 世界书」页，确认所选 API 预设可用且接管的世界书配置正确。',
       '若日志含 agent_request_error，查看括号内或紧邻的上一条日志排查密钥、网络或限流原因。',
       '频繁出现分片解析失败时，换用指令遵循更稳定的模型，或调小候选条目上限与并发数。',
     ],
@@ -592,7 +605,7 @@ const RULES: HintRule[] = [
     summary: '本次写入引用的表或列在目标楼层的历史结构中不存在（运行时的表结构与该楼层的历史 checkpoint 结构分叉），插件已在落盘前拦住，聊天历史没有被写坏。',
     steps: [
       '这不是 AI 输出格式错误，重试生成无法解决结构差异，所以插件已停止自动重试。',
-      '请先刷新页面重新加载当前聊天，让 SQLite 运行时与聊天历史结构重新对齐；如果近期切换或修改过模板，请先在「数据管理」或模板设置中完成正式模板同步。',
+      '请先刷新页面重新加载当前聊天，让 SQLite 运行时与聊天历史结构重新对齐；如果近期切换或修改过模板，请先在「填表工作台」的模板设置中重新同步模板。',
       '如果是手动追平早期楼层且该楼层之后做过改表/切模板，建议从变更后的楼层继续追平，或先导出原始数据帧备份后再排查。',
       EXPORT_LOGS,
     ],
@@ -619,22 +632,22 @@ const RULES: HintRule[] = [
   },
   {
     id: 'v2-compat-readonly',
-    test: /兼容宽容(?:回放|模式)读出|仅可经兼容|compat_tolerant_replay|v2 恢复收敛|固化为过渡根|兼容过渡根/,
+    test: /兼容宽容(?:回放|模式)读出|仅可经兼容|compat_tolerant_replay|固化为过渡根|兼容过渡根|历史需要先完成修复|历史需先修复/,
     summary: '聊天里的表格历史只能以兼容（宽容）模式读出：某条历史增量在严格回放时失败（常见是重复插入同一 row_id）。读取仍然正常，但写入、追平和模板提交会被拒绝。',
     steps: [
-      '这不是本次 AI 输出的问题，重试生成不会修复历史，所以插件不会自动重试。',
-      '到「数据管理」→「诊断 V2 数据恢复」，点「固化兼容回放为过渡根」：把当前兼容读取结果写成严格可回放的根，之后写入与追平恢复正常（含 sheetKey 身份归并时需要额外确认）。',
-      '固化不会改写任何原始 storage frame；提交前可先使用「导出原始数据帧备份」（或导出已保存的原始 frame 备份）留档，便于人工核对。',
+      '这不是本次 AI 输出的问题，重试生成不会修复历史，所以插件不会自动重试（自动填表也不会自动改写历史）。',
+      '重新发起一次手动追平或切换模板：若满足免确认条件会在当前操作处自动备份并修复；若涉及身份归并或从旧备份还原，会在当前操作处弹窗，确认后再写入。',
+      '修复前可先到「数据管理」页点击「导出原始数据帧备份」留档；原始历史记录不会被删除，便于人工核对。',
     ],
   },
   {
     id: 'checkpoint-replay',
-    test: /\[v2 replay\]|v2replayoperationerror|v2 replay|checkpoint|snapshot hydrate|数据库重建|回放|增量更新流程失败|merge base|compaction|staging|provisional|临时根/,
+    test: /\[v2 replay\]|v2replayoperationerror|v2 replay|checkpoint|snapshot hydrate|数据库重建|回放|增量更新流程失败|merge base|compaction|staging|provisional|临时根|恢复计划|恢复源 frame|过渡根放置/,
     summary: '表格历史回放 / 检查点处理失败，当前显示的数据可能不是最新。',
     steps: [
       '先刷新页面，或切出去再切回这个聊天，让插件重新加载。',
-      '到「数据管理」页点击「导出 Checkpoint」保留数据备份，避免后续操作覆盖。',
-      '点击「数据管理」里的「诊断 V2 数据恢复」检查并修复；仍不行请到「高级工具」→「运行日志」点「导出」反馈。',
+      '到「数据管理」页点击「导出 Checkpoint」或「导出原始数据帧备份」保留数据备份，避免后续操作覆盖。',
+      '重试手动追平或切换模板时会在当前操作处按规则尝试安全修复；仍不行请到「运行日志」页点「导出」反馈。',
     ],
   },
 
@@ -645,8 +658,8 @@ const RULES: HintRule[] = [
     summary: 'SQLite 建表 / 改表（DDL）执行失败，模板结构无法在 SQLite 中落成。',
     steps: [
       '通常是模板中存在重复列名、约束冲突或与历史物理表不兼容。',
-      '先到「填表工作台」核对模板表头是否存在重名列，或到「数据管理」页点击「诊断 V2 数据恢复」并导出 Checkpoint 备份。',
-      '如果刚切换过模板，先刷新页面再重试；仍失败请到「高级工具」→「运行日志」点「导出」反馈。',
+      '先到「填表工作台」核对模板表头是否存在重名列，必要时到「数据管理」页导出 Checkpoint 或原始数据帧备份留档。',
+      '如果刚切换过模板，先刷新页面再重试；仍失败请到「运行日志」页点「导出」反馈。',
     ],
   },
   {
@@ -655,18 +668,35 @@ const RULES: HintRule[] = [
     summary: '表格结构（列 / 物理表）与 SQLite 实际建表结果不一致，属于数据或模板结构问题，不是引擎加载失败。',
     steps: [
       '这不是 wasm 或引擎加载问题，不需要检查下载拦截。',
-      '到「数据管理」页点击「诊断 V2 数据恢复」检查当前聊天结构，必要时先「导出 Checkpoint」留档，并在「填表工作台」核对模板表头。',
-      '如果刚切换过模板，先刷新页面并重新加载当前聊天；仍失败请到「高级工具」→「运行日志」点「导出」反馈。',
+      '先到「数据管理」页导出 Checkpoint 或原始数据帧备份留档，并在「填表工作台」核对模板表头。',
+      '如果刚切换过模板，先刷新页面并重新加载当前聊天；仍失败请到「运行日志」页点「导出」反馈。',
+    ],
+  },
+  {
+    id: 'identity-missing',
+    test: /该楼层还没有表「|当前(?:表格数据(?:或模板)?|模板)里找不到表「|无法证明其在当前基底中的对应表|表身份重绑定失败：无法解析别名/,
+    summary: '当前表格数据或模板里没有这张表，也可能是选中的楼层还没有这张表。',
+    steps: [
+      '如果是在重填，请从已经有这张表的楼层开始。',
+      '否则请核对当前聊天使用的模板和本次选择的表，再重试。',
+    ],
+  },
+  {
+    id: 'identity-unreadable',
+    test: /读不出当前表格数据|表身份重绑定失败：当前基底不可用|对应的物理表不在当前基底中/,
+    summary: '读不出当前表格记录，暂时无法确认要操作的是哪张表。',
+    steps: [
+      '先到「数据管理」页点击「导出原始数据帧备份」，保留原记录。',
+      '重新打开当前聊天后再试。如果仍然读不出，请导出运行日志并附上操作步骤。',
     ],
   },
   {
     id: 'identity-conflict',
-    test: /表身份[^\n]{0,20}(?:失败|冲突|歧义)|身份冲突|identity conflict|多对一冲突|同时指向|同名[^\n]{0,20}(?:冲突|重复)|物理表名冲突|sheetkey[^\n]{0,20}(?:冲突|歧义)|表名[^\n]{0,20}(?:冲突|歧义)|schema 身份/,
-    summary: '表格身份存在冲突或歧义：同一规范表名 / 别名对应了多个表，或新旧 sheetKey 没有正确归并。',
+    test: /无法区分「|无法唯一协调|表别?名规范化重复|表身份[^\n]{0,20}(?:失败|冲突|歧义)|身份冲突|identity conflict|多对一冲突|同时指向|同名[^\n]{0,20}(?:冲突|重复)|物理表名冲突|sheetkey[^\n]{0,20}(?:冲突|歧义)|表名[^\n]{0,20}(?:冲突|歧义)|schema 身份/,
+    summary: '有多张表可能对应同一个名称，无法区分要使用哪一张。',
     steps: [
-      '这通常是模板切换后旧 key 与新 key 并存导致。',
-      '到「数据管理」页使用「诊断 V2 数据恢复」，优先选择能保留两边数据的保真恢复，并在提交前导出备份。',
-      '不要手工删除历史表；到「高级工具」→「运行日志」点「导出」并附上模板切换步骤，便于定位身份映射。',
+      '对照提示中的表名，检查模板里是否有重名、同音或曾经用过相同名称的表。',
+      '请把不同的表改成容易区分的名称，或换回原模板后重试。不要删除历史表。',
     ],
   },
   {
@@ -696,7 +726,7 @@ const RULES: HintRule[] = [
     test: /column [^\n]{0,60} not found|no such column|column mapping is unavailable|absent from canonical headers|cannot find [^\n]{0,40} column|column index [^\n]{0,20} out of bounds|不存在列\s*[^\s，。]+|找不到[^\n]{0,20}(?<![队序排阵])列(?!表)|(?<![队序排阵])列(?!表)[^\n]{0,20}(?:不存在|未找到)|列名[^\n]{0,20}(?:无效|不存在)/,
     summary: '找不到指定的列：列名与当前表头不一致。',
     steps: [
-      '在顶栏切换到「高级模式」后，到「高级工具」→「SQL 控制台」点「查看表结构」，核对准确的列名。',
+      '在「模块中心」开启 SQL 控制台（高级模式）后，到「SQL 控制台」页点「查看表结构」，核对准确的列名。',
       '提示词或模板中的列名要与表格表头完全一致（包含空格、括号）。',
       '如果刚改过模板，打开表格编辑器重新保存一次，让结构同步到数据库。',
     ],
@@ -708,7 +738,7 @@ const RULES: HintRule[] = [
     steps: [
       '检查表名是否拼写正确；中文表名和英文表名不能混用。',
       '确认当前聊天已经加载了表格模板（在「填表工作台」页能看到表格列表）。',
-      '在顶栏切换到「高级模式」后，到「高级工具」→「SQL 控制台」点「查看所有表」，用列出的表名重试。',
+      '在「模块中心」开启 SQL 控制台（高级模式）后，到「SQL 控制台」页点「查看所有表」，用列出的表名重试。',
     ],
   },
   {
@@ -736,7 +766,7 @@ const RULES: HintRule[] = [
     test: /syntax error|near "|sql[^\n]{0,30}(?:执行失败|failed|error)|sqlite_error|(?:sql|sqlite|query|mutation|statement|语句)[^\n]{0,40}(?:execute failed|批量执行失败)|(?:execute failed|批量执行失败)[^\n]{0,40}(?:sql|sqlite|query|select|insert|update|delete)|快照 sql/,
     summary: 'SQL 语句执行失败：语法有误，或引用了不存在的表 / 列。',
     steps: [
-      '如果是在「高级工具」→「SQL 控制台」（需先在顶栏切换到「高级模式」）手写的语句，检查拼写、引号是否配对以及语句末尾分号。',
+      '如果是在「SQL 控制台」页（需先在高级模式的「模块中心」开启）手写的语句，检查拼写、引号是否配对以及语句末尾分号。',
       '如果是 AI 生成的语句，多为模型输出错误，重试即可。',
       '在「SQL 控制台」用「查看所有表」「查看表结构」核对表名与列名。',
     ],
@@ -806,7 +836,7 @@ const RULES: HintRule[] = [
     steps: [
       RETRY_LATER,
       '可能触发了服务商的内容审查（部分模型被拦截时会静默返回空），换个模型或调整内容再试。',
-      '如果开启了流式输出，请到「仪表盘」→「开关」→「基础设置」关闭「开启流式输出」后再试。',
+      '如果开启了流式输出，请到「仪表盘」→「开关」关闭「开启流式输出」后再试。',
     ],
   },
 
@@ -891,8 +921,8 @@ const RULES: HintRule[] = [
     summary: '正文替换 / 重新优化执行失败。',
     steps: [
       SEE_PREVIOUS_LOG,
-      '在顶栏切换到「高级模式」后，到「正文替换」页确认规则与所选 API 预设是否正常。',
-      '可先临时关闭该功能验证问题是否消失。',
+      '在「模块中心」确认已开启正文替换（高级模式）后，到「正文替换」页确认规则与所选 API 预设是否正常。',
+      '可先在「模块中心」临时关闭该功能验证问题是否消失。',
     ],
   },
   {
@@ -914,7 +944,7 @@ const RULES: HintRule[] = [
     steps: [
       '确认导入文件为 UTF-8 编码，且分块大小设置不要过大。',
       '导入前确认已选择目标世界书。',
-      '在顶栏切换到「进阶模式」后，到「外部导入」页先点击「清空缓存」再重试。',
+      '在「模块中心」开启外部导入（进阶模式及以上）后，到「外部导入」页先点击「清空缓存」再重试。',
     ],
   },
   {
@@ -948,9 +978,9 @@ const RULES: HintRule[] = [
     test: /continuation|续写|agent[^\n]{0,20}续写|续写[^\n]{0,20}agent/,
     summary: '智能续写相关操作出错。',
     steps: [
-      '在顶栏切换到「进阶模式」后，查看「智能续写」页会话流里的错误提示，并展开「各 Agent 渠道」确认每个渠道的 API 预设仍然存在。',
+      '在「模块中心」确认已开启智能续写（进阶模式及以上）后，查看「智能续写」页会话流里的错误提示，并展开「各 Agent 渠道」确认每个渠道的 API 预设仍然存在。',
       '如果是超预算或超时，调大对应的预算或延迟；实在卡住可「一键清空」后重新开始任务。',
-      '如涉及 Agent 世界书配置，请到「Agent」页（进阶模式）确认接管模式与目标世界书。',
+      '如涉及 Agent 世界书配置，请到「Agent 世界书」页（进阶模式及以上）确认接管模式与目标世界书。',
     ],
   },
   {
@@ -960,7 +990,7 @@ const RULES: HintRule[] = [
     summary: '导出失败。',
     steps: [
       '检查浏览器是否拦截了文件下载（地址栏右侧通常有提示）。',
-      '刷新页面后重试；仍失败请到「高级工具」→「运行日志」点「导出」反馈。',
+      '刷新页面后重试；仍失败请到「运行日志」页点「导出」反馈。',
     ],
   },
 
@@ -1036,11 +1066,16 @@ export function extractLogHttpStatus(text: string): number | null {
 }
 
 /** 强约束业务码：直接对应精确根因规则，防止被其他宽泛词劫持。 */
-function resolveBusinessCodeOverride(businessCode: string): HintRule | null {
+function resolveBusinessCodeOverride(businessCode: string, text = ''): HintRule | null {
   if (!businessCode) return null;
+  if (businessCode === 'CONFIG_STORAGE_READ_FAILED') {
+    if (/发现损坏|内容损坏|\bcorrupt\b/.test(text)) {
+      return RULE_BY_ID.get('config-storage') ?? null;
+    }
+    return RULE_BY_ID.get('config-storage-read-failed') ?? null;
+  }
   if (
     businessCode === 'CONFIG_STORAGE_UNSAVED'
-    || businessCode === 'CONFIG_STORAGE_READ_FAILED'
     || businessCode === 'CONFIG_STORAGE_WRITE_BLOCKED'
     || businessCode === 'CONFIG_PROFILE_RECOVERY_REQUIRED'
     || businessCode.startsWith('CONFIG_STORAGE_')
@@ -1107,7 +1142,7 @@ export function resolveErrorTextHint(text: string, businessCode?: string): LogEr
   const embeddedMatch = explicitCode ? null : stripped.match(EMBEDDED_STRUCTURED_CODE_RE);
   const resolvedBusinessCode = explicitCode || (embeddedMatch ? embeddedMatch[1].toUpperCase() : '');
 
-  const overrideRule = resolveBusinessCodeOverride(resolvedBusinessCode);
+  const overrideRule = resolveBusinessCodeOverride(resolvedBusinessCode, haystack);
   if (overrideRule) return toHint(overrideRule, status);
 
   const context: HintContext = { text: haystack, status, businessCode: resolvedBusinessCode };

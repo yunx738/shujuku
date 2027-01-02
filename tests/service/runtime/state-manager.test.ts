@@ -6,6 +6,8 @@ import { shouldProcessSummaryVectorIndexForGeneration_ACU } from '../../../src/s
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { resetFillModeSeed_ACU, seedFillModeForTest_ACU } from '../../helpers/fill-mode-seed';
+import { globalMeta_ACU } from '../../../src/data/repositories/profile-repo';
+import { OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 
 const {
   mockGetChatArray,
@@ -84,8 +86,7 @@ beforeEach(() => {
   generationGate_ACU.lastUserMessageId = null;
   generationGate_ACU.lastUserMessageText = '';
   generationGate_ACU.lastUserMessageAt = 0;
-  generationGate_ACU.lastUserSendIntentAt = 0;
-  generationGate_ACU.userSendIntentArmed = false;
+  clearUserSendIntent_ACU();
   generationGate_ACU.lastGeneration = null;
   generationGate_ACU.generationSeq = 0;
   generationGate_ACU.activeGenerations = [];
@@ -139,6 +140,41 @@ describe('markUserSendIntent_ACU', () => {
     markUserSendIntent_ACU();
     expect(generationGate_ACU.userSendIntentArmed).toBe(false);
     expect(generationGate_ACU.lastUserSendIntentAt).toBeGreaterThan(0);
+  });
+
+  it('#109 待恢复发送仅在紧接的正文 STARTED 兑现一次，插队的后台生成不消费、不被清理', () => {
+    recordGenerationContext_ACU('normal', {}, false);
+    markUserSendIntent_ACU();
+    expect(isRecentUserSendIntent_ACU()).toBe(false);
+    recordGenerationContext_ACU('normal', {}, true);
+    const quiet = recordGenerationContext_ACU('quiet', {}, false);
+    const auto = recordGenerationContext_ACU('normal', { automatic_trigger: true }, false);
+    const next = recordGenerationContext_ACU('normal', {}, false);
+    expect(next.userSendIntent).toBe(true);
+    expect(generationGate_ACU.activeGenerations).toEqual([quiet, auto, next]);
+    expect(recordGenerationContext_ACU('normal', {}, false).userSendIntent).toBe(false);
+  });
+
+  it('#109 待恢复发送超时不清理仍在途的正文，也不绑定无关生成', () => {
+    vi.useFakeTimers();
+    try {
+      const body = recordGenerationContext_ACU('normal', {}, false);
+      markUserSendIntent_ACU();
+      vi.advanceTimersByTime(1000);
+      const next = recordGenerationContext_ACU('normal', {}, false);
+      expect(next.userSendIntent).toBe(false);
+      expect(generationGate_ACU.activeGenerations).toEqual([body, next]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['stop', 'cancel'])('#109 待恢复发送在 %s 后不绑定程序化生成', reason => {
+    const body = recordGenerationContext_ACU('normal', {}, false);
+    markUserSendIntent_ACU();
+    if (reason === 'stop') discardLatestGenerationContext_ACU();
+    else discardGenerationContextBySeq_ACU(body.seq);
+    expect(recordGenerationContext_ACU('normal', {}, false).userSendIntent).toBe(false);
   });
 });
 
@@ -227,6 +263,23 @@ describe('recordGenerationContext_ACU', () => {
     expect(generationGate_ACU.lastGeneration.at).toBeLessThanOrEqual(after);
   });
 
+  it.each(['ended', 'stopped'])('#109 正文期间的 dryRun 没有配对事件，%s 后下一次真实发送仍能推进', end => {
+    _set_settings_ACU({ plotSettings: { enabled: true } });
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: 'AI 回复' }]);
+    markUserSendIntent_ACU();
+    const body = recordGenerationContext_ACU('normal', {}, false);
+    recordGenerationContext_ACU('normal', {}, true);
+    const closed = end === 'ended' ? consumeGenerationContextForEnded_ACU() : discardLatestGenerationContext_ACU();
+    markUserSendIntent_ACU();
+    const next = recordGenerationContext_ACU('normal', {}, false);
+
+    expect(evaluatePlotForGeneration_ACU('normal', {}, false, next)).toEqual({
+      process: true, reason: 'fresh_send_intent',
+    });
+    expect(closed).toBe(body);
+    expect(generationGate_ACU.activeGenerations).toEqual([next]);
+  });
+
   it('生成结束逐次消费上下文，普通与 quiet 生成保持各自类型', () => {
     recordGenerationContext_ACU('normal', {}, false);
     expect(consumeGenerationContextForEnded_ACU()).toEqual(expect.objectContaining({ type: 'normal' }));
@@ -312,14 +365,14 @@ describe('recordGenerationContext_ACU', () => {
       markUserSendIntent_ACU();
       const content1 = recordGenerationContext_ACU('normal', {}, false);
       const quiet1 = recordGenerationContext_ACU('quiet', {}, false);
-      const dryRun1 = recordGenerationContext_ACU('normal', {}, true);
+      recordGenerationContext_ACU('normal', {}, true);
       const auto1 = recordGenerationContext_ACU('normal', { automatic_trigger: true }, false);
       const content2 = recordGenerationContext_ACU('normal', {}, false);
 
       expect(content1.userSendIntent).toBe(true);
       expect(content2.userSendIntent).toBe(false);
       expect(consumeGenerationContextForEnded_ACU()).toBe(content2);
-      expect(generationGate_ACU.activeGenerations).toEqual([quiet1, dryRun1, auto1]);
+      expect(generationGate_ACU.activeGenerations).toEqual([quiet1, auto1]);
       expect(hasActiveContentGeneration_ACU()).toBe(false);
 
       markUserSendIntent_ACU();
@@ -525,15 +578,28 @@ describe('shouldProcessPlotForGeneration_ACU', () => {
       _set_settings_ACU({ plotSettings: { enabled: true } });
       markUserSendIntent_ACU();
     }
-    afterEach(() => resetFillModeSeed_ACU());
-
-    it('记录 classic 且飞行开关未启用：跳过', () => {
-      seedChat({ record: 'classic', preferred: 'llm', flightEnabled: false });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+    afterEach(() => {
+      delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+      resetFillModeSeed_ACU();
     });
-    it('记录 vector：跳过', () => {
+
+    it('记录 classic 且飞行开关未启用：默认 plot_disabled，开启独立开关后放行', () => {
+      seedChat({ record: 'classic', preferred: 'llm', flightEnabled: false });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { classic: true };
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: true, reason: 'fresh_send_intent' });
+    });
+    it('记录 vector：默认 plot_disabled，开启独立开关后放行', () => {
       seedChat({ record: 'vector', preferred: 'llm' });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { vector: true };
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: true, reason: 'fresh_send_intent' });
+    });
+    it('记录 hybrid_algo：默认 plot_disabled，开启独立开关后放行', () => {
+      seedChat({ record: 'hybrid_algo', preferred: 'llm' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { hybrid_algo: true };
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: true, reason: 'fresh_send_intent' });
     });
     it('记录 llm 且子开关开：处理', () => {
       seedChat({ record: 'llm', preferred: 'classic' });
@@ -544,13 +610,13 @@ describe('shouldProcessPlotForGeneration_ACU', () => {
       _set_settings_ACU({ plotSettings: { enabled: false } });
       expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
     });
-    it('无记录新对话、偏好 classic：首条发送窗口内跳过', () => {
+    it('无记录新对话、偏好 classic：首条发送窗口内默认跳过（plot_disabled）', () => {
       seedChat({ preferred: 'classic' });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
     });
-    it('半完成启用状态（记录 classic、飞行开关未落盘）：跳过', () => {
+    it('半完成启用状态（记录 classic、飞行开关未落盘）：默认跳过（plot_disabled）', () => {
       seedChat({ record: 'classic', preferred: 'crossfire', flightEnabled: false });
-      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'fill_mode_no_plot' });
+      expect(evaluatePlotForGeneration_ACU('normal', {}, false)).toEqual({ process: false, reason: 'plot_disabled' });
     });
   });
 
@@ -676,17 +742,13 @@ describe('shouldProcessPlotForGeneration_ACU', () => {
 
 // ═══ getCurrentIsolationKey_ACU ═══
 describe('getCurrentIsolationKey_ACU', () => {
-  it('隔离未启用时返回空字符串', () => {
+  it('无论设置中是否残留隔离标识字段，均恒返回空字符串', () => {
     _set_settings_ACU({ dataIsolationEnabled: false, dataIsolationCode: 'abc' });
     expect(getCurrentIsolationKey_ACU()).toBe('');
-  });
 
-  it('隔离启用时返回隔离码', () => {
     _set_settings_ACU({ dataIsolationEnabled: true, dataIsolationCode: 'test_code' });
-    expect(getCurrentIsolationKey_ACU()).toBe('test_code');
-  });
+    expect(getCurrentIsolationKey_ACU()).toBe('');
 
-  it('隔离启用但隔离码为空时返回空字符串', () => {
     _set_settings_ACU({ dataIsolationEnabled: true, dataIsolationCode: '' });
     expect(getCurrentIsolationKey_ACU()).toBe('');
   });

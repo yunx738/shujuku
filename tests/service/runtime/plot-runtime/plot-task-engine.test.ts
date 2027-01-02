@@ -180,7 +180,9 @@ vi.mock('../../../../src/data/gateways/lorecodex-gateway', () => ({
 }));
 
 vi.mock('../../../../src/shared/defaults-json.js', () => ({
+  DEFAULT_PLOT_PROMPT_GROUP_ACU: [{ role: 'user', content: '默认召回' }],
   DEFAULT_PLOT_SETTINGS_ACU: {
+    extractTags: 'recall,supplement',
     loopSettings: { maxRetries: 3 },
   },
 }));
@@ -1071,6 +1073,76 @@ describe('getAgentControlledWorldbookEntriesForFinalPrompt_ACU', () => {
       error: { category: 'unknown' },
     }));
     expect(JSON.stringify(mockLogError.mock.calls)).not.toContain(sensitiveText);
+  });
+
+  it('存在 agentWorldbookControl.worldbookScope（manual）时优先使用 Agent 自身手动书单，不受 plotWorldbookConfig 影响', async () => {
+    await getAgentControlledWorldbookEntriesForFinalPrompt_ACU({
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['剧情推进书A'],
+      },
+      agentWorldbookControl: {
+        enabled: true,
+        mode: 'agent',
+        worldbookScope: {
+          source: 'manual',
+          manualSelection: ['Agent书1', 'Agent书2', 'Agent书1'],
+        },
+      },
+    });
+
+    expect(mockCollectCombinedWorldbookEntriesByStrategy).toHaveBeenCalledTimes(1);
+    const options = mockCollectCombinedWorldbookEntriesByStrategy.mock.calls[0][0];
+    expect(options.bookNames).toEqual(['Agent书1', 'Agent书2']);
+    expect(mockGetCurrentCharacterWorldbookBinding).not.toHaveBeenCalled();
+  });
+
+  it('存在 agentWorldbookControl.worldbookScope（character）时忽略 plotWorldbookConfig 手动书单，改用角色绑定世界书', async () => {
+    mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
+      primary: '角色主书',
+      additional: ['角色附加书'],
+      orderedNames: ['角色主书', '角色附加书'],
+      apiSource: 'getCharWorldbookNames',
+    });
+
+    await getAgentControlledWorldbookEntriesForFinalPrompt_ACU({
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['仅剧情推进书'],
+      },
+      agentWorldbookControl: {
+        enabled: true,
+        mode: 'agent',
+        worldbookScope: {
+          source: 'character',
+          manualSelection: [],
+        },
+      },
+    });
+
+    expect(mockCollectCombinedWorldbookEntriesByStrategy).toHaveBeenCalledTimes(1);
+    const options = mockCollectCombinedWorldbookEntriesByStrategy.mock.calls[0][0];
+    expect(options.bookNames).toEqual(['角色主书', '角色附加书']);
+  });
+
+  it('存在 agentWorldbookControl.worldbookScope（manual 且空书单）时不回退读取 plotWorldbookConfig', async () => {
+    const entries = await getAgentControlledWorldbookEntriesForFinalPrompt_ACU({
+      plotWorldbookConfig: {
+        source: 'manual',
+        manualSelection: ['不应被误读的剧情书'],
+      },
+      agentWorldbookControl: {
+        enabled: true,
+        mode: 'agent',
+        worldbookScope: {
+          source: 'manual',
+          manualSelection: [],
+        },
+      },
+    });
+
+    expect(entries).toEqual([]);
+    expect(mockCollectCombinedWorldbookEntriesByStrategy).not.toHaveBeenCalled();
   });
 });
 
@@ -2734,6 +2806,59 @@ describe('runPlotTasksRuntime_ACU', () => {
         extractedTags: { memory: '注入记忆', chaos: '完整闭合' },
       }),
     ]);
+  });
+
+  describe('单独运行默认记忆召回', () => {
+    const task = {
+      id: 'defaultPlotTask', name: '默认任务', stage: 1, order: 0, maxRetries: 2,
+      extractTags: 'recall,supplement', promptGroup: [{ role: 'user', content: '默认召回' }],
+    };
+
+    it.each(['now: AM0001', '<recall>now: AM0001'])('重试后仍缺完整标签时跳过召回，不保存或注入残片 (%s)', async raw => {
+      mockCallApiWithPlotPreset.mockResolvedValue(raw);
+      const reportWarning = vi.fn();
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '当前输入', { reportWarning });
+
+      expect(reportWarning).not.toHaveBeenCalled();
+      expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+      expect(result.skippedDefaultRecall).toBe(true);
+      expect(result.finalMessage).toBeNull();
+      expect(result.aggregatedTags.size).toBe(0);
+      expect(mockBuildFinalPlotInjectionMessage).not.toHaveBeenCalled();
+      expect(mockSetTempPlotToSave).not.toHaveBeenCalled();
+      expect(mockSavePlotToLatestMessage).not.toHaveBeenCalled();
+    });
+
+    it('自定义任务即使沿用默认 ID 和标签也仍阻断', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValue('未返回有效标签');
+      const custom = { ...task, promptGroup: [{ role: 'user', content: '自定义剧情' }] };
+      const result = await runPlotTasksRuntime_ACU({ tasks: [custom] }, '当前输入');
+      expect(result.abortedByStageFailure).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+    });
+
+    it('召回后还有其它任务时，仍按阶段失败处理', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValue('缺标签');
+      const nextTask = { ...task, id: 'next', stage: 2 };
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task, nextTask] }, '当前输入');
+      expect(result.abortedByStageFailure).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+      expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    });
+
+    it('重试后空回复不能沿用上一次缺标签的判定', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValueOnce('缺标签').mockResolvedValueOnce('');
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '当前输入');
+      expect(result.abortedByStageFailure).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+    });
+
+    it('上次缺标签但最后一次请求失败时，保留 API 错误', async () => {
+      mockCallApiWithPlotPreset.mockResolvedValueOnce('缺标签').mockRejectedValueOnce({ status: 401 });
+      const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '当前输入');
+      expect(result.apiRetriesExhausted).toBe(true);
+      expect(result.skippedDefaultRecall).not.toBe(true);
+    });
   });
 
   it('配置标签缺失且重试耗尽时停止后续阶段，不保存不完整结果', async () => {

@@ -16,6 +16,9 @@ import { refreshMergedDataAndNotifyWithUI_ACU, refreshPresetUIAfterSwitch_ACU } 
 import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 
 import { ensureSheetOrderNumbers_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { isSettingsDeferredLoadPending_ACU } from '../../shared/settings-load-readiness';
+import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
+import { reconcileCurrentChatFillModeOnOpen_ACU } from '../../service/fill-mode/fill-mode-reconcile';
 import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../service/table/table-service';
 import { applyChatTemplateSnapshotWithReconciliation_ACU, applyTemplateSnapshotToScope_ACU, normalizeTemplateOperationScope_ACU, parseImportedTemplateData_ACU, upsertTemplatePreset_ACU } from '../../service/template/template-preset-service';
 import { applyCombinedSettingsImport_ACU } from '../../service/settings/settings-service';
@@ -148,9 +151,36 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
       const deletedCount = outcome.deletedCount;
       if (deletedCount > 0) {
           // 刷新内存和UI：删除楼层数据后，SQLite 运行时必须从当前聊天持久化模板/guide 重建
-          await loadOrCreateJsonTableFromChatHistory_ACU();
-          if (isSqliteMode()) await reloadStorageProvider();
-          await refreshMergedDataAndNotifyWithUI_ACU();
+          const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+          if (loadResult?.scopeChanged) return;
+          let sqliteReloadDegraded = false;
+          if (isSqliteMode()) {
+              const reloadResult = await reloadStorageProvider();
+              if (reloadResult?.scopeChanged) return;
+              if (reloadResult && (!reloadResult.ok || reloadResult.degraded)) {
+                  sqliteReloadDegraded = true;
+              }
+          }
+          if (loadResult?.loaded !== false && !sqliteReloadDegraded
+              && !isSettingsDeferredLoadPending_ACU()
+              && resolveCurrentChatFillMode_ACU().recordStatus === 'absent') {
+              try {
+                  const reconcileResult = await reconcileCurrentChatFillModeOnOpen_ACU({ tableLoaded: true });
+                  if (reconcileResult?.readiness?.status === 'pending' && reconcileResult.readiness.reason === 'chat_changed') {
+                      return;
+                  }
+                  if (reconcileResult?.readiness?.status === 'failed') {
+                      logWarn_ACU('[填表模式] 删除本地数据后经典表格自动对账失败:', reconcileResult.readiness);
+                  }
+                  if (reconcileResult?.hybridAlgoReadiness?.status === 'failed') {
+                      logWarn_ACU('[填表模式] 删除本地数据后混合算法召回模式自动对账失败:', reconcileResult.hybridAlgoReadiness);
+                  }
+              } catch (reconcileError) {
+                  logWarn_ACU('[填表模式] 删除本地数据后填表模式自动对账失败:', reconcileError);
+              }
+          }
+          const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
+          if (refreshResult?.scopeChanged) return;
 
           // [重构] 调用 service 层清理世界书条目
           await cleanupWorldbookEntriesAfterDataDeletion_ACU();
@@ -159,7 +189,7 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
               updateCardUpdateStatusDisplay_ACU();
           }
 
-          showToastr_ACU('success', `已成功删除 ${deletedCount} 条消息中的本地数据 (${mode === 'all' ? '所有标识' : '当前标识'})。`);
+          showToastr_ACU('success', `已成功删除 ${deletedCount} 条消息中的本地数据${mode === 'all' ? '（全部本地表格数据）' : '（当前使用的表格数据）'}。`);
       } else {
           showToastr_ACU('info', '没有发现符合删除条件的数据。');
       }
@@ -365,8 +395,10 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
 
       if (modifiedCount > 0) {
           // 刷新内存和UI
-          await loadOrCreateJsonTableFromChatHistory_ACU();
-          await refreshMergedDataAndNotifyWithUI_ACU();
+          const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+          if (loadResult?.scopeChanged) return;
+          const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
+          if (refreshResult?.scopeChanged) return;
 
           showToastr_ACU('success', `已使用通用模板覆盖最新层的${Object.keys(templateData).filter(k => k.startsWith('sheet_')).length}个表格数据。`);
       } else {
@@ -390,7 +422,10 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
             persistChatScope: normalizedScope === 'chat',
         });
         if (!result || (typeof result === 'object' && 'saved' in result && result.saved === false)) {
-            throw new Error('应用默认模板快照失败。');
+            const errMsg = result && typeof result === 'object' && 'error' in result && typeof (result as any).error === 'string' && (result as any).error
+                ? (result as any).error
+                : '应用默认模板快照失败。';
+            throw new Error(errMsg);
         }
 
         if (showToast) {
@@ -409,7 +444,8 @@ import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../ser
     } catch (error) {
         logError_ACU('恢复默认模板失败:', error);
         if (showToast) {
-            showToastr_ACU('error', '恢复默认模板失败，请检查控制台获取详情。');
+            const detail = error instanceof Error && error.message ? error.message : '请检查控制台获取详情。';
+            showToastr_ACU('error', `恢复默认模板失败：${detail}`);
         }
         return false;
     }

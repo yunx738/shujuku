@@ -1,3 +1,4 @@
+import { getSelectedProfileCode_ACU } from '../../shared/profile-selection';
 /**
  * Profile 与 GlobalMeta 管理
  *
@@ -6,31 +7,39 @@
 
 import { safeJsonParse_ACU, safeJsonStringify_ACU } from '../../shared/json-helpers';
 import { logWarn_ACU } from '../../shared/utils';
-import { STORAGE_KEY_GLOBAL_META_ACU, STORAGE_KEY_PROFILE_PREFIX_ACU, DEFAULT_ISOLATION_SLOT_ACU, normalizeIsolationCode_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
+import { DEFAULT_ISOLATION_SLOT_ACU, STORAGE_KEY_PROFILE_PREFIX_ACU, STORAGE_KEY_GLOBAL_META_ACU, normalizeIsolationCode_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
 import { getConfigStorage_ACU } from '../storage/tavern-storage';
 import { TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
-import { ConfigStorageReadError_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
+import { ConfigStorageReadError_ACU, extractSafeErrorName_ACU, readConfigObject_ACU, writeConfigItem_ACU } from '../storage/config-read';
 import { setTakeoverRuntimeEnabled_ACU } from '../../shared/takeover-control';
-import { clearProfileTemplateReadFailed_ACU } from '../../shared/settings-load-readiness';
+import { canPersistSettingsNow_ACU, clearProfileTemplateReadFailed_ACU, getGlobalMetaWriteGateHandler_ACU, isProfileTemplateReadUnreadable_ACU } from '../../shared/settings-load-readiness';
 
-function readStoredObject_ACU(key: string): Record<string, any> | null {
+function readStoredObject_ACU(key: string, stage?: string): Record<string, any> | null {
     try {
-        return readConfigObject_ACU(getConfigStorage_ACU(), key);
+        return readConfigObject_ACU(getConfigStorage_ACU(), key, stage);
     } catch (error) {
         if (error instanceof ConfigStorageReadError_ACU) throw error;
-        throw new ConfigStorageReadError_ACU(key, 'read_failed');
+        throw new ConfigStorageReadError_ACU(key, 'read_failed', {
+            stage: stage || 'storage_read',
+            causeName: extractSafeErrorName_ACU(error),
+        });
     }
 }
 
-function readGlobalMetaObject_ACU(): Record<string, any> | null {
-    const value = readStoredObject_ACU(STORAGE_KEY_GLOBAL_META_ACU);
+export function readGlobalMetaObject_ACU(): Record<string, any> | null {
+    const value = readStoredObject_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'global_meta');
     if (value && (
         ('takeoverEnabledGlobal' in value && typeof value.takeoverEnabledGlobal !== 'boolean') ||
         ('activeIsolationCode' in value && typeof value.activeIsolationCode !== 'string') ||
         ('isolationCodeList' in value && (!Array.isArray(value.isolationCodeList) || value.isolationCodeList.some((code: unknown) => typeof code !== 'string'))) ||
         ('vectorMemoryConfigGlobal' in value && value.vectorMemoryConfigGlobal !== null &&
-            (typeof value.vectorMemoryConfigGlobal !== 'object' || Array.isArray(value.vectorMemoryConfigGlobal)))
-    )) throw new ConfigStorageReadError_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'corrupt');
+            (typeof value.vectorMemoryConfigGlobal !== 'object' || Array.isArray(value.vectorMemoryConfigGlobal))) ||
+        ('optionalPlotEnabledByModeGlobal' in value && value.optionalPlotEnabledByModeGlobal !== null && (
+            typeof value.optionalPlotEnabledByModeGlobal !== 'object' ||
+            Array.isArray(value.optionalPlotEnabledByModeGlobal) ||
+            Object.values(value.optionalPlotEnabledByModeGlobal).some((flag: unknown) => typeof flag !== 'boolean')
+        ))
+    )) throw new ConfigStorageReadError_ACU(STORAGE_KEY_GLOBAL_META_ACU, 'corrupt', { stage: 'global_meta_schema' });
     return value;
 }
 
@@ -59,23 +68,12 @@ export function buildDefaultGlobalMeta_ACU(): any {
 }
 
 let globalMetaMissingOnLoad_ACU = false;
-let globalMetaWriteSuspended_ACU = false;
 
 /** 最近一次 loadGlobalMeta_ACU 是否读到键缺失；损坏与读取失败会抛错，不计入缺失。 */
 export function wasGlobalMetaMissingOnLoad_ACU(): boolean {
     return globalMetaMissingOnLoad_ACU;
 }
 
-/** 配置档待用户选择时暂停写入 GlobalMeta，避免把缺失状态固化为空隔离码。 */
-export function setGlobalMetaWriteSuspended_ACU(suspended: boolean): void {
-    globalMetaWriteSuspended_ACU = suspended;
-}
-
-export function isGlobalMetaWriteSuspended_ACU(): boolean {
-    return globalMetaWriteSuspended_ACU;
-}
-
-/** 列出存储中已有设置或模板的配置档标识，默认槽为 ''；存储不支持枚举时返回 null。 */
 export function listStoredProfileCodes_ACU(): string[] | null {
     const store = getConfigStorage_ACU();
     if (typeof store?.keys !== 'function') return null;
@@ -91,7 +89,7 @@ export function listStoredProfileCodes_ACU(): string[] | null {
         }
         try {
             const code = normalizeIsolationCode_ACU(decodeURIComponent(match[1]));
-            if (code) codes.add(code);
+            if (code && encodeURIComponent(code) === match[1]) codes.add(code);
         } catch {
             // 无法解码的槽位不是本插件写入的配置档。
         }
@@ -109,20 +107,31 @@ export function loadGlobalMeta_ACU(): any {
     }
     globalMeta_ACU = { ...buildDefaultGlobalMeta_ACU(), ...parsed };
     setTakeoverRuntimeEnabled_ACU(globalMeta_ACU.takeoverEnabledGlobal !== false);
-    globalMeta_ACU.activeIsolationCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode);
+    globalMeta_ACU.activeIsolationCode = '';
     if (!Array.isArray(globalMeta_ACU.isolationCodeList)) globalMeta_ACU.isolationCodeList = [];
     return globalMeta_ACU;
 }
 
-export function saveGlobalMeta_ACU(): boolean {
-    if (globalMetaWriteSuspended_ACU) {
-        logWarn_ACU('[GlobalMeta] 配置档待选择，暂停写入全局元信息。');
-        return false;
+export function saveGlobalMeta_ACU(options: { bypassWriteGate?: boolean } = {}): boolean {
+    if (!options.bypassWriteGate) {
+        const writeGateHandler = getGlobalMetaWriteGateHandler_ACU();
+        if (writeGateHandler) {
+            if (!writeGateHandler()) {
+                return false;
+            }
+        } else if (!canPersistSettingsNow_ACU()) {
+            logWarn_ACU('[GlobalMeta] 设置尚未就绪或未通过首次写入服务器核对，已阻止写入全局元信息。');
+            return false;
+        }
     }
     try {
+        const store = getConfigStorage_ACU();
+        if (!options.bypassWriteGate && store?._isTavern && !canPersistSettingsNow_ACU()) {
+            logWarn_ACU('[GlobalMeta] 酒馆设置尚未通过写入就绪/服务器核对门禁，已阻止写入全局元信息。');
+            return false;
+        }
         // 每次写入前重读，保护启动之外的直接保存路径和外部发生的损坏。
         readGlobalMetaObject_ACU();
-        const store = getConfigStorage_ACU();
         const payload = safeJsonStringify_ACU(globalMeta_ACU, '{}');
         writeConfigItem_ACU(store, STORAGE_KEY_GLOBAL_META_ACU, payload);
         return true;
@@ -133,7 +142,7 @@ export function saveGlobalMeta_ACU(): boolean {
 }
 
 export function readProfileSettingsFromStorage_ACU(code: string): any {
-    return readStoredObject_ACU(getProfileSettingsKey_ACU(code));
+    return readStoredObject_ACU(getProfileSettingsKey_ACU(code), 'profile_settings');
 }
 
 export function writeProfileSettingsToStorage_ACU(code: string, settingsObj: any): void {
@@ -143,38 +152,41 @@ export function writeProfileSettingsToStorage_ACU(code: string, settingsObj: any
 }
 
 export function readProfileTemplateFromStorage_ACU(code: string): string | null {
-    const store = getConfigStorage_ACU();
-    const raw = store?.getItem?.(getProfileTemplateKey_ACU(code));
+    const templateKey = getProfileTemplateKey_ACU(code);
+    let raw: unknown;
+    try {
+        const store = getConfigStorage_ACU();
+        raw = store?.getItem?.(templateKey);
+    } catch (error) {
+        if (error instanceof ConfigStorageReadError_ACU) throw error;
+        throw new ConfigStorageReadError_ACU(templateKey, 'read_failed', {
+            stage: 'template_read',
+            causeName: extractSafeErrorName_ACU(error),
+        });
+    }
     return (typeof raw === 'string' && raw.trim()) ? raw : null;
 }
 
+/** 模板最终写入前统一校验：若模板处于读失败隔离态或目标槽位当前不可读，则阻止写入并抛结构化错误。 */
+export function assertProfileTemplateWritable_ACU(code: string): void {
+    const normalizedCode = normalizeIsolationCode_ACU(code);
+    const templateKey = getProfileTemplateKey_ACU(normalizedCode);
+    if (isProfileTemplateReadUnreadable_ACU(normalizedCode)) {
+        throw new ConfigStorageReadError_ACU(templateKey, 'read_failed', { stage: 'template_write_blocked' });
+    }
+    readProfileTemplateFromStorage_ACU(normalizedCode);
+}
+
 export function writeProfileTemplateToStorage_ACU(code: string, templateStr: string): void {
+    assertProfileTemplateWritable_ACU(code);
     const store = getConfigStorage_ACU();
     writeConfigItem_ACU(store, getProfileTemplateKey_ACU(code), String(templateStr || ''));
 }
 
-/**
- * 删除非默认隔离标签对应的设置与表格模板。
- *
- * 空标识代表默认 Profile，必须保留；调用方只应传入待退役的旧隔离码。
- */
-export function deleteProfileFromStorage_ACU(code: string): void {
-    const normalizedCode = normalizeIsolationCode_ACU(code);
-    if (!normalizedCode) {
-        throw new Error('不能删除默认 Profile。');
-    }
-    const store = getConfigStorage_ACU();
-    if (!store || typeof store.removeItem !== 'function') {
-        throw new Error('当前配置存储不支持删除 Profile。');
-    }
-    store.removeItem(getProfileSettingsKey_ACU(normalizedCode));
-    store.removeItem(getProfileTemplateKey_ACU(normalizedCode));
-}
-export function saveCurrentProfileTemplate_ACU(templateStr?: string, settings?: any): void {
+export function saveCurrentProfileTemplate_ACU(templateStr?: string, _settings?: any): void {
     const tpl = templateStr !== undefined ? templateStr : TABLE_TEMPLATE_ACU;
-    const code = normalizeIsolationCode_ACU(settings?.dataIsolationCode || '');
-    writeProfileTemplateToStorage_ACU(code, String(tpl || ''));
-    clearProfileTemplateReadFailed_ACU(code);
+    writeProfileTemplateToStorage_ACU(getSelectedProfileCode_ACU(), String(tpl || ''));
+    clearProfileTemplateReadFailed_ACU(getSelectedProfileCode_ACU());
 }
 
 export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {

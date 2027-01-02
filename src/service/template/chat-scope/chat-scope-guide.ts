@@ -19,6 +19,17 @@ import { ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU
 import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStandardData_ACU, readLegacySummaryData_ACU, isLegacyMatchForIsolation_ACU } from '../../../data/repositories/chat-message-data-repo';
 import { normalizeChatScopedConfigSource_ACU, normalizeGuideData_ACU, assertReadableSheetSource_ACU, parseReadableSheetSource_ACU } from './chat-scope-base';
 import { normalizeSheetGuideRowIds_ACU } from './sheet-guide-row-id-normalizer';
+import { isExplicitGlobalGuide_ACU } from './chat-scope-global';
+import { getEffectiveGlobalTemplateForChat_ACU } from './chat-scope-global-template';
+import { getOrderedFrameSheetCheckpointRecords_ACU } from '../../table/storage-frame-v2-sheet-events';
+import { applyTablePatchV2_ACU, createReplayIdentityMergeContext_ACU, findLastUsableReplacementAnchor_ACU,
+    getReplayOrderedFrameLogEntries_ACU, redirectReplaySheetKey_ACU, supersedeSameNameSheetForReplay_ACU } from '../../table/storage-frame-v2-replay';
+import { findLatestTransitionCheckpoint_ACU, isAfterSpv79TransitionCutoff_ACU, isEntryAfterSpv79TransitionCutoff_ACU,
+    type TransitionCheckpointRef_ACU } from '../../table/compat-transition-checkpoint';
+import type { TableStorageFrameV2_ACU } from '../../table/storage-frame-v2-types';
+import type { Sheet_ACU } from '../../../shared/models/table-data';
+import { getLatestV2FullCheckpointMessageIndex_ACU } from '../../table/table-history';
+import type { TemplateReadOnly_ACU } from './chat-scope-template';
 // 循环 import — 运行时安全
 import { normalizeTemplateScopeMode_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeTemplateSnapshotForChat_ACU, getCurrentChatTemplateScopeState_ACU, setCurrentChatTemplateScopeState_ACU, buildChatTemplateScopeStateFromCurrent_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, normalizeChatTemplateScopeState_ACU } from './chat-scope-template';
 import { getSortedSheetKeys_ACU } from './chat-scope-sheet';
@@ -184,6 +195,50 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       }
   }
 
+  // 同楼 full 和单表存档已被过渡根吸收；只有日志有截止点之后的操作游标。
+  function getTransitionDefinitions_ACU(checkpoint: TransitionCheckpointRef_ACU['checkpoint'], frame?: TableStorageFrameV2_ACU) {
+      if (frame?.version !== 2) return checkpoint.data;
+      const { messageIndex } = checkpoint.cutoff;
+      let entries;
+      try {
+          entries = getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false });
+      } catch {
+          // 旧帧不可解码时与替换锚点查找一致，保留可读的过渡根，错误由回放入口报告。
+          return checkpoint.data;
+      }
+      const identity = createReplayIdentityMergeContext_ACU(null);
+      let data = { ...checkpoint.data };
+      for (const entry of entries) {
+          const operations = entry.operations?.length ? entry.operations : null;
+          if (!operations && !isEntryAfterSpv79TransitionCutoff_ACU(messageIndex, entry.seq, checkpoint)) continue;
+          for (const [index, op] of (operations ?? entry.patches ?? []).entries()) {
+              if (operations && !isAfterSpv79TransitionCutoff_ACU(messageIndex, entry.seq, index, checkpoint)) continue;
+              if (op.kind === 'data_replace') {
+                  data = { ...op.data };
+                  continue;
+              }
+              if (op.kind !== 'sheet_replace' && op.kind !== 'meta_update' && op.kind !== 'sheet_schema_migrate') continue;
+              const key = operations ? redirectReplaySheetKey_ACU(identity, op.sheetKey) : op.sheetKey;
+              if (op.kind === 'sheet_replace') {
+                  const sheet = { ...op.sheet };
+                  const target = operations ? supersedeSameNameSheetForReplay_ACU(data, key, sheet, identity, 'sheet_replace') : key;
+                  data[target] = sheet;
+              } else if (data[key]) {
+                  // 只改副本中的定义，不执行行操作、SQL 或迁移历史行。
+                  const sheet = data[key] as Sheet_ACU;
+                  if (op.kind === 'meta_update') {
+                      data[key] = { ...sheet };
+                      applyTablePatchV2_ACU(data, { ...op, sheetKey: key });
+                  } else {
+                      const { headers, ddl } = op.targetSchema;
+                      data[key] = { ...sheet, content: [headers], sourceData: { ...sheet.sourceData, ddl } };
+                  }
+              }
+          }
+      }
+      return data;
+  }
+
   function getHistoricalTemplateGuideDataForIsolationKey_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}) {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       if (!Array.isArray(chat) || chat.length === 0) return null;
@@ -191,6 +246,9 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       const historicalData: Record<string, any> = { mate: { type: 'chatSheets', version: 1 } };
       const encounteredKeys: string[] = [];
       const encounteredSet = new Set();
+      // 复用旧版迁移已有的逆序遍历。V2 只取最近完整存档或整库替换及其后的表定义，不回放行。
+      const definitions: Record<string, any> = {};
+      let rootFound = false;
       const appendTables = (dataObj: Record<string, any> | null, { summaryOnly = null as boolean | null } = {}) => {
           if (readOnly && dataObj != null && (typeof dataObj !== 'object' || Array.isArray(dataObj))) {
               throw new Error('只读历史模板来源损坏，禁止忽略后继续桥接。');
@@ -216,6 +274,43 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           if (!message || message.is_user) continue;
 
           const isolatedTagData = readIsolatedTagData_ACU(message, normalizedKey);
+          const frame = isolatedTagData?.storageFrame;
+          // 过渡根覆盖截止点及之前的快照，不能用更早的 full 补回旧键。
+          if (!rootFound && (isolatedTagData?.compatTransitionCheckpoint || isolatedTagData?.spv79TransitionCheckpoint)) {
+              const transition = findLatestTransitionCheckpoint_ACU([message], normalizedKey);
+              if (transition && transition.checkpoint.cutoff.messageIndex === i) {
+                  rootFound = true;
+                  for (const [key, sheet] of Object.entries(getTransitionDefinitions_ACU(transition.checkpoint, frame))) {
+                      if (!(key in definitions)) definitions[key] = sheet;
+                  }
+              }
+          }
+          if (!rootFound && frame?.version === 2) {
+              const replacement = findLastUsableReplacementAnchor_ACU([{ frame, messageIndex: i, aiFloor: 0 }]);
+              for (const { checkpoint } of getOrderedFrameSheetCheckpointRecords_ACU(frame).reverse()) {
+                  // 无时间线的单表存档先于日志；afterSeq 相等时单表变更后于该条日志。
+                  if (replacement && (!checkpoint?.timeline || checkpoint.timeline.afterSeq < replacement.seq)) continue;
+                  const key = checkpoint?.sheetKey;
+                  if (key?.startsWith('sheet_') && !(key in definitions)) {
+                      definitions[key] = checkpoint.timeline?.kind === 'sheet_hide' ? null : checkpoint.data;
+                  }
+              }
+              const base = replacement?.data ?? (frame.checkpoint?.kind === 'full' ? frame.checkpoint.data : null);
+              if (base) {
+                  rootFound = true;
+                  for (const [key, sheet] of Object.entries(base)) {
+                      if (!(key in definitions)) definitions[key] = sheet;
+                  }
+                  // 部分存档只有进度而无表体时，仅为存档明确记录的键取生效模板定义。
+                  if (!replacement && frame.checkpoint?.scheduleSummary) {
+                      const missing = Object.keys(frame.checkpoint.scheduleSummary).filter(key => key.startsWith('sheet_') && !(key in definitions));
+                      if (missing.length) {
+                          const active = parseTableTemplateJson_ACU({ stripSeedRows: true });
+                          for (const key of missing) if (active?.[key]) definitions[key] = active[key];
+                      }
+                  }
+              }
+          }
           appendTables(isolatedTagData?.independentData);
 
           const isLegacyMatch = isLegacyMatchForIsolation_ACU(message, {
@@ -229,7 +324,12 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           appendTables(readLegacySummaryData_ACU(message), { summaryOnly: true });
       }
 
-      if (encounteredKeys.length === 0) return null;
+      if (encounteredKeys.length === 0) {
+          const orderedKeys = Object.keys(definitions).filter(key => key.startsWith('sheet_') && definitions[key]);
+          if (!orderedKeys.length) return null;
+          const guideData = buildChatSheetGuideDataFromData_ACU(definitions, { orderedKeys, preserveSeedRowsFromGuideData: definitions });
+          return { guideData, mode: 'inherit_global' };
+      }
 
       const orderedKeys = encounteredKeys
           .map((key, index) => ({
@@ -248,11 +348,12 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           .map(item => item.key);
 
       applySheetOrderNumbers_ACU(historicalData, orderedKeys);
-      return buildChatSheetGuideDataFromData_ACU(historicalData, {
+      const guideData = buildChatSheetGuideDataFromData_ACU(historicalData, {
           preserveSeedRowsFromGuideData: null,
           seedRowsFromTemplateObj: null,
           orderedKeys,
       });
+      return { guideData, mode: 'chat_override' };
   }
 
   function getLegacyTemplateSnapshotLabel_ACU(source = 'legacy_frozen') {
@@ -277,7 +378,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       });
   }
 
-  export function migrateLegacyTemplateScopeForCurrentChat_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}) {
+  export function migrateLegacyTemplateScopeForCurrentChat_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = false as TemplateReadOnly_ACU } = {}) {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       const existingScopeState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey: normalizedKey, readOnly });
       if (existingScopeState) return existingScopeState;
@@ -300,19 +401,24 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           });
       };
 
-      const container = readOnly ? peekChatSheetGuideContainer_ACU(chat, { strict: true }) : getChatSheetGuideContainer_ACU(chat);
+      const strict = readOnly === true;
+      const container = readOnly ? peekChatSheetGuideContainer_ACU(chat, { strict }) : getChatSheetGuideContainer_ACU(chat);
       const legacySlot = (container?.tags as Record<string, any> | undefined)?.[normalizedKey];
-      if (readOnly && container?.tags && Object.prototype.hasOwnProperty.call(container.tags, normalizedKey)
+      if (strict && container?.tags && Object.prototype.hasOwnProperty.call(container.tags, normalizedKey)
           && (!legacySlot || typeof legacySlot !== 'object' || Array.isArray(legacySlot)
               || legacySlot.templateScopeMode !== undefined
                   && !['inherit_global', 'chat_override', 'preset_link'].includes(legacySlot.templateScopeMode))) {
           throw new Error('只读旧 guide 槽位或作用域损坏，禁止回退其它模板。');
       }
+      if (isExplicitGlobalGuide_ACU(legacySlot)) {
+          // 延迟加载设置同样需要知道这里存在聊天模板，但它不是聊天覆盖。
+          return readOnly ? { mode: 'inherit_global', guideData: legacySlot.data } : null;
+      }
       const hasExplicitLegacyScopeMode = typeof legacySlot?.templateScopeMode === 'string' && legacySlot.templateScopeMode.trim() !== '';
       const legacySlotMode = hasExplicitLegacyScopeMode
           ? normalizeTemplateScopeMode_ACU(legacySlot.templateScopeMode)
           : 'chat_override';
-      const legacyGuideSource = readOnly && legacySlotMode === 'chat_override' && legacySlot !== undefined
+      const legacyGuideSource = strict && legacySlotMode === 'chat_override' && legacySlot !== undefined
           ? parseReadableSheetSource_ACU(legacySlot.data)
           : legacySlot?.data;
       const legacyGuideData = normalizeGuideData_ACU(legacyGuideSource);
@@ -323,15 +429,20 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           });
       }
 
-      const historicalGuideData = getHistoricalTemplateGuideDataForIsolationKey_ACU({ chat, isolationKey: normalizedKey, readOnly });
-      if (historicalGuideData && Object.keys(historicalGuideData).some(k => k.startsWith('sheet_'))) {
-          return persistMigratedState(historicalGuideData, {
+      const historical = getHistoricalTemplateGuideDataForIsolationKey_ACU({ chat, isolationKey: normalizedKey, readOnly: strict });
+      if (historical?.mode === 'inherit_global') {
+          const guideData = legacyGuideData || historical.guideData;
+          const templateObj = materializeDataFromSheetGuide_ACU(guideData);
+          return { mode: 'inherit_global', guideData, templateStr: JSON.stringify(templateObj) };
+      }
+      if (historical?.guideData) {
+          return persistMigratedState(historical.guideData, {
               source: 'legacy_history_frozen',
               updatedAt: Date.now(),
           });
       }
 
-      const legacyHeaderGuideData = getLegacyHeaderGuideDataForIsolationKey_ACU({ chat, isolationKey: normalizedKey, readOnly });
+      const legacyHeaderGuideData = getLegacyHeaderGuideDataForIsolationKey_ACU({ chat, isolationKey: normalizedKey, readOnly: strict });
       if (legacyHeaderGuideData && Object.keys(legacyHeaderGuideData).some(k => k.startsWith('sheet_'))) {
           return persistMigratedState(legacyHeaderGuideData, {
               source: 'legacy_header_frozen',
@@ -340,6 +451,21 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       }
 
       return null;
+  }
+
+  export function resolvePreviousChatTemplateForArchive_ACU(chat: any[], isolationKey: string) {
+      const previous = migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey, readOnly: 'lenient' });
+      if (previous?.mode !== 'inherit_global' || (peekChatSheetGuideContainer_ACU(chat)?.tags as Record<string, any>)?.[isolationKey]) return previous;
+      // V1 在打开时已迁移为 V2，旧 independentData 不再存在。迁移根仍记录了切换前的表定义。
+      const index = getLatestV2FullCheckpointMessageIndex_ACU(chat, isolationKey);
+      const root = index >= 0 ? readIsolatedTagData_ACU(chat[index], isolationKey)?.storageFrame?.checkpoint : null;
+      if (!root?.migrationProvenance) return previous;
+      return buildChatTemplateScopeStateFromGuideData_ACU({
+          isolationKey,
+          presetName: getLegacyTemplateSnapshotLabel_ACU('legacy_history_frozen'),
+          source: 'legacy_history_frozen',
+          guideData: buildChatSheetGuideDataFromData_ACU(root.data),
+      });
   }
 
   export function clearChatSheetGuideDataForIsolationKey_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU() } = {}) {
@@ -365,22 +491,12 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       return true;
   }
 
-  // 读写容器不对称是有意的，不要"修复"成让 getter 直接读 guide 容器：
-  // setter 把数据写进 guide 容器（container.tags[key]），只有 shouldSyncTemplateScope
-  // 为真时才同步 template scope；而本 getter 读的是 template scope 的 guideData，
-  // inherit_global 下 getCurrentChatTemplateScopeState_ACU 返回 null
-  // （chat-scope-template.ts:423-425），因此会一路回退到全局模板快照。
-  //
-  // 结构真相不依赖这条读回路径：填表基底优先取 V2 checkpoint 回放，
-  // guide 仅在无 checkpoint 时充当结构源（buildBatchMergeBase_ACU 的分支顺序，
-  // update-orchestrator.ts:747-804）。让 getter 读 guide 容器会使未显式覆盖模板的
-  // 聊天被隐式写入悄悄改变视图，反而破坏"跟随全局模板"的语义。
+  // 读取时仅在内存中解析旧作用域；已有表格沿用聊天指导，首次建表才借用全局。
   export function getChatSheetGuideDataForIsolationKey_ACU(isolationKey: string,
       snapshot?: { chat: any[] }) {
       const chat = snapshot ? snapshot.chat : getChatArray_ACU();
       const normalizedKey = String(isolationKey ?? '');
-      const scopedTemplateState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey: normalizedKey, readOnly: !!snapshot })
-          || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey: normalizedKey, readOnly: !!snapshot });
+      const scopedTemplateState = migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey: normalizedKey, readOnly: snapshot ? true : 'lenient' });
       const scopedGuideData = normalizeGuideRowIdentitiesForUse_ACU(scopedTemplateState?.guideData);
       if (scopedGuideData && Object.keys(scopedGuideData).some(k => k.startsWith('sheet_'))) {
           return scopedGuideData;
@@ -413,7 +529,9 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           }
       }
 
-      const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: !!snapshot });
+      const globalSnapshot = getEffectiveGlobalTemplateForChat_ACU(
+          getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly: !!snapshot }), { chat, isolationKey: normalizedKey },
+      );
       const globalGuideData = buildChatSheetGuideDataFromTemplateObj_ACU(globalSnapshot?.templateObj, { stripSeedRows: false });
       const normalizedGlobalGuideData = normalizeGuideRowIdentitiesForUse_ACU(globalGuideData);
       if (normalizedGlobalGuideData && Object.keys(normalizedGlobalGuideData).some(k => k.startsWith('sheet_'))) {
@@ -439,17 +557,25 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
 
       const normalizedKey = String(isolationKey ?? '');
       const existingTemplateScopeState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey: normalizedKey });
+      if (reason === 'first_fill' && existingTemplateScopeState) return true;
       const normalizedScopeMode = normalizeTemplateScopeMode_ACU(existingTemplateScopeState?.mode);
       const shouldSyncTemplateScope = !!syncTemplateScope || normalizedScopeMode === 'chat_override' || normalizedScopeMode === 'preset_link';
       const container: Record<string, any> = getChatSheetGuideContainer_ACU(chat) || { version: CHAT_SHEET_GUIDE_VERSION_ACU, tags: {} as Record<string, any> };
       if (!container.tags || typeof container.tags !== 'object') container.tags = {} as Record<string, any>;
       container.version = CHAT_SHEET_GUIDE_VERSION_ACU;
-      container.tags[normalizedKey] = {
-          data: normalized,
-          updatedAt,
-          reason: String(reason || ''),
-          templateScopeMode: shouldSyncTemplateScope ? 'chat_override' : 'inherit_global',
-      };
+      const previous = container.tags[normalizedKey];
+      // 先取得切换前的模板；旧版聊天的模板可能只存在于即将覆盖的指导表中。
+      const previousTemplate = shouldSyncTemplateScope
+          ? existingTemplateScopeState || resolvePreviousChatTemplateForArchive_ACU(chat, normalizedKey) || null
+          : null;
+      container.tags[normalizedKey] = !shouldSyncTemplateScope && isExplicitGlobalGuide_ACU(previous)
+          ? { ...previous, data: normalized, updatedAt }
+          : {
+              data: normalized,
+              updatedAt,
+              reason: String(reason || ''),
+              templateScopeMode: shouldSyncTemplateScope ? 'chat_override' : 'inherit_global',
+          };
       setChatSheetGuideContainer_ACU(chat, container);
       if (shouldSyncTemplateScope) {
           const fallbackTemplateSource = existingTemplateScopeState?.templateStr || materializeDataFromSheetGuide_ACU(normalized, { includeSeedRows: true });
@@ -479,6 +605,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           if (!templateState) return false;
           const scopeUpdated = setCurrentChatTemplateScopeState_ACU(templateState, {
               isolationKey: normalizedKey,
+              previousTemplate,
               reason: String(reason || `template_scope_${resolvedSource}`),
           });
           if (!scopeUpdated) return false;
@@ -498,11 +625,11 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
 
   function getTemplateObjForSeedRows_ACU() {
       try {
-          const snapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
+          const snapshot = getEffectiveGlobalTemplateForChat_ACU(getGlobalTemplateSnapshotForCurrentProfile_ACU());
           if (snapshot?.templateStr && _seedRowsTemplateCacheStr_ACU === snapshot.templateStr && _seedRowsTemplateCacheObj_ACU) return _seedRowsTemplateCacheObj_ACU;
           if (snapshot?.templateObj) {
               _seedRowsTemplateCacheStr_ACU = snapshot.templateStr || '';
-              _seedRowsTemplateCacheObj_ACU = JSON.parse(JSON.stringify(snapshot.templateObj));
+              _seedRowsTemplateCacheObj_ACU = snapshot.templateObj;
               return _seedRowsTemplateCacheObj_ACU;
           }
           const obj = parseTableTemplateJson_ACU({ stripSeedRows: false });

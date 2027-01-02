@@ -18,15 +18,28 @@ import type {
   ApplyEditsWithRowIdMaterializationResult_ACU,
   ApplyEditsResult,
   SqlQueryExecutionOptions_ACU,
+  SqlWasmRecoveryOptions_ACU,
 } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU, Mate_ACU, Sheet_ACU } from '../../shared/models/table-data';
 import { CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU } from '../../data/storage/chat-history';
+import { buildIncrementalOperationsForSheetDiff_ACU } from './sheet-diff-operations';
 import type { TableMutationOperationV2_ACU, TableSqlBindValueV2_ACU } from './storage-frame-v2-types';
-import { SqliteEngine } from '../../data/sqlite/sqlite-engine';
+import {
+  SqliteEngine,
+  extractSqliteWasmCrashCause_ACU,
+  formatSqliteWasmCrashReasonForLog_ACU,
+  invalidateSharedSqliteRuntime_ACU,
+  isSqliteWasmCrashError_ACU,
+  recoverSharedSqliteRuntimeAfterCrash_ACU,
+} from '../../data/sqlite/sqlite-engine';
+import { createSheetInsertPlan } from '../../shared/effective-ddl';
+import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { SyncBridge } from '../../data/sqlite/sync-bridge';
 import {
   currentJsonTableData_ACU,
   _set_currentJsonTableData_ACU,
+  currentChatFileIdentifier_ACU,
+  getCurrentIsolationKey_ACU,
 } from '../runtime/state-manager';
 import { mergeAllIndependentTables_ACU } from '../runtime/helpers-data-merge';
 import { hashUserInput_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU, stripSeedRowsFromTemplate_ACU } from '../../shared/utils';
@@ -38,13 +51,13 @@ import {
   releaseGlobalNameMapperForOwner_ACU,
   type NameMapperOwnerToken_ACU,
 } from '../runtime/template-vars/name-mapper';
-import { parseDDLTableName, generateDDL, generateInserts, resolveEffectiveDDL } from '../../data/sqlite/schema-mapper';
+import { assertRebuildableColumn_ACU, generateDDL, generateInserts, resolveEffectiveDDL } from '../../data/sqlite/schema-mapper';
 import { normalizeSqlStructure, normalizeStatementValues } from '../../data/sqlite/sql-normalizer';
 import { ensureStableRowIdsForSheetContent_ACU, getEffectiveSeedRowsForSheet_ACU, getCurrentChatTemplateScopeState_ACU, sanitizeTemplateSnapshotForChat_ACU, shouldUseInitialSeedRows_ACU } from '../template/chat-scope';
 import { isSqlActiveTemplateSheet_ACU, projectSqlActiveTemplateData_ACU } from '../../shared/sql-active-template';
 import { getTemplatePreset_ACU } from '../template/template-preset-service';
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
-import { assertNoPhysicalTableNameCollision_ACU, getPhysicalTableNameForSheet_ACU, PhysicalTableNameCollisionError_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
+import { assertNoPhysicalTableNameCollision_ACU, canonicalizeDisplayName_ACU, getPhysicalTableNameForSheet_ACU, PhysicalTableNameCollisionError_ACU, resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
 import { buildColumnNameMap, getRuntimeEffectiveSchema_ACU, getSheetColumnProjection_ACU, parseDDLColumnInfos_ACU } from '../../shared/ddl-utils';
 import { rebindSqlMutationTableReferences_ACU, rebindSqlMutationColumnsByTarget_ACU, decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 import { buildSheetTableAliasMap_ACU, buildSheetColumnAliasMap_ACU } from '../../shared/sql-read-resolver';
@@ -52,6 +65,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 import { extractBusinessKeyColumns_ACU } from '../template/template-data-preflight';
 import { getTableLockIdentitiesForSheet_ACU } from '../runtime/helpers-table-lock';
 import { buildLockRevertPlanForSheet_ACU, formatLockRevertSummary_ACU, type LockRevertItem_ACU } from './table-lock-enforcement';
+import { hasRuntimeOnlyPendingSheets_ACU } from './runtime-only-pending-state';
 
 export interface SnapshotSqlApplyResult_ACU extends ApplyEditsResult {
   workingData?: TableDataObject_ACU;
@@ -61,26 +75,10 @@ export interface SnapshotSqlApplyResult_ACU extends ApplyEditsResult {
   revertedByLocks?: LockRevertItem_ACU[];
 }
 
-export interface SqlSheetBatchBuildResult_ACU {
-  operations: TableMutationOperationV2_ACU[];
-  classifiedSheetKeys: string[];
-  unknownStatements: string[];
-  ambiguousStatements: string[];
-}
-
-export interface SqlSheetBatchBuildOptions_ACU {
-  params?: TableSqlBindValueV2_ACU[][];
-  fallbackTargetSheetKeys?: string[];
-  allowSingleTargetFallback?: boolean;
-  keepLegacyForUnclassified?: boolean;
-  reason?: 'manual_crud' | 'import' | 'system';
-}
-
 export interface SnapshotSqlOperationOptions_ACU {
   targetSheetKeys?: string[];
   requireSheetScopedOperations?: boolean;
   allowSingleTargetFallback?: boolean;
-  keepLegacyForUnclassified?: boolean;
 }
 
 const DEFAULT_MATE_ACU: Mate_ACU = {
@@ -102,13 +100,7 @@ function resolveSnapshotMate_ACU(tableData: TableDataObject_ACU): Mate_ACU {
 }
 
 export function normalizeSqlStatementsForRuntimeLog_ACU(sqlStatements: string): string[] {
-  let cleaned = String(sqlStatements || '').replace(/<!--|-->/g, '').trim();
-  const fenceMatch = cleaned.match(/^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n```$/);
-  if (fenceMatch) cleaned = fenceMatch[1].trim();
-  if (!cleaned) return [];
-  return splitSqlStatements(cleaned)
-    .map(stmt => normalizeStatementValues(normalizeSqlStructure(stmt)))
-    .filter(Boolean);
+  return splitSqlStatements(sqlStatements).map(normalizeStatementValues);
 }
 
 interface SqlMutationIdentifierToken_ACU {
@@ -623,18 +615,131 @@ function buildRowIdReservationsByRuntimeTable_ACU(
   return reservations;
 }
 
+const sqlScopeReservedRowIdsBySheetKey_ACU = new WeakMap<SqlTableApplyScope_ACU, ReadonlyMap<string, ReadonlySet<string>>>();
+
+/** 为 SQLite apply scope 附加较晚楼层已占用的 row_id 预留（按 sheetKey 索引），防止早批次 AI 新增行与晚楼层手动行撞号。 */
+export function attachSqlScopeReservedRowIdsBySheetKey_ACU(
+  scope: SqlTableApplyScope_ACU | undefined,
+  reservedBySheetKey: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+): void {
+  if (!scope || !reservedBySheetKey || reservedBySheetKey.size === 0) return;
+  sqlScopeReservedRowIdsBySheetKey_ACU.set(scope, reservedBySheetKey);
+}
+
+function buildAdditionalRowIdReservationsFromSqlScope_ACU(
+  scope: SqlTableApplyScope_ACU | undefined,
+  runtimeData: TableDataObject_ACU,
+): Map<string, Set<string>> {
+  const byTable = new Map<string, Set<string>>();
+  if (!scope) return byTable;
+  const bySheetKey = sqlScopeReservedRowIdsBySheetKey_ACU.get(scope);
+  if (!bySheetKey || bySheetKey.size === 0) return byTable;
+  for (const [sheetKey, rowIds] of bySheetKey) {
+    if (!rowIds || rowIds.size === 0) continue;
+    const tableName = getPhysicalTableNameForSheet_ACU(runtimeData, sheetKey).toLowerCase();
+    const bucket = byTable.get(tableName) || new Set<string>();
+    for (const rowId of rowIds) {
+      const normalized = String(rowId ?? '').trim();
+      if (normalized) bucket.add(normalized);
+    }
+    if (bucket.size > 0) byTable.set(tableName, bucket);
+  }
+  return byTable;
+}
+
 export class SqlRowIdMaterializationError_ACU extends Error {
-  constructor(message: string) {
+  readonly cause?: unknown;
+  constructor(message: string, cause?: unknown) {
     super(message);
     this.name = 'SqlRowIdMaterializationError_ACU';
+    this.cause = cause;
   }
 }
 
 export class SqlRuntimeSnapshotError_ACU extends Error {
-  constructor(message: string) {
+  readonly cause?: unknown;
+  constructor(message: string, cause?: unknown) {
     super(message);
     this.name = 'SqlRuntimeSnapshotError_ACU';
+    this.cause = cause;
   }
+}
+
+/** wasm 运行时崩溃重建期间因聊天切换或实例销毁而中止恢复。 */
+export class SqliteWasmRecoveryAbortedError_ACU extends Error {
+  readonly cause?: unknown;
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = 'SqliteWasmRecoveryAbortedError_ACU';
+    this.cause = cause;
+  }
+}
+
+/** 存在尚未写入聊天的运行时改动且无法可靠验证崩溃前基底，停止重建以防静默丢数据。 */
+export class SqliteWasmRecoveryBlockedError_ACU extends Error {
+  readonly cause?: unknown;
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = 'SqliteWasmRecoveryBlockedError_ACU';
+    this.cause = cause;
+  }
+}
+
+interface SqlTableChatScope_ACU {
+  readonly chatKey: string;
+  readonly isolationKey: string;
+}
+
+interface HealthyRuntimeSnapshotRecord_ACU {
+  readonly snapshot: TableDataObject_ACU;
+  readonly contentFingerprint: string;
+  readonly scope: SqlTableChatScope_ACU | null;
+  readonly lifecycleEpoch: number;
+}
+
+function computeTableDataContentFingerprint_ACU(data: TableDataObject_ACU | null | undefined): string {
+  if (!data || typeof data !== 'object') return '';
+  const sheetKeys = Object.keys(data).filter(key => key.startsWith('sheet_')).sort();
+  return JSON.stringify(sheetKeys.map(key => [key, (data as any)[key]?.content ?? null]));
+}
+
+function captureCurrentSqlTableChatScope_ACU(): SqlTableChatScope_ACU {
+  const chatKey = typeof currentChatFileIdentifier_ACU === 'string'
+    ? currentChatFileIdentifier_ACU
+    : String(currentChatFileIdentifier_ACU ?? '');
+  const isolationKey = typeof getCurrentIsolationKey_ACU === 'function'
+    ? String(getCurrentIsolationKey_ACU() ?? '')
+    : '';
+  return { chatKey, isolationKey };
+}
+
+function isSameSqlTableChatScope_ACU(a: SqlTableChatScope_ACU, b: SqlTableChatScope_ACU): boolean {
+  return a.chatKey === b.chatKey && a.isolationKey === b.isolationKey;
+}
+
+function extractErrorOrEngineWasmCrash_ACU(
+  error: unknown,
+  engine: SqliteEngine,
+): { cause: unknown; generation: number } | null {
+  const directCause = extractSqliteWasmCrashCause_ACU(error);
+  const engineCrash = engine.getLastWasmCrashInfo_ACU();
+  if (directCause !== null) {
+    return {
+      cause: directCause,
+      generation: engineCrash?.generation || engine.getRuntimeGeneration_ACU(),
+    };
+  }
+  if (engineCrash) {
+    return engineCrash;
+  }
+  return null;
+}
+
+function formatWasmCrashErrorMessage_ACU(error: unknown, fallback: string): string {
+  const cause = extractSqliteWasmCrashCause_ACU(error) ?? error;
+  if (cause instanceof Error && cause.message) return cause.message;
+  if (error instanceof Error && error.message) return error.message;
+  return String(cause || fallback);
 }
 
 /**
@@ -1281,106 +1386,151 @@ export function mapSqlTableNamesToSheetKeys_ACU(tableData: TableDataObject_ACU |
   return [...matchedKeys];
 }
 
-function appendSqlSheetBatchOperation_ACU(
-  operations: TableMutationOperationV2_ACU[],
-  sheetKey: string,
-  statement: string,
-  param: TableSqlBindValueV2_ACU[] | undefined,
-  reason: 'manual_crud' | 'import' | 'system',
-  tableName: string,
-): void {
-  const last = operations[operations.length - 1] as any;
-  if (last?.kind === 'sql_sheet_batch' && last.sheetKey === sheetKey) {
-    if (last.tableName !== tableName) throw new Error(`sql_sheet_batch 合并时发现 runtime 表名不一致：${sheetKey}。`);
-    last.statements.push(statement);
-    if (param !== undefined || Array.isArray(last.params)) {
-      if (!Array.isArray(last.params)) last.params = [];
-      last.params.push(param || []);
-    }
-    return;
-  }
-  operations.push({
-    kind: 'sql_sheet_batch',
-    sheetKey,
-    statements: [statement],
-    ...(param !== undefined ? { params: [param] } : {}),
-    tableName,
-    reason,
-  });
+export function exportSqlWriteSnapshot_ACU(provider: ITableStorageProvider): TableDataObject_ACU {
+  if (typeof provider.getCurrentDataStrict_ACU !== 'function') throw new SqlRuntimeSnapshotError_ACU('SQLite provider 不支持严格导出。');
+  const data = provider.getCurrentDataStrict_ACU();
+  if (!data) throw new SqlRuntimeSnapshotError_ACU('SQLite runtime 严格导出失败。');
+  return data;
 }
 
-function appendLegacySqlBatchOperation_ACU(
-  operations: TableMutationOperationV2_ACU[],
-  statement: string,
-  param: TableSqlBindValueV2_ACU[] | undefined,
-): void {
-  const last = operations[operations.length - 1] as any;
-  if (last?.kind === 'sql_batch') {
-    last.statements.push(statement);
-    if (param !== undefined || Array.isArray(last.params)) {
-      if (!Array.isArray(last.params)) last.params = [];
-      last.params.push(param || []);
+/** 只解析外部写入。整批对象名必须先确定，不能先把后续 INSERT 绑定到旧表。 */
+function inspectExternalSql_ACU(statements: string[]) {
+  const declarations: { name: string; conditional: boolean }[] = [];
+  const targets = statements.map(statement => {
+    const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
+    const keyword = (i: number, word: string) => isSqlMutationKeyword_ACU(tokens[i], word);
+    if (['BEGIN', 'COMMIT', 'END', 'ROLLBACK', 'SAVEPOINT', 'RELEASE'].some(word => keyword(0, word))) {
+      throw new Error('SQL 批次由系统管理事务，不允许手动提交或回滚。');
     }
-    return;
-  }
-  operations.push({
-    kind: 'sql_batch',
-    statements: [statement],
-    ...(param !== undefined ? { params: [param] } : {}),
+    if (!keyword(0, 'CREATE') && !keyword(0, 'ALTER') && !keyword(0, 'DROP')) return null;
+    if (!keyword(1, 'TABLE')) throw new Error('表格快照无法保存独立索引、触发器、视图或临时对象。');
+    const conditional = keyword(2, 'IF');
+    const index = conditional ? (keyword(0, 'CREATE') ? 5 : 4) : 2;
+    const target = getQualifiedSqlIdentifierTail_ACU(statement, tokens, index);
+    if (target !== tokens[index] && tokens[index]?.value.toLowerCase() !== 'main') {
+      throw new Error(`表格快照无法保存非主库的表：${statement}`);
+    }
+    if (!target || target.depth || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(target.value) || /^(_acu_|sqlite_)/i.test(target.value)) {
+      throw new Error(`无法安全保存表名：${statement}`);
+    }
+    if (keyword(0, 'CREATE') || (keyword(0, 'ALTER') && keyword(index + 1, 'RENAME') && keyword(index + 2, 'TO'))) {
+      const name = keyword(0, 'CREATE') ? target.value : tokens[index + 3]?.value;
+      if (!name || /^(_acu_|sqlite_)/i.test(name)) throw new Error(`无法确定新表名：${statement}`);
+      declarations.push({ name, conditional });
+    }
+    return keyword(0, 'CREATE') ? null : target;
   });
+  return declarations.length || targets.some(Boolean) ? { declarations, targets } : null;
 }
 
-export function buildSqlSheetBatchOperations_ACU(
+function bindExternalDdl_ACU(
   statements: string[],
-  tableData: TableDataObject_ACU,
-  options: SqlSheetBatchBuildOptions_ACU = {},
-): SqlSheetBatchBuildResult_ACU {
-  const operations: TableMutationOperationV2_ACU[] = [];
-  const classifiedSheetKeys = new Set<string>();
-  const unknownStatements: string[] = [];
-  const ambiguousStatements: string[] = [];
-  const fallbackTargetSheetKeys = Array.isArray(options.fallbackTargetSheetKeys)
-    ? options.fallbackTargetSheetKeys.filter(key => typeof key === 'string' && key.startsWith('sheet_'))
-    : [];
-  const allowFallback = options.allowSingleTargetFallback === true && fallbackTargetSheetKeys.length === 1;
-  const keepLegacy = options.keepLegacyForUnclassified === true;
-  const reason = options.reason || 'system';
+  data: TableDataObject_ACU,
+  ddl: NonNullable<ReturnType<typeof inspectExternalSql_ACU>>,
+  schemas: Map<string, string | null>,
+) {
 
-  (Array.isArray(statements) ? statements : []).forEach((statement, index) => {
-    if (typeof statement !== 'string' || !statement.trim()) return;
-    const param = Array.isArray(options.params) ? options.params[index] : undefined;
-    const tableNames = extractTableNamesFromStatements([statement]);
-    const sheetKeys = mapSqlTableNamesToSheetKeys_ACU(tableData, tableNames);
-    if (sheetKeys.length === 1) {
-      const sheetKey = sheetKeys[0];
-      classifiedSheetKeys.add(sheetKey);
-      appendSqlSheetBatchOperation_ACU(operations, sheetKey, statement, param, reason, getPhysicalTableNameForSheet_ACU(tableData, sheetKey));
-      return;
-    }
-    if (sheetKeys.length === 0 && tableNames.length === 0 && allowFallback) {
-      const sheetKey = fallbackTargetSheetKeys[0];
-      classifiedSheetKeys.add(sheetKey);
-      unknownStatements.push(statement);
-      appendSqlSheetBatchOperation_ACU(operations, sheetKey, statement, param, reason, getPhysicalTableNameForSheet_ACU(tableData, sheetKey));
-      return;
-    }
-    if (sheetKeys.length > 1) {
-      ambiguousStatements.push(statement);
-    } else {
-      unknownStatements.push(statement);
-    }
-    if (keepLegacy) appendLegacySqlBatchOperation_ACU(operations, statement, param);
+  const { aliases, conflicts } = buildSheetTableAliasMap_ACU([data]);
+  const occupied = new Set([...aliases.keys(), ...conflicts]);
+  for (const { name, conditional } of ddl.declarations) {
+    // 单独 IF NOT EXISTS 命中真实物理表是空操作；同批有其它语句时仍须拒绝冲突。
+    if (conditional && statements.length === 1 && schemas.has(name)) continue;
+    const key = `sheet_${name}`;
+    const physical = getPhysicalTableNameForSheet_ACU({ [key]: { name } }, key);
+    const names = [name, key, physical].map(canonicalizeDisplayName_ACU);
+    if (names.some(alias => occupied.has(alias))) throw new Error(`SQL 建表名冲突：「${name}」无法唯一确定。`);
+    names.forEach(alias => occupied.add(alias));
+  }
+  return statements.map((statement, i) => {
+    const token = ddl.targets[i];
+    if (!token) return statement;
+    const alias = canonicalizeDisplayName_ACU(token.value);
+    if (conflicts.has(alias)) throw new Error(`SQL 表名冲突：「${token.value}」无法唯一确定。`);
+    const physicalName = aliases.get(alias);
+    return physicalName ? applySqlMutationIdentifierReplacements_ACU(statement, [{ token, physicalName }]) : statement;
   });
+}
 
-  return {
-    operations,
-    classifiedSheetKeys: [...classifiedSheetKeys],
-    unknownStatements,
-    ambiguousStatements,
-  };
+/** 按建表时的物理列 → 原表列映射复原显示顺序，不在两套结构之间拼接行。 */
+function alignSqlSheet_ACU(source: Sheet_ACU, exported: Sheet_ACU): Sheet_ACU | null {
+  const header = source.content[0];
+  const physical = exported.content[0];
+  if (isSameSheetHeader_ACU(header, physical)) return exported;
+  if (header.length !== physical.length) return null;
+  const { mappings } = createSheetInsertPlan(source);
+  if (mappings.length !== header.length || mappings.some(({ sourceIndex }, i) => header[sourceIndex] !== physical[i])) return null;
+  const content = exported.content.map(row => {
+    const aligned = row.slice();
+    mappings.forEach(({ sourceIndex }, i) => { aligned[sourceIndex] = row[i]; });
+    return aligned;
+  });
+  return { ...source, content };
+}
+
+/** 用同源导出识别净变化，保留未写行在聊天里的格式和位置。 */
+export function buildSqlRowChanges_ACU(
+  original: TableDataObject_ACU | null | undefined,
+  before: TableDataObject_ACU,
+  after: TableDataObject_ACU,
+  reason: 'system' | 'manual_crud' = 'system',
+): { tableData: TableDataObject_ACU; operations: TableMutationOperationV2_ACU[]; modifiedKeys: string[] } {
+  const beforeKeys = Object.keys(before).filter(key => key.startsWith('sheet_'));
+  const sheetKeys = Object.keys(after).filter(key => key.startsWith('sheet_'));
+  const dropped = beforeKeys.filter(key => !after[key]);
+  const replace = dropped.length > 0 || sheetKeys.some(key => !before[key]);
+  const operations: TableMutationOperationV2_ACU[] = [];
+  const modifiedKeys = dropped.slice();
+  const tableData = { ...after, ...original };
+  for (const key of dropped) delete tableData[key];
+  for (const key of sheetKeys) {
+    const source = original?.[key] as Sheet_ACU | undefined;
+    const prev = before[key] as Sheet_ACU;
+    const next = after[key] as Sheet_ACU;
+    if (!prev) {
+      tableData[key] = next;
+      modifiedKeys.push(key);
+      continue;
+    }
+    const left = source ? alignSqlSheet_ACU(source, prev) : prev;
+    if (prev.sourceData?.ddl !== next.sourceData?.ddl && source) {
+      // 仅本次 ALTER 的新增列可追加；历史存档与物理宽度本就不同时仍整表替换。
+      const headers = source.content[0];
+      const added = next.content[0].slice(prev.content[0].length);
+      const updated = { ...source, sourceData: { ...source.sourceData, ddl: next.sourceData.ddl },
+        content: [[...headers, ...added]] };
+      const sheet = { ...updated, content: (alignSqlSheet_ACU(updated, next) || next).content };
+      operations.push({ kind: 'sheet_replace', sheetKey: key, sheet, reason });
+      modifiedKeys.push(key);
+      continue;
+    }
+    const right = source ? alignSqlSheet_ACU(source, next) : next;
+    if ((!left || !right) && JSON.stringify(prev) === JSON.stringify(next)) continue;
+    const changes = buildIncrementalOperationsForSheetDiff_ACU(key, left && right ? left : null, right && left ? right : next, reason);
+    if (changes.length) modifiedKeys.push(key);
+    operations.push(...changes);
+  }
+  for (const op of operations) {
+    if (op.kind !== 'row_upsert' && op.kind !== 'row_delete' && op.kind !== 'sheet_replace') continue;
+    const key = op.sheetKey;
+    const source = original?.[key] as Sheet_ACU | undefined;
+    if (!source || op.kind === 'sheet_replace') {
+      tableData[key] = op.kind === 'sheet_replace' ? op.sheet : after[key];
+      continue;
+    }
+    if (tableData[key] === source) tableData[key] = { ...source, content: source.content.slice() };
+    const content = (tableData[key] as Sheet_ACU).content;
+    const index = content.findIndex((row, i) => i > 0 && row[0] === op.rowId);
+    if (op.kind === 'row_delete') {
+      if (index > 0) content.splice(index, 1);
+    } else if (index > 0) content[index] = [...op.cells];
+    else content.push([...op.cells]);
+  }
+  if (replace) return { tableData, operations: [{ kind: 'data_replace', data: tableData, reason }], modifiedKeys };
+  return { tableData, operations, modifiedKeys };
 }
 
 export class SqlTableService implements ITableStorageProvider {
+  onSqlWritePublished_ACU?: ITableStorageProvider['onSqlWritePublished_ACU'];
   readonly mode = 'sqlite' as const;
   private engine: SqliteEngine;
   private syncBridge: SyncBridge;
@@ -1395,6 +1545,31 @@ export class SqlTableService implements ITableStorageProvider {
   private readonly nameMapperOwner_ACU: NameMapperOwnerToken_ACU;
   private readonly isolatedRuntime_ACU: boolean;
   private isolatedJsonView_ACU: TableDataObject_ACU | null = null;
+  private lifecycleEpoch_ACU = 0;
+  /** 仅用于 isolatedRuntime_ACU 实例：保存最近加载的干净基线快照副本供 wasm 崩溃重建使用。 */
+  private lastLoadedDataSnapshot_ACU: {
+    data: TableDataObject_ACU | null;
+    options?: { allowTemplateSeedOverlay?: boolean };
+  } | null = null;
+  /**
+   * 共享实例最近一次完整成功后的受控内存快照：
+   * 仅当存在尚未写入聊天的运行时改动（如 skipChatSave）时用于验证并带回崩溃前基底；
+   * 若缺失或与当前 canonical 视图发生外部漂移则停止重建，绝不静默丢数据。
+   */
+  private lastHealthyRuntimeState_ACU: HealthyRuntimeSnapshotRecord_ACU | null = null;
+  /** 最近一次未恢复的 wasm 崩溃记录（供同步路径崩溃后下一次操作经 ensureStorageProviderReady_ACU 自动恢复）。 */
+  private pendingWasmCrash_ACU: {
+    readonly cause: unknown;
+    readonly generation: number;
+    readonly scope: SqlTableChatScope_ACU | null;
+    readonly lifecycleEpoch: number;
+  } | null = null;
+  private activeWasmRecovery_ACU: {
+    readonly failedGeneration: number;
+    readonly lifecycleEpoch: number;
+    readonly scope: SqlTableChatScope_ACU | null;
+    readonly promise: Promise<void>;
+  } | null = null;
 
   constructor(options?: { isolatedRuntime?: boolean }) {
     this.isolatedRuntime_ACU = options?.isolatedRuntime === true;
@@ -1403,6 +1578,173 @@ export class SqlTableService implements ITableStorageProvider {
     this.nameMapperOwner_ACU = createNameMapperOwnerToken_ACU(
       this.isolatedRuntime_ACU ? 'sql-table-service-isolated' : 'sql-table-service',
     );
+  }
+
+  private _captureChatScope_ACU(options?: { expectedChatKey?: string; expectedIsolationKey?: string }): SqlTableChatScope_ACU | null {
+    if (options?.expectedChatKey !== undefined || options?.expectedIsolationKey !== undefined) {
+      const current = captureCurrentSqlTableChatScope_ACU();
+      return {
+        chatKey: options.expectedChatKey ?? current.chatKey,
+        isolationKey: options.expectedIsolationKey ?? current.isolationKey,
+      };
+    }
+    if (this.isolatedRuntime_ACU) return null;
+    return captureCurrentSqlTableChatScope_ACU();
+  }
+
+  private _isScopeStale_ACU(expectedScope: SqlTableChatScope_ACU | null, expectedLifecycleEpoch: number): boolean {
+    if (this.lifecycleEpoch_ACU !== expectedLifecycleEpoch) return true;
+    if (expectedScope !== null) {
+      const current = captureCurrentSqlTableChatScope_ACU();
+      if (!isSameSqlTableChatScope_ACU(expectedScope, current)) return true;
+    }
+    return false;
+  }
+
+  private _assertScopeStillCurrent_ACU(
+    expectedScope: SqlTableChatScope_ACU | null,
+    expectedLifecycleEpoch: number,
+    phase: string,
+    cause?: unknown,
+  ): void {
+    if (this._isScopeStale_ACU(expectedScope, expectedLifecycleEpoch)) {
+      throw new SqliteWasmRecoveryAbortedError_ACU(
+        `[SqlTableService] wasm 运行时重建期间检测到聊天或实例生命周期已切换（${phase}），已中止载入旧聊天数据。`,
+        cause,
+      );
+    }
+  }
+
+  private _extractWasmCrash_ACU(
+    error: unknown,
+    engineBefore: SqliteEngine,
+  ): { cause: unknown; generation: number } | null {
+    return extractErrorOrEngineWasmCrash_ACU(error, engineBefore);
+  }
+
+  private _recordHealthyRuntimeSnapshot_ACU(
+    data: TableDataObject_ACU | null,
+    scopeOverride?: SqlTableChatScope_ACU | null,
+    lifecycleEpochOverride?: number,
+  ): void {
+    if (this.isolatedRuntime_ACU) return;
+    if (!data || typeof data !== 'object') {
+      this.lastHealthyRuntimeState_ACU = null;
+      return;
+    }
+    const snapshot = JSON.parse(JSON.stringify(data)) as TableDataObject_ACU;
+    this.lastHealthyRuntimeState_ACU = {
+      snapshot,
+      contentFingerprint: computeTableDataContentFingerprint_ACU(snapshot),
+      scope: scopeOverride !== undefined ? scopeOverride : this._captureChatScope_ACU(),
+      lifecycleEpoch: lifecycleEpochOverride !== undefined ? lifecycleEpochOverride : this.lifecycleEpoch_ACU,
+    };
+  }
+
+  private _resolveVerifiedUnpersistedBaseline_ACU(
+    expectedScope: SqlTableChatScope_ACU | null,
+    expectedLifecycleEpoch: number,
+    crashCause: unknown,
+  ): TableDataObject_ACU {
+    const userActionHint = '请先备份当前未保存改动后刷新页面（刷新后将从聊天持久数据重新载入，未写入聊天的临时改动需重新执行）。';
+    const record = this.lastHealthyRuntimeState_ACU;
+    if (!record) {
+      throw new SqliteWasmRecoveryBlockedError_ACU(
+        `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动（如 skipChatSave 写入），但缺少崩溃前完整运行时基底，已停止从聊天持久数据重建以防止静默丢失未落盘改动。${userActionHint}`,
+        crashCause,
+      );
+    }
+    if (record.lifecycleEpoch !== expectedLifecycleEpoch) {
+      throw new SqliteWasmRecoveryBlockedError_ACU(
+        `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，但崩溃前快照的实例生命周期已变化，已停止重建以防止静默丢失未落盘改动。${userActionHint}`,
+        crashCause,
+      );
+    }
+    if (expectedScope !== null) {
+      if (!record.scope || !isSameSqlTableChatScope_ACU(record.scope, expectedScope)) {
+        throw new SqliteWasmRecoveryBlockedError_ACU(
+          `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，但崩溃前快照所属聊天作用域不匹配，已停止重建以防止静默丢失未落盘改动。${userActionHint}`,
+          crashCause,
+        );
+      }
+    }
+    const currentView = this._readCanonicalView_ACU();
+    if (currentView) {
+      const currentFingerprint = computeTableDataContentFingerprint_ACU(currentView);
+      if (currentFingerprint !== record.contentFingerprint) {
+        throw new SqliteWasmRecoveryBlockedError_ACU(
+          `[SqlTableService] 检测到当前聊天存在尚未写入聊天的运行时改动，且内存视图与 SqlTableService 最近健康快照不一致（存在未受控外部修改），无法可靠验证崩溃前基底，已停止重建以防止静默丢失未落盘改动。${userActionHint}`,
+          crashCause,
+        );
+      }
+    }
+    return JSON.parse(JSON.stringify(record.snapshot)) as TableDataObject_ACU;
+  }
+
+  private _getPendingWasmCrashInfo_ACU(): {
+    readonly cause: unknown;
+    readonly generation: number;
+    readonly scope: SqlTableChatScope_ACU | null;
+    readonly lifecycleEpoch: number;
+  } | null {
+    if (this.pendingWasmCrash_ACU) return this.pendingWasmCrash_ACU;
+    // 别的实例（如 detached staging）触发 wasm 崩溃会经 invalidateSharedSqliteRuntime_ACU
+    // 废弃同一共用运行时上的全部 engine，此时本实例未经过自己的 catch，需从 engine 推导待恢复态。
+    const engineCrash = this.engine.getLastWasmCrashInfo_ACU();
+    if (!engineCrash) return null;
+    return {
+      cause: engineCrash.cause,
+      generation: engineCrash.generation,
+      scope: this.lastHealthyRuntimeState_ACU?.scope ?? this._captureChatScope_ACU(),
+      lifecycleEpoch: this.lifecycleEpoch_ACU,
+    };
+  }
+
+  private _markInvalidatedAfterWasmCrash_ACU(
+    crash: { cause: unknown; generation: number },
+    engineBefore: SqliteEngine,
+  ): void {
+    if (this.engine === engineBefore) {
+      this._initialized = false;
+      this._existingTableSet = undefined;
+      this._releaseNameMapperIfShared_ACU();
+      this.pendingWasmCrash_ACU = {
+        cause: crash.cause,
+        generation: crash.generation,
+        scope: this._captureChatScope_ACU(),
+        lifecycleEpoch: this.lifecycleEpoch_ACU,
+      };
+    }
+    if (engineBefore.isReady) {
+      invalidateSharedSqliteRuntime_ACU(crash.cause);
+    }
+  }
+
+  hasPendingWasmCrashRecovery_ACU(): boolean {
+    return !this.isReady() && this._getPendingWasmCrashInfo_ACU() !== null;
+  }
+
+  async recoverFromPendingWasmCrash_ACU(options?: SqlWasmRecoveryOptions_ACU): Promise<boolean> {
+    if (this.isReady()) {
+      this.pendingWasmCrash_ACU = null;
+      return true;
+    }
+    const pending = this._getPendingWasmCrashInfo_ACU();
+    if (!pending) return false;
+    // 在 _resetRuntimeForLoad_ACU 替换旧 SqliteEngine 之前先持久化待恢复态，
+    // 防止本次恢复在数据载入阶段失败后丢失跨实例推导出的崩溃信息。
+    this.pendingWasmCrash_ACU = pending;
+    this._initialized = false;
+    this._existingTableSet = undefined;
+    this._releaseNameMapperIfShared_ACU();
+    await this.recoverFromWasmCrash_ACU(pending.cause, {
+      failedGeneration: pending.generation,
+      expectedChatKey: options?.expectedChatKey ?? pending.scope?.chatKey,
+      expectedIsolationKey: options?.expectedIsolationKey ?? pending.scope?.isolationKey,
+      expectedLifecycleEpoch: pending.lifecycleEpoch,
+      fallbackData: options?.fallbackData,
+    });
+    return this.isReady();
   }
 
   private _readCanonicalView_ACU(): TableDataObject_ACU | null {
@@ -1448,26 +1790,70 @@ export class SqlTableService implements ITableStorageProvider {
 
   async restoreRuntimeSnapshot(snapshot: unknown): Promise<void> {
     if (!(snapshot instanceof Uint8Array)) throw new Error('SQLite 运行时快照无效，无法恢复。');
-    // 失败时要撤回本实例写入的共享 canonical 视图，避免半成功状态污染其他读者。
-    const previousJsonView = this._readCanonicalView_ACU();
-    this._releaseNameMapperIfShared_ACU();
-    await this.engine.loadFromBinary(snapshot);
-    this._existingTableSet = undefined;
-    // 映射必须基于「刚从恢复后 engine 成功导出」的视图构建。
-    // 导出失败时残留的旧 JSON 与新 engine 不同源，绝不能拿它发布映射。
-    // ownView 只能取自本次真实写入的返回值：读取全局值会把其他实例在
-    // loadFromBinary 等待期间发布的视图误认成本实例的写入。
-    const restoredView = this._syncToJson();
-    if (!restoredView) {
-      this._initialized = false;
-      throw new Error('sqlite_snapshot_restore_failed: 快照恢复后无法导出 canonical 视图。');
+    const expectedScope = this._captureChatScope_ACU();
+    const expectedLifecycleEpoch = this.lifecycleEpoch_ACU;
+
+    const attemptRestore = async (): Promise<void> => {
+      // 失败时要撤回本实例写入的共享 canonical 视图，避免半成功状态污染其他读者。
+      const previousJsonView = this._readCanonicalView_ACU();
+      this._releaseNameMapperIfShared_ACU();
+      await this.engine.loadFromBinary(snapshot);
+      if (this._isScopeStale_ACU(expectedScope, expectedLifecycleEpoch)) {
+        this.engine.dispose();
+        this._initialized = false;
+        this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'restoreRuntimeSnapshot:after_load');
+      }
+      this._existingTableSet = undefined;
+      // 映射必须基于「刚从恢复后 engine 成功导出」的视图构建。
+      // 导出失败时残留的旧 JSON 与新 engine 不同源，绝不能拿它发布映射。
+      // ownView 只能取自本次真实写入的返回值：读取全局值会把其他实例在
+      // loadFromBinary 等待期间发布的视图误认成本实例的写入。
+      const restoredView = this._syncToJson({ rethrowWasmCrash: true });
+      if (!restoredView) {
+        this._initialized = false;
+        throw new Error('sqlite_snapshot_restore_failed: 快照恢复后无法导出 canonical 视图。');
+      }
+      if (this._isScopeStale_ACU(expectedScope, expectedLifecycleEpoch)) {
+        this.engine.dispose();
+        this._initialized = false;
+        this._revertOwnJsonView_ACU(restoredView, previousJsonView);
+        this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'restoreRuntimeSnapshot:before_publish');
+      }
+        if (!this._tryPublishNameMapper_ACU(restoredView)) {
+          this._initialized = false;
+          this._revertOwnJsonView_ACU(restoredView, previousJsonView);
+          throw new Error('name_mapper_publish_rejected: 快照恢复后未能发布中英文名映射。');
+        }
+        this._initialized = true;
+        this.pendingWasmCrash_ACU = null;
+        this._recordHealthyRuntimeSnapshot_ACU(restoredView, expectedScope, expectedLifecycleEpoch);
+      };
+
+    const engineBefore = this.engine;
+    try {
+      await attemptRestore();
+    } catch (firstError: any) {
+      if (firstError instanceof SqliteWasmRecoveryAbortedError_ACU) throw firstError;
+      const crash = this._extractWasmCrash_ACU(firstError, this.engine) ?? this._extractWasmCrash_ACU(firstError, engineBefore);
+      if (!crash) throw firstError;
+      this._markInvalidatedAfterWasmCrash_ACU(crash, this.engine);
+      logWarn_ACU(
+        `[SqlTableService] restoreRuntimeSnapshot 遭遇 wasm 运行时崩溃，准备重建并重试一次 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+      );
+      await recoverSharedSqliteRuntimeAfterCrash_ACU(crash.cause, crash.generation);
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'restoreRuntimeSnapshot:before_retry', crash.cause);
+      try {
+        await attemptRestore();
+        logWarn_ACU('[SqlTableService] restoreRuntimeSnapshot 在 wasm 运行时重建后重试成功');
+      } catch (retryError: any) {
+        const retryCrash = this._extractWasmCrash_ACU(retryError, this.engine);
+        if (retryCrash) this._markInvalidatedAfterWasmCrash_ACU(retryCrash, this.engine);
+        logError_ACU(
+          `[SqlTableService] restoreRuntimeSnapshot 重建后单次重试仍失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(retryError)})`,
+        );
+        throw retryError;
+      }
     }
-    if (!this._tryPublishNameMapper_ACU(restoredView)) {
-      this._initialized = false;
-      this._revertOwnJsonView_ACU(restoredView, previousJsonView);
-      throw new Error('name_mapper_publish_rejected: 快照恢复后未能发布中英文名映射。');
-    }
-    this._initialized = true;
   }
 
   /**
@@ -1480,8 +1866,14 @@ export class SqlTableService implements ITableStorageProvider {
     source: 'merged' | 'initialized' | 'empty';
     error?: string;
   }> {
+    const expectedScope = this._captureChatScope_ACU();
+    const expectedLifecycleEpoch = this.lifecycleEpoch_ACU;
     try {
       const mergedData = await mergeAllIndependentTables_ACU();
+      if (this._isScopeStale_ACU(expectedScope, expectedLifecycleEpoch)) {
+        logWarn_ACU('[SqlTableService] loadFromChat 在回放期间检测到聊天或实例已切换，已放弃载入旧聊天数据。');
+        return { loaded: false, source: 'empty', error: 'chat_switched_during_load' };
+      }
       return await this.loadFromData(
         mergedData as TableDataObject_ACU | null,
         mergedData ? { allowTemplateSeedOverlay: false } : undefined,
@@ -1511,10 +1903,64 @@ export class SqlTableService implements ITableStorageProvider {
     source: 'merged' | 'initialized' | 'empty';
     error?: string;
   }> {
+    const expectedScope = this._captureChatScope_ACU();
+    const expectedLifecycleEpoch = this.lifecycleEpoch_ACU;
+    if (this.isolatedRuntime_ACU) {
+      this.lastLoadedDataSnapshot_ACU = {
+        data: data ? JSON.parse(JSON.stringify(data)) as TableDataObject_ACU : null,
+        options: options ? { ...options } : undefined,
+      };
+    }
+
+    const first = await this._loadFromDataSingleAttempt_ACU(data, options, {
+      expectedScope,
+      expectedLifecycleEpoch,
+    });
+    if (!first.wasmCrash) return first.result;
+
+    logWarn_ACU(
+      `[SqlTableService] loadFromData 遭遇 wasm 运行时崩溃，准备重建并重试一次 (reason=${formatSqliteWasmCrashReasonForLog_ACU(first.wasmCrash.cause)})`,
+    );
+    try {
+      await recoverSharedSqliteRuntimeAfterCrash_ACU(first.wasmCrash.cause, first.wasmCrash.generation);
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'loadFromData:before_retry', first.wasmCrash.cause);
+    } catch (recoveryError: any) {
+      if (recoveryError instanceof SqliteWasmRecoveryAbortedError_ACU) {
+        logWarn_ACU('[SqlTableService] loadFromData 重建期间检测到聊天切换，已中止载入旧聊天数据。');
+        return { loaded: false, source: 'empty', error: recoveryError.message };
+      }
+      logError_ACU(
+        `[SqlTableService] loadFromData 重建 wasm 运行时失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(recoveryError)})`,
+      );
+      return first.result;
+    }
+
+    const retried = await this._loadFromDataSingleAttempt_ACU(data, options, {
+      expectedScope,
+      expectedLifecycleEpoch,
+    });
+    if (!retried.result.error) {
+      logWarn_ACU('[SqlTableService] loadFromData 在 wasm 运行时重建后重试成功');
+    } else {
+      logError_ACU(
+        `[SqlTableService] loadFromData 重建后单次重试仍失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(retried.wasmCrash?.cause ?? retried.result.error)})`,
+      );
+    }
+    return retried.result;
+  }
+
+  private async _loadFromDataSingleAttempt_ACU(
+    data: TableDataObject_ACU | null,
+    options?: { allowTemplateSeedOverlay?: boolean },
+    guard?: { expectedScope: SqlTableChatScope_ACU | null; expectedLifecycleEpoch: number },
+  ): Promise<{
+    result: { loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string };
+    wasmCrash?: { cause: unknown; generation: number };
+  }> {
     const mergedData = data ? JSON.parse(JSON.stringify(data)) as TableDataObject_ACU : null;
     this._resetRuntimeForLoad_ACU();
     if (this.isolatedRuntime_ACU && !mergedData) {
-      return { loaded: false, source: 'empty', error: 'isolated_snapshot_required' };
+      return { result: { loaded: false, source: 'empty', error: 'isolated_snapshot_required' } };
     }
 
     // 启动自检（fail-loud）：拼音物理名冲突必须在建表前拦截，给出可读的改名指引，
@@ -1526,19 +1972,34 @@ export class SqlTableService implements ITableStorageProvider {
         if (e instanceof PhysicalTableNameCollisionError_ACU) {
           this._resetRuntimeForLoad_ACU();
           logError_ACU(`[SqlTableService] ${e.message}`);
-          return { loaded: false, source: 'empty', error: `physical_table_name_collision: ${e.message}` };
+          return { result: { loaded: false, source: 'empty', error: `physical_table_name_collision: ${e.message}` } };
         }
         throw e;
       }
     }
 
+    const engineForAttempt = this.engine;
     try {
-      await this.engine.init();
+      await engineForAttempt.init();
+      if (guard && this._isScopeStale_ACU(guard.expectedScope, guard.expectedLifecycleEpoch)) {
+        engineForAttempt.dispose();
+        if (this.engine === engineForAttempt) this._resetRuntimeForLoad_ACU();
+        logWarn_ACU('[SqlTableService] loadFromData 初始化后检测到聊天或实例已切换，已放弃载入旧聊天数据。');
+        return { result: { loaded: false, source: 'empty', error: 'chat_switched_during_load' } };
+      }
     } catch (e: any) {
-      const errMsg = e?.message || String(e);
+      const wasmCrash = this._extractWasmCrash_ACU(e, engineForAttempt);
+      const errMsg = wasmCrash ? formatWasmCrashErrorMessage_ACU(wasmCrash.cause, e?.message || String(e)) : (e?.message || String(e));
       this._resetRuntimeForLoad_ACU();
-      logError_ACU(`[SqlTableService] SQLite 引擎初始化失败: ${errMsg}`);
-      return { loaded: false, source: 'empty', error: `sqlite_engine_init_failed: ${errMsg}` };
+      if (!wasmCrash) {
+        logError_ACU(`[SqlTableService] SQLite 引擎初始化失败: ${errMsg}`);
+      } else {
+        logError_ACU(`[SqlTableService] SQLite 引擎初始化触发 wasm 运行时崩溃: ${formatSqliteWasmCrashReasonForLog_ACU(wasmCrash.cause)}`);
+      }
+      return {
+        result: { loaded: false, source: 'empty', error: `sqlite_engine_init_failed: ${errMsg}` },
+        ...(wasmCrash ? { wasmCrash } : {}),
+      };
     }
 
     try {
@@ -1570,20 +2031,30 @@ export class SqlTableService implements ITableStorageProvider {
         if (runtimeSeedData) {
           this.syncBridge.loadFromTableData(runtimeSeedData, { strict: true, allowRuntimeDdlFallback: true });
           this._validateRuntimeSchema_ACU(runtimeSeedData);
+          if (guard && this._isScopeStale_ACU(guard.expectedScope, guard.expectedLifecycleEpoch)) {
+            this._resetRuntimeForLoad_ACU();
+            return { result: { loaded: false, source: 'empty', error: 'chat_switched_during_load' } };
+          }
           this._publishCanonicalView_ACU(runtimeSeedData);
           if (!this._tryPublishNameMapper_ACU(runtimeSeedData)) {
             throw new Error('name_mapper_publish_rejected: 未能发布当前 runtime 的中英文名映射。');
           }
           this._initialized = true;
           this._existingTableSet = undefined;
+          this.pendingWasmCrash_ACU = null;
+          this._recordHealthyRuntimeSnapshot_ACU(runtimeSeedData, guard?.expectedScope, guard?.expectedLifecycleEpoch);
           const hasSeedRows = Object.keys(runtimeSeedData)
             .filter(k => k.startsWith('sheet_'))
             .some(k => Array.isArray((runtimeSeedData as any)[k]?.content) && (runtimeSeedData as any)[k].content.length > 1);
           logDebug_ACU(`[SqlTableService] 初始 seedRows 已写入运行时 SQLite: hasSeedRows=${hasSeedRows}`);
-          return { loaded: hasSeedRows, source: hasSeedRows ? 'initialized' : 'empty' };
+          return { result: { loaded: hasSeedRows, source: hasSeedRows ? 'initialized' : 'empty' } };
         }
 
         // 正常空状态：无 error，loaded=false/source=empty，但 Provider 已 ready。
+        if (guard && this._isScopeStale_ACU(guard.expectedScope, guard.expectedLifecycleEpoch)) {
+          this._resetRuntimeForLoad_ACU();
+          return { result: { loaded: false, source: 'empty', error: 'chat_switched_during_load' } };
+        }
         logDebug_ACU('[SqlTableService] 没有找到表格数据，引擎已就绪，等待第一次填表时从模板建表');
         // runtime 没有任何表可映射。显式标记空 schema，避免同步读门禁把它
         // 误判成「mapper 意外丢失」并按异常反复告警。
@@ -1592,7 +2063,9 @@ export class SqlTableService implements ITableStorageProvider {
         }
         this._initialized = true;
         this._existingTableSet = undefined;
-        return { loaded: false, source: 'empty' };
+        this.pendingWasmCrash_ACU = null;
+        this._recordHealthyRuntimeSnapshot_ACU(null);
+        return { result: { loaded: false, source: 'empty' } };
       }
 
       for (const k of sheetKeys) {
@@ -1603,19 +2076,33 @@ export class SqlTableService implements ITableStorageProvider {
       }
       this.syncBridge.loadFromTableData(mergedData as TableDataObject_ACU, { strict: true, allowRuntimeDdlFallback: true });
       this._validateRuntimeSchema_ACU(mergedData as TableDataObject_ACU);
+      if (guard && this._isScopeStale_ACU(guard.expectedScope, guard.expectedLifecycleEpoch)) {
+        this._resetRuntimeForLoad_ACU();
+        return { result: { loaded: false, source: 'empty', error: 'chat_switched_during_load' } };
+      }
       this._publishCanonicalView_ACU(mergedData as TableDataObject_ACU);
       if (!this._tryPublishNameMapper_ACU(mergedData as TableDataObject_ACU)) {
         throw new Error('name_mapper_publish_rejected: 未能发布当前 runtime 的中英文名映射。');
       }
       this._initialized = true;
       this._existingTableSet = undefined;
+      this.pendingWasmCrash_ACU = null;
+      this._recordHealthyRuntimeSnapshot_ACU(mergedData as TableDataObject_ACU, guard?.expectedScope, guard?.expectedLifecycleEpoch);
       logDebug_ACU('[SqlTableService] SQLite 数据库加载完成');
-      return { loaded: true, source: 'merged' };
+      return { result: { loaded: true, source: 'merged' } };
     } catch (e: any) {
-      const errMsg = e?.message || String(e);
+      const wasmCrash = this._extractWasmCrash_ACU(e, engineForAttempt);
+      const errMsg = wasmCrash ? formatWasmCrashErrorMessage_ACU(wasmCrash.cause, e?.message || String(e)) : (e?.message || String(e));
       this._resetRuntimeForLoad_ACU();
-      logError_ACU(`[SqlTableService] SQLite 快照加载失败: ${errMsg}`);
-      return { loaded: false, source: 'empty', error: `sqlite_hydrate_failed: ${errMsg}` };
+      if (!wasmCrash) {
+        logError_ACU(`[SqlTableService] SQLite 快照加载失败: ${errMsg}`);
+      } else {
+        logError_ACU(`[SqlTableService] SQLite 快照加载触发 wasm 运行时崩溃: ${formatSqliteWasmCrashReasonForLog_ACU(wasmCrash.cause)}`);
+      }
+      return {
+        result: { loaded: false, source: 'empty', error: `sqlite_hydrate_failed: ${errMsg}` },
+        ...(wasmCrash ? { wasmCrash } : {}),
+      };
     }
   }
 
@@ -1635,41 +2122,102 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   async replaceAllData(data: TableDataObject_ACU): Promise<ApplyEditsResult> {
-    // 替换失败不得把本实例数据永久留在共享 canonical 视图里。
-    const previousJsonView = this._readCanonicalView_ACU();
-    let ownJsonView: TableDataObject_ACU | null = null;
-    try {
-      const cloned = JSON.parse(JSON.stringify(data || {})) as TableDataObject_ACU;
-      this._releaseNameMapperIfShared_ACU();
-      this.engine.dispose();
-      this.engine = new SqliteEngine();
-      this.syncBridge = new SyncBridge(this.engine);
-      await this.engine.init();
-      this.syncBridge.loadFromTableData(cloned, { strict: true });
-      this._publishCanonicalView_ACU(cloned);
-      ownJsonView = cloned;
-      if (!this._tryPublishNameMapper_ACU(cloned)) {
-        throw new Error('name_mapper_publish_rejected: 未能发布替换后 runtime 的中英文名映射。');
-      }
-      this._initialized = true;
-      this._existingTableSet = undefined;
-      const modifiedKeys = Object.keys(cloned).filter(key => key.startsWith('sheet_'));
-      logDebug_ACU(`[SqlTableService] 运行时全量替换完成: tables=${modifiedKeys.length}`);
-      return { success: true, modifiedKeys, appliedEdits: modifiedKeys.length };
-    } catch (e: any) {
-      const message = e?.message || String(e);
-      // 替换失败后本实例没有可信 runtime；不得保留旧的 initialized 标志冒充可用。
-      this._initialized = false;
-      this._existingTableSet = undefined;
-      this._revertOwnJsonView_ACU(ownJsonView, previousJsonView);
-      this._releaseNameMapperIfShared_ACU();
-      logError_ACU(`[SqlTableService] 运行时全量替换失败: ${message}`);
-      return { success: false, modifiedKeys: [], appliedEdits: 0, error: message };
+    const expectedScope = this._captureChatScope_ACU();
+    const expectedLifecycleEpoch = this.lifecycleEpoch_ACU;
+    if (this.isolatedRuntime_ACU) {
+      this.lastLoadedDataSnapshot_ACU = {
+        data: data ? JSON.parse(JSON.stringify(data)) as TableDataObject_ACU : null,
+      };
     }
+
+    const attemptReplace = async (): Promise<{
+      result: ApplyEditsResult;
+      wasmCrash?: { cause: unknown; generation: number };
+    }> => {
+      // 替换失败不得把本实例数据永久留在共享 canonical 视图里。
+      const previousJsonView = this._readCanonicalView_ACU();
+      let ownJsonView: TableDataObject_ACU | null = null;
+      const nextEngine = new SqliteEngine();
+      const nextSyncBridge = new SyncBridge(nextEngine);
+      try {
+        const cloned = JSON.parse(JSON.stringify(data || {})) as TableDataObject_ACU;
+        this._releaseNameMapperIfShared_ACU();
+        this.engine.dispose();
+        this.engine = nextEngine;
+        this.syncBridge = nextSyncBridge;
+        await nextEngine.init();
+        this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'replaceAllData:after_init');
+        nextSyncBridge.loadFromTableData(cloned, { strict: true });
+        this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'replaceAllData:before_publish');
+        this._publishCanonicalView_ACU(cloned);
+        ownJsonView = cloned;
+        if (!this._tryPublishNameMapper_ACU(cloned)) {
+          throw new Error('name_mapper_publish_rejected: 未能发布替换后 runtime 的中英文名映射。');
+        }
+        this._initialized = true;
+        this._existingTableSet = undefined;
+        this.pendingWasmCrash_ACU = null;
+        this._recordHealthyRuntimeSnapshot_ACU(cloned, expectedScope, expectedLifecycleEpoch);
+        const modifiedKeys = Object.keys(cloned).filter(key => key.startsWith('sheet_'));
+        logDebug_ACU(`[SqlTableService] 运行时全量替换完成: tables=${modifiedKeys.length}`);
+        return { result: { success: true, modifiedKeys, appliedEdits: modifiedKeys.length } };
+      } catch (e: any) {
+        const wasmCrash = e instanceof SqliteWasmRecoveryAbortedError_ACU
+          ? null
+          : this._extractWasmCrash_ACU(e, nextEngine);
+        const message = wasmCrash ? formatWasmCrashErrorMessage_ACU(wasmCrash.cause, e?.message || String(e)) : (e?.message || String(e));
+        // 替换失败后本实例没有可信 runtime；不得保留旧的 initialized 标志冒充可用。
+        this._initialized = false;
+        this._existingTableSet = undefined;
+        this._revertOwnJsonView_ACU(ownJsonView, previousJsonView);
+        this._releaseNameMapperIfShared_ACU();
+        if (this.engine !== nextEngine) nextEngine.dispose();
+        if (!wasmCrash) {
+          logError_ACU(`[SqlTableService] 运行时全量替换失败: ${message}`);
+        } else {
+          logError_ACU(`[SqlTableService] 运行时全量替换触发 wasm 运行时崩溃: ${formatSqliteWasmCrashReasonForLog_ACU(wasmCrash.cause)}`);
+        }
+        return {
+          result: { success: false, modifiedKeys: [], appliedEdits: 0, error: message },
+          ...(wasmCrash ? { wasmCrash } : {}),
+        };
+      }
+    };
+
+    const first = await attemptReplace();
+    if (!first.wasmCrash) return first.result;
+
+    logWarn_ACU(
+      `[SqlTableService] replaceAllData 遭遇 wasm 运行时崩溃，准备重建并重试一次 (reason=${formatSqliteWasmCrashReasonForLog_ACU(first.wasmCrash.cause)})`,
+    );
+    try {
+      await recoverSharedSqliteRuntimeAfterCrash_ACU(first.wasmCrash.cause, first.wasmCrash.generation);
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'replaceAllData:before_retry', first.wasmCrash.cause);
+    } catch (recoveryError: any) {
+      if (recoveryError instanceof SqliteWasmRecoveryAbortedError_ACU) {
+        logWarn_ACU('[SqlTableService] replaceAllData 重建期间检测到聊天切换，已中止替换。');
+        return { success: false, modifiedKeys: [], appliedEdits: 0, error: recoveryError.message };
+      }
+      logError_ACU(
+        `[SqlTableService] replaceAllData 重建 wasm 运行时失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(recoveryError)})`,
+      );
+      return first.result;
+    }
+
+    const retried = await attemptReplace();
+    if (retried.result.success) {
+      logWarn_ACU('[SqlTableService] replaceAllData 在 wasm 运行时重建后重试成功');
+    } else {
+      logError_ACU(
+        `[SqlTableService] replaceAllData 重建后单次重试仍失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(retried.wasmCrash?.cause ?? retried.result.error)})`,
+      );
+    }
+    return retried.result;
   }
 
   syncSheetRowsFromData_ACU(data: TableDataObject_ACU, sheetKeys: readonly string[]): TableDataObject_ACU {
     this._ensureInitialized();
+    const engineBefore = this.engine;
     const uniqueKeys = [...new Set((sheetKeys || []).filter(key => typeof key === 'string' && key.startsWith('sheet_')))];
     const entries: Array<{ sheetKey: string; sheet: Sheet_ACU }> = [];
     for (const sheetKey of uniqueKeys) {
@@ -1678,16 +2226,32 @@ export class SqlTableService implements ITableStorageProvider {
         entries.push({ sheetKey, sheet });
       }
     }
-    if (entries.length === 0) {
-      return this._exportCurrentDataStrict();
+    try {
+      if (entries.length === 0) {
+        return this._exportCurrentDataStrict();
+      }
+      const before = this.getSqlWriteBase_ACU(this._readCanonicalView_ACU());
+      this.syncBridge.replaceSheetsRowsInPlace(entries);
+      // 只同步这几张表的行。SELECT * 的物理列序、主键排序和数值转换不能覆盖聊天显示基底。
+      const display = { ...this.getSqlWriteBase_ACU(data) };
+      for (const { sheetKey, sheet } of entries) display[sheetKey] = sheet;
+      this._publishCanonicalView_ACU(display);
+      this.onSqlWritePublished_ACU?.(before);
+      this._recordHealthyRuntimeSnapshot_ACU(display);
+      return display;
+    } catch (e: any) {
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+      throw e;
     }
-    this.syncBridge.replaceSheetsRowsInPlace(entries);
-    const exportedData = this._exportCurrentDataStrict();
-    this._publishCanonicalView_ACU(exportedData);
-    return exportedData;
   }
 
   clearRuntimeData(): void {
+    this.lifecycleEpoch_ACU += 1;
+    this.activeWasmRecovery_ACU = null;
+    this.lastLoadedDataSnapshot_ACU = null;
+    this.lastHealthyRuntimeState_ACU = null;
+    this.pendingWasmCrash_ACU = null;
     this.engine.dispose();
     this.engine = new SqliteEngine();
     this.syncBridge = new SyncBridge(this.engine);
@@ -1706,15 +2270,328 @@ export class SqlTableService implements ITableStorageProvider {
       return this._readCanonicalView_ACU();
     }
 
+    const engineBefore = this.engine;
     try {
       const mate = (this._readCanonicalView_ACU()?.mate as Mate_ACU) || { type: 'acu', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: { readableEntryPlacement: { position: '', depth: 0, order: 0 }, wrapperPlacement: { position: '', depth: 0, order: 0 } } };
       const exportedData = this.syncBridge.exportToTableData(mate);
       this._publishCanonicalView_ACU(exportedData);
       return exportedData;
     } catch (e: any) {
-      logError_ACU(`[SqlTableService] getCurrentData 失败: ${e?.message}`);
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) {
+        this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+        logError_ACU(
+          `[SqlTableService] getCurrentData 遭遇 wasm 运行时崩溃，已标记运行时失效 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+        );
+      } else {
+        logError_ACU(`[SqlTableService] getCurrentData 失败: ${e?.message}`);
+      }
       return this._readCanonicalView_ACU();
     }
+  }
+
+  /**
+   * 崩溃后废弃旧运行时、重建共用 sql.js 运行时，并从聊天持久数据（或隔离基线快照）重建本实例。
+   * - 并发调用针对同一崩溃世代与聊天作用域只重建一次；
+   * - 重建任意异步边界检测到聊天切换或实例销毁时立即中止，绝不把旧聊天数据载入新聊天。
+   */
+  async recoverFromWasmCrash_ACU(
+    crashError: unknown,
+    options?: {
+      failedGeneration?: number;
+      expectedChatKey?: string;
+      expectedIsolationKey?: string;
+      expectedLifecycleEpoch?: number;
+      fallbackData?: TableDataObject_ACU | null;
+    },
+  ): Promise<void> {
+    const engineCrash = this.engine.getLastWasmCrashInfo_ACU();
+    const cause = extractSqliteWasmCrashCause_ACU(crashError) ?? engineCrash?.cause ?? crashError;
+    const failedGeneration = options?.failedGeneration
+      ?? engineCrash?.generation
+      ?? this.engine.getRuntimeGeneration_ACU();
+    const expectedScope = this._captureChatScope_ACU(options);
+    const expectedLifecycleEpoch = options?.expectedLifecycleEpoch ?? this.lifecycleEpoch_ACU;
+
+    this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:start', cause);
+
+    // 统一在开始恢复前持久化待恢复态：即便随后 _resetRuntimeForLoad_ACU 替换了旧 engine
+    // 且本次数据载入失败，下一次操作仍能识别待恢复态，直到恢复成功才清空。
+    if (!this.pendingWasmCrash_ACU) {
+      this.pendingWasmCrash_ACU = {
+        cause,
+        generation: failedGeneration,
+        scope: expectedScope,
+        lifecycleEpoch: expectedLifecycleEpoch,
+      };
+    }
+
+    // 若并发操作已完成同代重建且聊天未切换，直接复用结果，不再二次重建。
+    if (
+      this.isReady()
+      && failedGeneration > 0
+      && this.engine.getRuntimeGeneration_ACU() > failedGeneration
+    ) {
+      this.pendingWasmCrash_ACU = null;
+      return;
+    }
+
+    if (
+      this.activeWasmRecovery_ACU
+      && this.activeWasmRecovery_ACU.lifecycleEpoch === expectedLifecycleEpoch
+      && this.activeWasmRecovery_ACU.failedGeneration >= failedGeneration
+      && (
+        (expectedScope === null && this.activeWasmRecovery_ACU.scope === null)
+        || (expectedScope !== null && this.activeWasmRecovery_ACU.scope !== null
+          && isSameSqlTableChatScope_ACU(expectedScope, this.activeWasmRecovery_ACU.scope))
+      )
+    ) {
+      logDebug_ACU(
+        `[SqlTableService] 合并同实例并发 wasm 恢复重建请求 (failedGeneration=${this.activeWasmRecovery_ACU.failedGeneration})`,
+      );
+      await this.activeWasmRecovery_ACU.promise;
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_join', cause);
+      return;
+    }
+
+    const recoveryPromise = (async () => {
+      const rebuiltGeneration = await recoverSharedSqliteRuntimeAfterCrash_ACU(cause, failedGeneration);
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_runtime_rebuild', cause);
+
+      if (this.isolatedRuntime_ACU) {
+        const baselineData = options?.fallbackData !== undefined
+          ? options.fallbackData
+          : (this.lastLoadedDataSnapshot_ACU?.data ?? this._readCanonicalView_ACU());
+        const baselineOptions = this.lastLoadedDataSnapshot_ACU?.options;
+        const hydrated = await this._loadFromDataSingleAttempt_ACU(baselineData, baselineOptions, {
+          expectedScope,
+          expectedLifecycleEpoch,
+        });
+        this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_isolated_hydrate', cause);
+        if (hydrated.result.error || !this.isReady()) {
+          throw new Error(hydrated.result.error || 'wasm 运行时重建后隔离 SQLite 实例未就绪。');
+        }
+        this.pendingWasmCrash_ACU = null;
+        logWarn_ACU(
+          `[SqlTableService] 隔离 SQLite 实例已完成 wasm 崩溃重建 (generation=${rebuiltGeneration})`,
+        );
+        return;
+      }
+
+      // 若共享实例存在尚未写入聊天的运行时改动（如 skipChatSave 写入），
+      // 严禁直接用聊天持久数据覆盖它们：验证通过则用崩溃前受控健康快照完整带回，
+      // 无法可靠验证则抛出 SqliteWasmRecoveryBlockedError_ACU 停止重建并说明原因。
+      const hasUnpersistedRuntimeEdits = expectedScope !== null && hasRuntimeOnlyPendingSheets_ACU({
+        chatKey: expectedScope.chatKey,
+        isolationKey: expectedScope.isolationKey,
+      });
+      if (hasUnpersistedRuntimeEdits) {
+        const verifiedBaseline = this._resolveVerifiedUnpersistedBaseline_ACU(
+          expectedScope,
+          expectedLifecycleEpoch,
+          cause,
+        );
+        const hydrated = await this._loadFromDataSingleAttempt_ACU(
+          verifiedBaseline,
+          { allowTemplateSeedOverlay: false },
+          { expectedScope, expectedLifecycleEpoch },
+        );
+        this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_unpersisted_hydrate', cause);
+        if (hydrated.result.error || !this.isReady()) {
+          throw new SqliteWasmRecoveryBlockedError_ACU(
+            `[SqlTableService] 存在尚未写入聊天的运行时改动，且从崩溃前运行时快照重建失败（${hydrated.result.error || 'runtime_not_ready'}），已停止回退聊天持久数据以防止静默丢失未落盘改动。请稍后重试当前操作；若仍失败，请刷新页面从聊天持久数据重新载入（未写入聊天的临时改动需重新执行）。`,
+            cause,
+          );
+        }
+        this.pendingWasmCrash_ACU = null;
+        logWarn_ACU(
+          `[SqlTableService] 已从崩溃前健康运行时快照完成 wasm 崩溃重建并保留未落盘改动 (generation=${rebuiltGeneration})`,
+        );
+        return;
+      }
+
+      // 无未落盘改动时，共享实例从聊天持久数据回放重建：已写入聊天的批次已在回放快照中，绝不重放。
+      const mergedData = await mergeAllIndependentTables_ACU();
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_chat_replay', cause);
+      const hydrated = await this._loadFromDataSingleAttempt_ACU(
+        mergedData as TableDataObject_ACU | null,
+        mergedData ? { allowTemplateSeedOverlay: false } : undefined,
+        { expectedScope, expectedLifecycleEpoch },
+      );
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, 'recoverFromWasmCrash:after_chat_hydrate', cause);
+      if (hydrated.result.error || !this.isReady()) {
+        throw new Error(hydrated.result.error || 'wasm 运行时重建后聊天持久数据重载未就绪。');
+      }
+      this.pendingWasmCrash_ACU = null;
+      logWarn_ACU(
+        `[SqlTableService] 已从聊天持久数据完成 wasm 崩溃重建 (generation=${rebuiltGeneration}, source=${hydrated.result.source})`,
+      );
+    })();
+
+    this.activeWasmRecovery_ACU = {
+      failedGeneration,
+      lifecycleEpoch: expectedLifecycleEpoch,
+      scope: expectedScope,
+      promise: recoveryPromise,
+    };
+    try {
+      await recoveryPromise;
+    } finally {
+      if (this.activeWasmRecovery_ACU?.promise === recoveryPromise) {
+        this.activeWasmRecovery_ACU = null;
+      }
+    }
+  }
+
+  /**
+   * 异步操作级 wasm 崩溃恢复与单次重试边界：
+   * - 仅当捕获到 wasm 运行时崩溃（含穿透 runBatch 等包装的 cause，或并发同代已触发崩溃恢复）时重建；
+   * - 普通 SQL 错误、约束错误、行列越界（含 RangeError）直接透传，不触发重建；
+   * - 每次操作最多重建并重试一次；仍失败则停止循环并抛出原因；
+   * - 重建期间切换聊天立即中止，绝不把旧聊天数据载入或写入新聊天。
+   */
+  async runWithWasmCrashRecovery_ACU<T>(
+    operationName: string,
+    operation: () => T | Promise<T>,
+    options?: {
+      expectedChatKey?: string;
+      expectedIsolationKey?: string;
+      fallbackData?: TableDataObject_ACU | null;
+    },
+  ): Promise<T> {
+    const expectedScope = this._captureChatScope_ACU(options);
+    const expectedLifecycleEpoch = this.lifecycleEpoch_ACU;
+
+    // 并发操作进入时若同实例同聊天已处于 wasm 崩溃重建在途，直接汇合该次单飞重建后执行操作。
+    if (
+      this.activeWasmRecovery_ACU
+      && this.activeWasmRecovery_ACU.lifecycleEpoch === expectedLifecycleEpoch
+      && (
+        (expectedScope === null && this.activeWasmRecovery_ACU.scope === null)
+        || (expectedScope !== null && this.activeWasmRecovery_ACU.scope !== null
+          && isSameSqlTableChatScope_ACU(expectedScope, this.activeWasmRecovery_ACU.scope))
+      )
+    ) {
+      await this.activeWasmRecovery_ACU.promise;
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, `${operationName}:after_joined_recovery`);
+      return await operation();
+    }
+
+    const engineBefore = this.engine;
+    try {
+      return await operation();
+    } catch (firstError: any) {
+      if (firstError instanceof SqliteWasmRecoveryAbortedError_ACU) throw firstError;
+      const pendingCrash = !this.isReady() ? this._getPendingWasmCrashInfo_ACU() : null;
+      const crash = this._extractWasmCrash_ACU(firstError, engineBefore)
+        ?? (pendingCrash ? { cause: pendingCrash.cause, generation: pendingCrash.generation } : null);
+      if (!crash) {
+        throw firstError;
+      }
+
+      this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+      logWarn_ACU(
+        `[SqlTableService] ${operationName} 遭遇 wasm 运行时崩溃，准备重建并重试一次 (generation=${crash.generation}, reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+      );
+
+      try {
+        await this.recoverFromWasmCrash_ACU(crash.cause, {
+          failedGeneration: crash.generation,
+          expectedChatKey: expectedScope?.chatKey,
+          expectedIsolationKey: expectedScope?.isolationKey,
+          expectedLifecycleEpoch,
+          fallbackData: options?.fallbackData,
+        });
+      } catch (recoveryError: any) {
+        if (recoveryError instanceof SqliteWasmRecoveryAbortedError_ACU) {
+          logWarn_ACU(`[SqlTableService] ${operationName} 在 wasm 重建期间检测到聊天切换，已中止重试。`);
+          throw recoveryError;
+        }
+        if (recoveryError instanceof SqliteWasmRecoveryBlockedError_ACU) {
+          logError_ACU(`[SqlTableService] ${operationName} 因存在未落盘运行时改动且基底不可验证，已阻止重建并停止重试。`);
+          throw recoveryError;
+        }
+        logError_ACU(
+          `[SqlTableService] ${operationName} 的 wasm 崩溃重建失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(recoveryError)})`,
+        );
+        throw firstError;
+      }
+
+      this._assertScopeStillCurrent_ACU(expectedScope, expectedLifecycleEpoch, `${operationName}:before_retry`, crash.cause);
+
+      const retryEngineBefore = this.engine;
+      try {
+        const result = await operation();
+        logWarn_ACU(`[SqlTableService] ${operationName} 在 wasm 运行时重建后单次重试成功`);
+        return result;
+      } catch (retryError: any) {
+        const retryCrash = this._extractWasmCrash_ACU(retryError, retryEngineBefore);
+        if (retryCrash) {
+          this._markInvalidatedAfterWasmCrash_ACU(retryCrash, retryEngineBefore);
+        }
+        logError_ACU(
+          `[SqlTableService] ${operationName} 重建后单次重试仍失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(retryCrash?.cause ?? retryError)})`,
+        );
+        throw retryError;
+      }
+    }
+  }
+
+  /** 带 wasm 崩溃重建与单次重试的 applyEditsWithSystemRowIds 异步入口（位于落盘聊天前，重试安全且不重放已写批次）。 */
+  async applyEditsWithSystemRowIdsRecoverable_ACU(
+    sqlTexts: string[],
+    updateMode?: string,
+    scope?: SqlTableApplyScope_ACU,
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+    validateChanges?: (operations: TableMutationOperationV2_ACU[]) => void,
+    original?: TableDataObject_ACU,
+  ): Promise<ApplyEditsWithRowIdMaterializationResult_ACU> {
+    return this.runWithWasmCrashRecovery_ACU(
+      'applyEditsWithSystemRowIds',
+      () => this.applyEditsWithSystemRowIds(sqlTexts, updateMode, scope, validateChanges, original),
+      recoveryOptions,
+    );
+  }
+
+  /** 带 wasm 崩溃重建与单次重试的 applyEditsBatch 异步入口（含原子导出最新 tableData）。 */
+  async applyEditsBatchRecoverable_ACU(
+    sqlTexts: string[],
+    updateMode?: string,
+    paramsList?: (string | number | null)[][],
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<ApplyEditsResult> {
+    return this.runWithWasmCrashRecovery_ACU(
+      'applyEditsBatch',
+      () => this.applyEditsBatch(sqlTexts, updateMode, paramsList),
+      recoveryOptions,
+    );
+  }
+
+  /** 带 wasm 崩溃重建与单次重试的 executeQuery 异步入口。 */
+  async executeQueryRecoverable_ACU(
+    sql: string,
+    params?: (string | number | null)[],
+    options?: SqlQueryExecutionOptions_ACU,
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<SqlQueryResult> {
+    return this.runWithWasmCrashRecovery_ACU(
+      'executeQuery',
+      () => this.executeQuery(sql, params, options),
+      recoveryOptions,
+    );
+  }
+
+  /** 带 wasm 崩溃重建与单次重试的 executeMutation 异步入口（含原子导出最新 tableData）。 */
+  async executeMutationRecoverable_ACU(
+    sql: string,
+    params?: (string | number | null)[],
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<SqlMutationResult> {
+    return this.runWithWasmCrashRecovery_ACU(
+      'executeMutation',
+      () => this._executeMutationCore_ACU(sql, params),
+      recoveryOptions,
+    );
   }
 
   /**
@@ -1732,47 +2609,30 @@ export class SqlTableService implements ITableStorageProvider {
 
   applyEditsBatch(sqlTexts: string[], _updateMode?: string, paramsList?: (string | number | null)[][]): ApplyEditsResult {
     this._ensureInitialized();
-    this._ensureTablesFromTemplate();
-
-    const userStatements: string[] = [];
-    const userParams: ((string | number | null)[] | undefined)[] = [];
-    (Array.isArray(sqlTexts) ? sqlTexts : []).forEach((sqlText, index) => {
-      const normalizedStatements = normalizeSqlStatementsForRuntimeLog_ACU(sqlText);
-      const runtimeStatements = rebindSqlMutationIdentifiers_ACU(
-        normalizedStatements,
-        (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
-      );
-      runtimeStatements.forEach(statement => {
-        userStatements.push(statement);
-        userParams.push(runtimeStatements.length === 1 ? paramsList?.[index] : undefined);
-      });
-    });
-    if (userStatements.length === 0) {
-      return { success: true, modifiedKeys: [], appliedEdits: 0 };
-    }
-
-    // [阶段 E] 不再在 AI 写路径前置 reseed：seed 数据已在 loadFromData →
-    // _buildInitialRuntimeTableData_ACU 建表时物化；此处再补种会与 AI INSERT 双写 UNIQUE 业务键。
-    const statements = userStatements;
-    const statementParams = userParams;
-
+    const engineBefore = this.engine;
     try {
-      const result = this.engine.runBatch(statements, statementParams);
-      this._syncToJson();
-
-      const modifiedTables = extractTableNamesFromStatements(statements);
-      const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
-
-      logDebug_ACU(`[SqlTableService] SQL 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
-
-      return {
-        success: true,
-        modifiedKeys,
-        appliedEdits: userStatements.length,
-      };
+      const userStatements: string[] = [];
+      const userParams: ((string | number | null)[] | undefined)[] = [];
+      (Array.isArray(sqlTexts) ? sqlTexts : []).forEach((sqlText, index) => {
+        const runtimeStatements = normalizeSqlStatementsForRuntimeLog_ACU(sqlText);
+        runtimeStatements.forEach(statement => {
+          userStatements.push(statement);
+          userParams.push(runtimeStatements.length === 1 ? paramsList?.[index] : undefined);
+        });
+      });
+      const changes = this.runExternalSql_ACU(userStatements, userParams);
+      return { success: true, appliedEdits: userStatements.length, ...changes };
     } catch (e: any) {
-      const errMsg = e?.message || String(e);
-      logError_ACU(`[SqlTableService] SQL 批量执行失败: ${errMsg}`);
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) {
+        this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+        logError_ACU(
+          `[SqlTableService] SQL 批量执行触发 wasm 运行时崩溃 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+        );
+      } else {
+        const errMsg = e?.message || String(e);
+        logError_ACU(`[SqlTableService] SQL 批量执行失败: ${errMsg}`);
+      }
       throw e;
     }
   }
@@ -1781,78 +2641,86 @@ export class SqlTableService implements ITableStorageProvider {
     sqlTexts: string[],
     _updateMode?: string,
     scope?: SqlTableApplyScope_ACU,
+    validateChanges?: (operations: TableMutationOperationV2_ACU[]) => void,
+    original?: TableDataObject_ACU,
   ): ApplyEditsWithRowIdMaterializationResult_ACU {
     this._ensureInitialized();
-    this._ensureTablesFromTemplate(scope);
+    const engineBefore = this.engine;
+    try {
+      this._ensureTablesFromTemplate(scope);
 
-    const normalizedGroups = (Array.isArray(sqlTexts) ? sqlTexts : []).map(sqlText => {
-      const normalizedStatements = normalizeSqlStatementsForRuntimeLog_ACU(sqlText);
-      return rebindSqlMutationIdentifiers_ACU(
-        normalizedStatements,
-        (scope?.runtimeData || this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
-        scope?.templateData,
-        { requireKnownTables: Boolean(scope?.templateData), requireKnownInsertColumns: true },
-      );
-    });
-    const userStatements = normalizedGroups.flat();
-    if (userStatements.length === 0) {
-      return {
-        success: true,
-        modifiedKeys: [],
-        appliedEdits: 0,
-        materializedSqlTexts: normalizedGroups.map(() => ''),
-        tableData: this._exportCurrentDataStrict(),
+      const normalizedGroups = (Array.isArray(sqlTexts) ? sqlTexts : []).map(sqlText => {
+        const normalizedStatements = normalizeSqlStatementsForRuntimeLog_ACU(sqlText);
+        return rebindSqlMutationIdentifiers_ACU(
+          normalizedStatements,
+          (scope?.runtimeData || this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
+          scope?.templateData,
+          { requireKnownTables: Boolean(scope?.templateData), requireKnownInsertColumns: true },
+        );
+      });
+      const userStatements = normalizedGroups.flat();
+      if (userStatements.length === 0) {
+        return {
+          success: true,
+          modifiedKeys: [],
+          appliedEdits: 0,
+          operations: [],
+          materializedSqlTexts: normalizedGroups.map(() => ''),
+          tableData: this._exportCurrentDataStrict(),
+        };
+      }
+
+      // [阶段 E] AI 写路径不再 reseed（seed 已在 loadFromData 建表时物化）。
+      // 预留 Map 用于防止早批次 AI INSERT 与较晚楼层已有行（如手动新增行）分配到相同 row_id。
+      const runtimeData = exportSqlWriteSnapshot_ACU(this);
+      const reseedPlan: { inserts: string[]; rowIdsByTable: Map<string, Set<string>> } = {
+        inserts: [],
+        rowIdsByTable: buildAdditionalRowIdReservationsFromSqlScope_ACU(scope, runtimeData),
       };
-    }
+      let materializedStatements: string[];
+      try {
+        materializedStatements = materializeSystemRowIdsForSqlInserts_ACU(
+          userStatements,
+          runtimeData,
+          reseedPlan.rowIdsByTable,
+          // INSERT…SELECT/WITH 先执行后物化：SELECT 在当前 live 引擎（本批 mutation
+          // 执行前的快照）上预执行，物化文本即回放事实来源。
+          { selectQueryRunner: (sql: string) => this.engine.query(sql) },
+        );
+      } catch (error: any) {
+        throw new SqlRowIdMaterializationError_ACU(error?.message || String(error), error);
+      }
 
-    // [阶段 E] AI 写路径不再 reseed（seed 已在 loadFromData 建表时物化）。
-    // 保留空 row_id 预留 Map：materializeSystemRowIdsForSqlInserts_ACU 仍会从
-    // runtimeData 自身构建预留，此处无新增预留。
-    const reseedPlan: { inserts: string[]; rowIdsByTable: Map<string, Set<string>> } = { inserts: [], rowIdsByTable: new Map<string, Set<string>>() };
-    const runtimeData = this._exportCurrentDataStrict();
-    let materializedStatements: string[];
-    try {
-      materializedStatements = materializeSystemRowIdsForSqlInserts_ACU(
-        userStatements,
-        runtimeData,
-        reseedPlan.rowIdsByTable,
-        // INSERT…SELECT/WITH 先执行后物化：SELECT 在当前 live 引擎（本批 mutation
-        // 执行前的快照）上预执行，物化文本即回放事实来源。
-        { selectQueryRunner: (sql: string) => this.engine.query(sql) },
+      const materializedSqlTexts: string[] = [];
+      let cursor = 0;
+      for (const group of normalizedGroups) {
+        // 空串 = INSERT SELECT 结果为空被物化成无操作，不进日志文本。
+        materializedSqlTexts.push(materializedStatements.slice(cursor, cursor + group.length).filter(Boolean).join(';\n'));
+        cursor += group.length;
+      }
+
+      const statements = [...reseedPlan.inserts, ...materializedStatements.filter(Boolean)];
+      const { tableData, operations, modifiedKeys } = this.runSqlWrite_ACU(
+        statements, 'system', undefined, runtimeData, validateChanges, original,
       );
-    } catch (error: any) {
-      throw new SqlRowIdMaterializationError_ACU(error?.message || String(error));
-    }
-
-    const materializedSqlTexts: string[] = [];
-    let cursor = 0;
-    for (const group of normalizedGroups) {
-      // 空串 = INSERT SELECT 结果为空被物化成无操作，不进日志文本。
-      materializedSqlTexts.push(materializedStatements.slice(cursor, cursor + group.length).filter(Boolean).join(';\n'));
-      cursor += group.length;
-    }
-
-    const statements = [...reseedPlan.inserts, ...materializedStatements.filter(Boolean)];
-    try {
-      const result = this.engine.runBatchWithFinalize(
-        statements,
-        statements.map((): undefined => undefined),
-        () => this._exportCurrentDataStrict(),
-      );
-      const tableData = result.finalizeResult!;
-      this._publishCanonicalView_ACU(tableData);
-      const modifiedTables = extractTableNamesFromStatements(statements);
-      const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
-      logDebug_ACU(`[SqlTableService] 系统 row_id 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
       return {
         success: true,
         modifiedKeys,
+        operations,
         appliedEdits: materializedStatements.length,
         materializedSqlTexts,
         tableData,
       };
     } catch (e: any) {
-      logError_ACU(`[SqlTableService] 系统 row_id 批量执行失败: ${e?.message || String(e)}`);
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) {
+        this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+        logError_ACU(
+          `[SqlTableService] 系统 row_id 批量执行触发 wasm 运行时崩溃 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+        );
+      } else {
+        logError_ACU(`[SqlTableService] 系统 row_id 批量执行失败: ${e?.message || String(e)}`);
+      }
       throw e;
     }
   }
@@ -1870,12 +2738,19 @@ export class SqlTableService implements ITableStorageProvider {
     options?: SqlQueryExecutionOptions_ACU,
   ): SqlQueryResult {
     this._ensureInitialized();
-    const result = this.engine.query(sql, params, options);
-    return {
-      columns: result.columns,
-      values: result.values,
-      rowCount: result.values.length,
-    };
+    const engineBefore = this.engine;
+    try {
+      const result = this.engine.query(sql, params, options);
+      return {
+        columns: result.columns,
+        values: result.values,
+        rowCount: result.values.length,
+      };
+    } catch (e: any) {
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+      throw e;
+    }
   }
 
   /**
@@ -1883,22 +2758,30 @@ export class SqlTableService implements ITableStorageProvider {
    * 执行后自动同步到 JSON 视图
    */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResult {
+    const { changes, errors } = this._executeMutationCore_ACU(sql, params);
+    return { changes, errors };
+  }
+
+  private _executeMutationCore_ACU(sql: string, params?: (string | number | null)[]): SqlMutationResult {
     this._ensureInitialized();
-    this._ensureTablesFromTemplate();
+    const engineBefore = this.engine;
     try {
-      // 对 SQL 做规范化：结构字符兼容化 + 受约束字段值规范化
-      const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
-      const runtimeSql = rebindSqlMutationIdentifiers_ACU(
-        [normalizedSql],
-        (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
-      )[0];
-      const result = this.engine.run(runtimeSql, params);
-      this._syncToJson();
-      return { changes: result.changes, errors: [] };
+      const statements = normalizeSqlStatementsForRuntimeLog_ACU(sql);
+      if (params?.length && statements.length !== 1) throw new Error('参数化 SQL 仅支持单条语句。');
+      const { totalChanges, tableData, operations } = this.runExternalSql_ACU(statements, [params]);
+      return { changes: totalChanges, errors: [], tableData, operations };
     } catch (e: any) {
-      // 同步 JSON 视图避免 SQLite/JSON 状态分裂
-      this._syncToJson();
-      return { changes: 0, errors: [e?.message || String(e)] };
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) {
+        this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+        logError_ACU(
+          `[SqlTableService] executeMutation 触发 wasm 运行时崩溃 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+        );
+        throw e;
+      }
+      return {
+        changes: 0, errors: [e?.message || String(e)],
+      };
     }
   }
 
@@ -1906,6 +2789,11 @@ export class SqlTableService implements ITableStorageProvider {
    * 销毁数据库实例，释放内存
    */
   dispose(): void {
+    this.lifecycleEpoch_ACU += 1;
+    this.activeWasmRecovery_ACU = null;
+    this.lastLoadedDataSnapshot_ACU = null;
+    this.lastHealthyRuntimeState_ACU = null;
+    this.pendingWasmCrash_ACU = null;
     this.engine.dispose();
     // 本实例可能已被更新的 runtime 置换。只释放自己发布的映射，
     // 否则会把新 runtime 刚发布的 schema 映射清成 unbound。
@@ -2055,6 +2943,101 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
 
+  getSqlDisplayData_ACU(): TableDataObject_ACU | null {
+    return this.getSqlWriteBase_ACU(this._readCanonicalView_ACU());
+  }
+
+  private getSqlWriteBase_ACU<T extends TableDataObject_ACU | null>(original: T): TableDataObject_ACU | T {
+    // getCurrentData 会把排序、数值格式已归一的物理视图发布到 canonical，不能用它覆盖聊天行序。
+    const record = this.lastHealthyRuntimeState_ACU;
+    return record?.scope && record.lifecycleEpoch === this.lifecycleEpoch_ACU
+      && isSameSqlTableChatScope_ACU(record.scope, captureCurrentSqlTableChatScope_ACU())
+      ? record.snapshot : original;
+  }
+
+  private runExternalSql_ACU(statements: string[], params: ((string | number | null)[] | undefined)[]) {
+    const ddl = inspectExternalSql_ACU(statements);
+    // 显式结构语句以真实库为准，不允许模板在事务外预先创建同名表。
+    if (!ddl) this._ensureTablesFromTemplate(undefined, statements);
+    return this.runSqlWrite_ACU(statements, 'manual_crud', params, undefined, undefined, undefined, ddl);
+  }
+
+  /** 每次重试都在当前引擎重新取前像，差分和校验成功后才允许 COMMIT。 */
+  private runSqlWrite_ACU(
+    statements: string[],
+    reason: 'manual_crud' | 'system',
+    params?: ((string | number | null)[] | undefined)[],
+    before = exportSqlWriteSnapshot_ACU(this),
+    validate?: (operations: TableMutationOperationV2_ACU[]) => void,
+    original = this._readCanonicalView_ACU(),
+    ddl?: ReturnType<typeof inspectExternalSql_ACU>,
+  ) {
+    const base = this.getSqlWriteBase_ACU(original);
+    const engine = this.engine;
+    const previousBridge = this.syncBridge;
+    let schemas: Map<string, string | null> | undefined;
+    const prepare = (batch: string[]) => {
+      const data = { ...before, ...base };
+      if (ddl) schemas = new Map(engine.getTableNames().map(name => [name, engine.getTableDDL(name)]));
+      const bound = ddl && schemas ? bindExternalDdl_ACU(batch, data, ddl, schemas) : batch;
+      return rebindSqlMutationIdentifiers_ACU(bound, data);
+    };
+    const finalize = () => {
+      const created = new Map<string, string>();
+      if (schemas) {
+        // SQLite 会连带改写外键等关联 DDL；比较真实定义，未改变的表保留作者原文。
+        const keys = new Map([...resolvePhysicalTableNames_ACU(before)].map(([key, name]) => [name, key]));
+        for (const name of engine.getTableNames()) {
+          const ddl = engine.getTableDDL(name);
+          if (ddl === schemas.get(name)) continue;
+          for (const column of engine.getTableInfo(name)) assertRebuildableColumn_ACU(column.name);
+          const existing = keys.get(name);
+          const key = existing || `sheet_${name}`;
+          if (!existing) created.set(name, key);
+          const sheet = before[key] as Sheet_ACU | undefined;
+          engine.run(
+            'INSERT OR REPLACE INTO _acu_sheet_meta (sheet_key,uid,name,order_no,source_data_json,update_config_json,export_config_json,physical_table_name) VALUES (?,?,?,?,?,?,?,?)',
+            [key, sheet?.uid || key, sheet?.name || name, sheet?.orderNo ?? keys.size, JSON.stringify({ ...sheet?.sourceData, ddl }),
+              JSON.stringify(sheet?.updateConfig || {}), JSON.stringify(sheet?.exportConfig || {}), name],
+          );
+          keys.set(name, key);
+        }
+      }
+      const changed = buildSqlRowChanges_ACU(base, before, this._exportCurrentDataStrict(), reason);
+      for (const [name, key] of created) {
+        if (!changed.tableData[key]) throw new Error(`新表「${name}」未进入快照，无法保存。`);
+      }
+      validate?.(changed.operations);
+      if (schemas && changed.operations.length) {
+        // 同步事务内完成严格 hydrate 和映射发布。原库保留到 COMMIT 成功，失败只销毁候选库。
+        this.engine = engine.createSibling();
+        this.syncBridge = new SyncBridge(this.engine);
+        this.syncBridge.loadFromTableData(changed.tableData, { strict: true });
+        this._validateRuntimeSchema_ACU(changed.tableData);
+        if (!this._tryPublishNameMapper_ACU(changed.tableData)) throw new Error('SQLite 表结构映射发布失败。');
+      }
+      return changed;
+    };
+    let result;
+    try {
+      result = engine.runBatchWithFinalize(statements, params, finalize, reason === 'manual_crud' ? prepare : undefined);
+    } catch (error) {
+      if (this.engine !== engine) {
+        this.engine.dispose();
+        this.engine = engine;
+        this.syncBridge = previousBridge;
+        this._tryPublishNameMapper_ACU(base);
+      }
+      throw error;
+    }
+    if (this.engine !== engine) engine.dispose();
+    const changes = result.finalizeResult!;
+    this._publishCanonicalView_ACU(changes.tableData);
+    this.onSqlWritePublished_ACU?.(base);
+    this._recordHealthyRuntimeSnapshot_ACU(changes.tableData);
+    return { ...changes, totalChanges: result.totalChanges };
+  }
+
   /** 显式快照消费者必须区分导出失败与合法空表，不能消费 getCurrentData 的回退值。 */
   getCurrentDataStrict_ACU(): TableDataObject_ACU {
     this._ensureInitialized();
@@ -2062,11 +3045,14 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   private _exportCurrentDataStrict(): TableDataObject_ACU {
+    const engineBefore = this.engine;
     try {
       const mate = (this._readCanonicalView_ACU()?.mate as Mate_ACU) || DEFAULT_MATE_ACU;
       return this.syncBridge.exportToTableData(mate, { strict: true });
     } catch (error: any) {
-      throw new SqlRuntimeSnapshotError_ACU(error?.message || String(error));
+      const crash = this._extractWasmCrash_ACU(error, engineBefore);
+      if (crash) this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+      throw new SqlRuntimeSnapshotError_ACU(error?.message || String(error), crash?.cause ?? error);
     }
   }
 
@@ -2146,29 +3132,28 @@ export class SqlTableService implements ITableStorageProvider {
    * 并据此确认「共享视图是否由本次调用写入」。不能改为读取全局值反推所有权：
    * 等待期间其他实例可能已经发布了自己的视图。
    */
-  private _syncToJson(): TableDataObject_ACU | null {
+  private _syncToJson(options?: { rethrowWasmCrash?: boolean }): TableDataObject_ACU | null {
+    const engineBefore = this.engine;
     try {
       const mate = (this._readCanonicalView_ACU()?.mate as Mate_ACU) || { type: 'acu', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: { readableEntryPlacement: { position: '', depth: 0, order: 0 }, wrapperPlacement: { position: '', depth: 0, order: 0 } } };
       const exportedData = this.syncBridge.exportToTableData(mate);
       this._publishCanonicalView_ACU(exportedData);
       return exportedData;
     } catch (e: any) {
+      const crash = this._extractWasmCrash_ACU(e, engineBefore);
+      if (crash) {
+        this._markInvalidatedAfterWasmCrash_ACU(crash, engineBefore);
+        logError_ACU(
+          `[SqlTableService] syncToJson 触发 wasm 运行时崩溃 (reason=${formatSqliteWasmCrashReasonForLog_ACU(crash.cause)})`,
+        );
+        if (options?.rethrowWasmCrash === true) {
+          throw e;
+        }
+        return null;
+      }
       logError_ACU(`[SqlTableService] syncToJson 失败: ${e?.message}`);
       return null;
     }
-  }
-
-  /** 将 SQL 表名映射为 sheetKey */
-  private _tableNamesToSheetKeys(tableNames: string[]): string[] {
-    const view = this._readCanonicalView_ACU();
-    if (!view) return [];
-    const keys: string[] = [];
-    for (const key of Object.keys(view)) {
-      if (!key.startsWith('sheet_')) continue;
-      const runtimeTableName = getPhysicalTableNameForSheet_ACU(view, key);
-      if (tableNames.includes(runtimeTableName)) keys.push(key);
-    }
-    return keys;
   }
 
   /** 确保引擎已初始化 */
@@ -2200,7 +3185,7 @@ export class SqlTableService implements ITableStorageProvider {
    * 1. currentJsonTableData_ACU 中的 sourceData.ddl（可能来自指导表，包含用户在可视化编辑器中的修改）
    * 2. 当前聊天模板中的 sourceData.ddl（fallback）
    */
-  private _ensureTablesFromTemplate(scope?: SqlTableApplyScope_ACU): void {
+  private _ensureTablesFromTemplate(scope?: SqlTableApplyScope_ACU, external?: string[]): void {
     const isolatedSnapshot = this.isolatedRuntime_ACU ? this._readCanonicalView_ACU() : null;
     if (this.isolatedRuntime_ACU && (
       Boolean(scope?.templateData) !== Boolean(scope?.templateDataWithRows)
@@ -2231,6 +3216,10 @@ export class SqlTableService implements ITableStorageProvider {
         return isSqlActiveTemplateSheet_ACU(sheet);
     });
     const missingSheets: Record<string, any> = {};
+    // 外部 SQL 仅按需补建本批引用的模板表，不能因写入旁表复活已 DROP 的模板表。
+    const requested = external && existingTables.size
+      ? new Set(mapSqlTableNamesToSheetKeys_ACU(templateData, extractTableNamesFromStatements(external)))
+      : null;
 
     for (const key of sheetKeys) {
       // 当前聊天模板是建表结构权威；currentJsonTableData_ACU 可能是旧运行时快照，不能让旧 DDL/CHECK 覆盖模板。
@@ -2238,7 +3227,7 @@ export class SqlTableService implements ITableStorageProvider {
       const sheet = (templateData[key] as any) || liveSheet;
       if (!sheet) continue;
       const runtimeTableName = getPhysicalTableNameForSheet_ACU(templateData, key);
-      if (!existingTables.has(runtimeTableName)) {
+      if (!existingTables.has(runtimeTableName) && (!requested || requested.has(key))) {
         missingSheets[key] = sheet;
       }
     }
@@ -2427,32 +3416,85 @@ function enforceTableLocksAfterSqlApply_ACU(
   return { workingData, statements: allStatements, reverted: allReverted };
 }
 
+async function runSnapshotSqliteWithWasmRecovery_ACU(
+  operationName: string,
+  attempt: (engine: SqliteEngine, syncBridge: SyncBridge) => Promise<SnapshotSqlApplyResult_ACU>,
+): Promise<SnapshotSqlApplyResult_ACU> {
+  const executeOnce = async (): Promise<{
+    result?: SnapshotSqlApplyResult_ACU;
+    error?: unknown;
+    wasmCrash?: { cause: unknown; generation: number };
+  }> => {
+    const engine = new SqliteEngine();
+    const syncBridge = new SyncBridge(engine);
+    try {
+      const result = await attempt(engine, syncBridge);
+      return { result };
+    } catch (e: any) {
+      const wasmCrash = extractErrorOrEngineWasmCrash_ACU(e, engine);
+      if (wasmCrash && engine.isReady) {
+        invalidateSharedSqliteRuntime_ACU(wasmCrash.cause);
+      }
+      return { error: e, ...(wasmCrash ? { wasmCrash } : {}) };
+    } finally {
+      engine.dispose();
+    }
+  };
+
+  const first = await executeOnce();
+  if (first.result) return first.result;
+
+  if (!first.wasmCrash) {
+    const errMsg = (first.error as any)?.message || String(first.error);
+    logError_ACU(`[SqlTableService] ${operationName}失败: ${errMsg}`);
+    return { success: false, modifiedKeys: [], appliedEdits: 0, changes: 0, error: errMsg };
+  }
+
+  logWarn_ACU(
+    `[SqlTableService] ${operationName}遭遇 wasm 运行时崩溃，准备重建共用运行时并重试一次 (generation=${first.wasmCrash.generation}, reason=${formatSqliteWasmCrashReasonForLog_ACU(first.wasmCrash.cause)})`,
+  );
+  try {
+    await recoverSharedSqliteRuntimeAfterCrash_ACU(first.wasmCrash.cause, first.wasmCrash.generation);
+  } catch (recoveryError: any) {
+    const errMsg = formatWasmCrashErrorMessage_ACU(first.wasmCrash.cause, (first.error as any)?.message || String(first.error));
+    logError_ACU(
+      `[SqlTableService] ${operationName}重建 wasm 运行时失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(recoveryError)})`,
+    );
+    return { success: false, modifiedKeys: [], appliedEdits: 0, changes: 0, error: errMsg };
+  }
+
+  const retried = await executeOnce();
+  if (retried.result) {
+    logWarn_ACU(`[SqlTableService] ${operationName}在 wasm 运行时重建后单次重试成功`);
+    return retried.result;
+  }
+
+  const retryReason = retried.wasmCrash?.cause ?? retried.error;
+  const errMsg = formatWasmCrashErrorMessage_ACU(retryReason, (retried.error as any)?.message || String(retried.error));
+  logError_ACU(
+    `[SqlTableService] ${operationName}重建后单次重试仍失败，已停止重试 (reason=${formatSqliteWasmCrashReasonForLog_ACU(retryReason)})`,
+  );
+  return { success: false, modifiedKeys: [], appliedEdits: 0, changes: 0, error: errMsg };
+}
+
 export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
   sql: string,
   params: (string | number | null)[] | undefined,
   tableData: TableDataObject_ACU,
   operationOptions: SnapshotSqlOperationOptions_ACU = {},
 ): Promise<SnapshotSqlApplyResult_ACU> {
-  const engine = new SqliteEngine();
-  const syncBridge = new SyncBridge(engine);
-  try {
-    const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
+  return runSnapshotSqliteWithWasmRecovery_ACU('参数化快照 SQL 执行', async (engine, syncBridge) => {
+    const statements = normalizeSqlStatementsForRuntimeLog_ACU(sql);
+    if (statements.length !== 1) throw new Error('参数化 SQL 仅支持单条语句。');
     const snapshotCopy = JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU;
-    const runtimeSql = rebindSqlMutationIdentifiers_ACU([normalizedSql], snapshotCopy)[0];
+    const runtimeSql = rebindSqlMutationIdentifiers_ACU(statements, snapshotCopy)[0];
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true });
+    const before = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const result = engine.run(runtimeSql, params);
     const workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
-    const modifiedTableNames = extractTableNamesFromStatements([runtimeSql]);
-    const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(workingData, modifiedTableNames);
-    const normalizedParams = Array.isArray(params) && params.length > 0 ? params.map(value => value ?? null) : undefined;
-    const operationBuild = buildSqlSheetBatchOperations_ACU([runtimeSql], workingData, {
-      params: normalizedParams ? [normalizedParams] : undefined,
-      fallbackTargetSheetKeys: operationOptions.targetSheetKeys,
-      allowSingleTargetFallback: operationOptions.allowSingleTargetFallback === true,
-      keepLegacyForUnclassified: true,
-      reason: 'system',
-    });
+    const changes = buildSqlRowChanges_ACU(tableData, before, workingData);
+    const { modifiedKeys } = changes;
 
     logDebug_ACU(`[SqlTableService] 参数化快照 SQL 执行成功: changes=${result.changes}, modifiedKeys=${modifiedKeys.join(',')}`);
     return {
@@ -2460,16 +3502,10 @@ export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
       modifiedKeys,
       appliedEdits: 1,
       changes: result.changes,
-      workingData,
-      operations: operationBuild.operations,
+      workingData: changes.tableData,
+      operations: changes.operations,
     };
-  } catch (e: any) {
-    const errMsg = e?.message || String(e);
-    logError_ACU(`[SqlTableService] 参数化快照 SQL 执行失败: ${errMsg}`);
-    return { success: false, modifiedKeys: [], appliedEdits: 0, changes: 0, error: errMsg };
-  } finally {
-    engine.dispose();
-  }
+  });
 }
 
 export async function applySqlEditsToTableDataSnapshot_ACU(
@@ -2478,23 +3514,23 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
   _updateMode?: string,
   operationOptions: SnapshotSqlOperationOptions_ACU = {},
 ): Promise<SnapshotSqlApplyResult_ACU> {
-  const engine = new SqliteEngine();
-  const syncBridge = new SyncBridge(engine);
-  try {
-    const cleaned = sqlStatements.replace(/<!--|-->/g, '').trim();
-    if (!cleaned) {
-      return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
-    }
+  const rawStatements = normalizeSqlStatementsForRuntimeLog_ACU(sqlStatements).filter(statement => {
+    if (_updateMode !== 'new_columns') return true;
+    const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
+    if (!isSqlMutationKeyword_ACU(tokens[getSqlMutationActionIndex_ACU(tokens)], 'UPDATE')) return false;
+    // 未知表不能拖垮同一回复里的有效更新，也不能通过单表兜底映射到目标表。
+    const [key] = mapSqlTableNamesToSheetKeys_ACU(tableData, extractTableNamesFromStatements([statement]));
+    return !!key && (!operationOptions.targetSheetKeys || operationOptions.targetSheetKeys.includes(key));
+  });
+  if (rawStatements.length === 0) {
+    return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
+  }
 
-    const rawStatements = splitSqlStatements(cleaned);
-    if (rawStatements.length === 0) {
-      return { success: true, modifiedKeys: [], appliedEdits: 0, workingData: JSON.parse(JSON.stringify(tableData || {})) };
-    }
-
+  return runSnapshotSqliteWithWasmRecovery_ACU('快照 SQL 执行', async (engine, syncBridge) => {
     const snapshotCopy = JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU;
     const requireKnownTables = operationOptions.requireSheetScopedOperations === true;
     const reboundStatements = rebindSqlMutationIdentifiers_ACU(
-      rawStatements.map(stmt => normalizeStatementValues(normalizeSqlStructure(stmt))),
+      rawStatements,
       snapshotCopy,
       undefined,
       { requireKnownTables, requireKnownInsertColumns: true },
@@ -2502,98 +3538,99 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     // 先 hydrate 再物化：INSERT…SELECT/WITH 的 SELECT 预执行需要一个已载入快照的引擎。
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true });
+    const before = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy, undefined, {
       selectQueryRunner: (sql: string) => engine.query(sql),
     }).filter(Boolean);
-    engine.runBatch(statements);
+    const { totalChanges } = engine.runBatch(statements);
 
     const interimData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const modifiedTableNames = extractTableNamesFromStatements(statements);
-    const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(interimData, modifiedTableNames);
+    const lockTargets = mapSqlTableNamesToSheetKeys_ACU(interimData, modifiedTableNames);
     // 锁定差异回滚：前像用调用方传入的 tableData（snapshotCopy 在 rebind/物化中可能
-    // 被写入 row_id 预留），补偿语句必须与原始语句一起持久化以保证冷回放一致。
+    // 被写入 row_id 预留），在补偿后再比对最终结果。
     const lockEnforcement = enforceTableLocksAfterSqlApply_ACU(
       engine,
       syncBridge,
       JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU,
       interimData,
-      modifiedKeys,
+      lockTargets,
     );
-    const workingData = lockEnforcement.workingData;
-    const persistedStatements = lockEnforcement.statements.length > 0
-      ? [...statements, ...lockEnforcement.statements]
-      : statements;
-    const operationBuild = buildSqlSheetBatchOperations_ACU(persistedStatements, workingData, {
-      fallbackTargetSheetKeys: operationOptions.targetSheetKeys,
-      allowSingleTargetFallback: operationOptions.allowSingleTargetFallback === true,
-      keepLegacyForUnclassified: true,
-      reason: 'system',
-    });
-
+    const changes = buildSqlRowChanges_ACU(tableData, before, lockEnforcement.workingData);
+    const { modifiedKeys } = changes;
 
     logDebug_ACU(`[SqlTableService] 快照 SQL 执行成功: ${statements.length} 条语句, modifiedKeys=${modifiedKeys.join(',')}${lockEnforcement.reverted.length > 0 ? `, 锁定回滚 ${lockEnforcement.reverted.length} 处` : ''}`);
     return {
       success: true,
       modifiedKeys,
-      appliedEdits: statements.length,
-      workingData,
-      operations: operationBuild.operations,
+      appliedEdits: _updateMode === 'new_columns' ? totalChanges : statements.length,
+      workingData: changes.tableData,
+      operations: changes.operations,
       ...(lockEnforcement.reverted.length > 0 ? { revertedByLocks: lockEnforcement.reverted } : {}),
     };
-  } catch (e: any) {
-    const errMsg = e?.message || String(e);
-    logError_ACU(`[SqlTableService] 快照 SQL 执行失败: ${errMsg}`);
-    return { success: false, modifiedKeys: [], appliedEdits: 0, error: errMsg };
-  } finally {
-    engine.dispose();
-  }
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════
 // 工具函数
 // ═══════════════════════════════════════════════════════════════
 
-/**
- * 按分号拆分 SQL 语句（跳过字符串内的分号）
- */
+/** 仅识别整段外层包装，不对字面量中的 HTML 标记做替换。 */
+export function unwrapSqlText_ACU(sql: string): string {
+  sql = String(sql || '').trim();
+  const unwrap = (text: string) => text.startsWith('<!--') && text.endsWith('-->') ? text.slice(4, -3).trim() : text;
+  sql = unwrap(sql);
+  const fence = sql.match(/^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n```$/);
+  return fence ? unwrap(fence[1].trim()) : sql;
+}
+
 export function splitSqlStatements(sql: string): string[] {
+  sql = unwrapSqlText_ACU(sql);
   const statements: string[] = [];
   let current = '';
-  let inString = false;
-  let stringChar = '';
-
-  for (let i = 0; i < sql.length; i++) {
-    const char = sql[i];
-
-    if (inString) {
-      current += char;
-      // 检查字符串结束（处理转义的引号 ''）
-      if (char === stringChar) {
-        if (i + 1 < sql.length && sql[i + 1] === stringChar) {
-          // 转义的引号，跳过
-          current += sql[i + 1];
-          i++;
-        } else {
-          inString = false;
-        }
+  let hasSql = false;
+  const finish = () => {
+    if (hasSql) statements.push(current.trim());
+    current = '';
+    hasSql = false;
+  };
+  // 只规范化未受引号/注释保护的结构字符。保留 DDL 行尾注释里的显示列名。
+  const structural = (ch: string) => ch && ch.charCodeAt(0) >= 128 ? normalizeSqlStructure(ch) : ch;
+  for (let i = 0; i < sql.length;) {
+    const char = structural(sql[i]);
+    const start = i++;
+    if (char === '-' && structural(sql[i]) === '-') {
+      const body = ++i;
+      while (i < sql.length && sql[i] !== '\n') i++;
+      current += '--' + sql.slice(body, i);
+    } else if (char === '/' && structural(sql[i]) === '*') {
+      const body = ++i;
+      // SQLite 不会归一化注释正文。ASCII 起始符只能由字面 */ 关闭。
+      const ascii = sql.startsWith('/*', start);
+      while (i < sql.length && !sql.startsWith('*/', i)) {
+        if (!ascii && structural(sql[i]) === '*' && structural(sql[i + 1]) === '/') break;
+        i++;
       }
-    } else if (char === "'" || char === '"') {
-      inString = true;
-      stringChar = char;
-      current += char;
+      if (i === sql.length) throw new Error('SQL 块注释未闭合。');
+      current += '/*' + sql.slice(body, i) + '*/';
+      i += 2;
+    } else if (char === "'" || char === '"' || char === '`' || char === '[') {
+      const close = char === '[' ? ']' : char;
+      while (i < sql.length) {
+        if (sql[i++] !== close) continue;
+        if (char === '[' || sql[i] !== close) break;
+        i++;
+      }
+      current += sql.slice(start, i);
+      hasSql = true;
     } else if (char === ';') {
-      const trimmed = current.trim();
-      if (trimmed) statements.push(trimmed);
-      current = '';
+      finish();
     } else {
       current += char;
+      if (char.trim()) hasSql = true;
     }
   }
-
-  // 最后一条语句（可能没有分号结尾）
-  const trimmed = current.trim();
-  if (trimmed) statements.push(trimmed);
-
+  finish();
   return statements;
 }
 

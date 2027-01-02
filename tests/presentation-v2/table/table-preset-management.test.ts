@@ -7,11 +7,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function importManagement() {
   vi.resetModules();
+  let currentChatKey = 'chat-a';
+  let currentIsolationKey = '';
   const deleteTemplatePreset = vi.fn(() => true);
   const applyTemplatePresetToCurrent = vi.fn(async () => ({ presetName: '', isDefault: true }));
   const openVisualizerSurface = vi.fn(async () => true);
   const ensureTemplateRecoveryOrDeleteCurrentIsolationData = vi.fn(async () => ({ success: true, dataWasReset: false }));
   let activeTemplateMode = 'inherit_global';
+  let chatHasMessages = true;
+  let globalTemplateWritable = true;
   const promptFollowGlobalAfterSetDefault = vi.fn(async () => true);
   const runFollowGlobalTemplateFlow = vi.fn(async () => true);
   let runtimeSnapshot: any = { templateStr: '{"sheet_a":{"name":"运行时"}}', templateObj: { sheet_a: { name: '运行时' } } };
@@ -22,7 +26,13 @@ async function importManagement() {
 
   vi.doMock('../../../src/service/template/template-preset-service', () => ({
     applyTemplatePresetToCurrent_ACU: applyTemplatePresetToCurrent,
+    canWriteCurrentProfileTemplate_ACU: () => (
+      globalTemplateWritable
+        ? { writable: true as const }
+        : { writable: false as const, error: '全局模板当前只读（配置读取未就绪）。' }
+    ),
     deleteTemplatePreset_ACU: deleteTemplatePreset,
+    doesGlobalTemplateSwitchAffectCurrentChat_ACU: () => chatHasMessages && activeTemplateMode === 'inherit_global',
     ensureUniqueTemplatePresetName_ACU: (name: string) => name,
     getActiveTemplatePresetMeta_ACU: () => ({ presetName: 'global-A', scope: activeTemplateMode === 'chat_override' ? 'chat' : 'global', mode: activeTemplateMode }),
     getDefaultTemplateSnapshot_ACU: () => ({ templateStr: '{"mate":{"type":"chatSheets"},"sheet_a":{"name":"A","content":[],"sourceData":{}}}' }),
@@ -43,9 +53,16 @@ async function importManagement() {
   }));
   vi.doMock('../../../src/service/runtime/state-manager', () => ({
     settings_ACU: { currentTemplatePresetName: 'global-A' },
+    get currentChatFileIdentifier_ACU() { return currentChatKey; },
+    getCurrentIsolationKey_ACU: () => currentIsolationKey,
   }));
   vi.doMock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
     ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU: ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+    resolveTemplateCommitUnreadableChoice_ACU: vi.fn(async () => ({ retry: false, handled: false })),
+    captureCurrentRecoveryScope_ACU: () => ({ chatKey: currentChatKey, isolationKey: currentIsolationKey }),
+    currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
+      scope.chatKey === currentChatKey && scope.isolationKey === currentIsolationKey
+    ),
   }));
   vi.doMock('../../../src/service/template/chat-scope', () => ({
     sanitizeChatSheetsObject_ACU: (value: any) => value,
@@ -73,6 +90,10 @@ async function importManagement() {
     runFollowGlobalTemplateFlow,
     setRuntimeSnapshot: (value: any) => { runtimeSnapshot = value; },
     setActiveTemplateMode: (mode: string) => { activeTemplateMode = mode; },
+    setChatHasMessages: (value: boolean) => { chatHasMessages = value; },
+    setGlobalTemplateWritable: (value: boolean) => { globalTemplateWritable = value; },
+    setCurrentChatKey: (value: string) => { currentChatKey = value; },
+    setCurrentIsolationKey: (value: string) => { currentIsolationKey = value; },
   };
 }
 
@@ -272,5 +293,143 @@ describe('useTablePresetManagement', () => {
     expect(useToastStore().items.at(-1)).toMatchObject({ kind: 'error', text: '目标聊天已切换，已取消模板提交。' });
     expect(useToastStore().items.some(item => item.kind === 'success')).toBe(false);
     expect(promptFollowGlobalAfterSetDefault).not.toHaveBeenCalled();
+  });
+
+  it('renamePreset 在全局模板写入返回 saved:false 时按失败处理并透传真实 error', async () => {
+    const { management, applyTemplatePresetToCurrent } = await importManagement();
+    const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+    const { useToastStore } = await import('../../../src/presentation-v2/stores/toast-store');
+    applyTemplatePresetToCurrent.mockResolvedValueOnce({ saved: false, error: '配置读取失败，已停止覆盖写入（stage=template_write_blocked）' });
+
+    const pending = management.renamePreset('global-A');
+    const dialog = useDialogStore();
+    expect(dialog.active?.kind).toBe('prompt');
+    dialog.inputValue = 'global-A-renamed';
+    dialog.submitActive();
+    await pending;
+
+    expect(useToastStore().items.at(-1)).toMatchObject({
+      kind: 'error',
+      text: '配置读取失败，已停止覆盖写入（stage=template_write_blocked）',
+    });
+    expect(useToastStore().items.some(item => item.kind === 'success')).toBe(false);
+  });
+
+  it('复核项 2：editPreset 在守卫等待或破坏性确认期间切换聊天时取消写入，不写入新聊天', async () => {
+    const {
+      management,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+      applyTemplatePresetToCurrent,
+      openVisualizerSurface,
+      setCurrentChatKey,
+    } = await importManagement();
+    ensureTemplateRecoveryOrDeleteCurrentIsolationData.mockImplementationOnce(async () => {
+      setCurrentChatKey('chat-b');
+      return { success: true, dataWasReset: false };
+    });
+
+    await management.editPreset('global-B');
+    expect(applyTemplatePresetToCurrent).not.toHaveBeenCalled();
+    expect(openVisualizerSurface).not.toHaveBeenCalled();
+
+    // 破坏性确认期间切换聊天也不得发起第二次提交
+    setCurrentChatKey('chat-a');
+    applyTemplatePresetToCurrent.mockResolvedValueOnce({
+      saved: false,
+      blockers: ['删除表「旧表」需要显式确认。'],
+      error: '删除表「旧表」需要显式确认。',
+    });
+    const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
+    const dialog = useDialogStore();
+    const pending = management.editPreset('global-B');
+    await vi.waitFor(() => expect(dialog.active?.title).toBe('确认破坏性模板变更'));
+    setCurrentChatKey('chat-b');
+    dialog.submitActive();
+    await pending;
+
+    expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
+    expect(openVisualizerSurface).not.toHaveBeenCalled();
+  });
+
+  it('复核项 4：setAsDefault 按共用条件仅在非空且跟随全局时触发守卫（preset_link / chat_override / 空聊天不触发）', async () => {
+    const {
+      management,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+      applyTemplatePresetToCurrent,
+      setActiveTemplateMode,
+      setChatHasMessages,
+    } = await importManagement();
+
+    // 1. preset_link -> 不触发守卫
+    setActiveTemplateMode('preset_link');
+    setChatHasMessages(true);
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+    expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
+
+    // 2. chat_override -> 不触发守卫
+    setActiveTemplateMode('chat_override');
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+
+    // 3. 空聊天 + 跟随全局 -> 不触发守卫
+    setActiveTemplateMode('inherit_global');
+    setChatHasMessages(false);
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+
+    // 4. 非空聊天 + 跟随全局 -> 触发守卫
+    setChatHasMessages(true);
+    await management.setAsDefault('global-B');
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).toHaveBeenCalledTimes(1);
+  });
+
+  it('复核项 4：全局模板不可写时 setAsDefault 先拦截，不调用恢复守卫也不改写当前聊天', async () => {
+    const {
+      management,
+      ensureTemplateRecoveryOrDeleteCurrentIsolationData,
+      applyTemplatePresetToCurrent,
+      setGlobalTemplateWritable,
+    } = await importManagement();
+    setGlobalTemplateWritable(false);
+
+    await management.setAsDefault('global-B');
+
+    expect(ensureTemplateRecoveryOrDeleteCurrentIsolationData).not.toHaveBeenCalled();
+    expect(applyTemplatePresetToCurrent).not.toHaveBeenCalled();
+    const { useToastStore } = await import('../../../src/presentation-v2/stores/toast-store');
+    expect(useToastStore().items.at(-1)).toMatchObject({
+      kind: 'error',
+      text: '全局模板当前只读（配置读取未就绪）。',
+    });
+  });
+
+  it('设为全局默认（setAsDefault）产生旧记录备份提示时向 toast.info 传 alwaysShowContent: true', async () => {
+    const {
+      management,
+      applyTemplatePresetToCurrent,
+    } = await importManagement();
+    const { useToastStore, __resetToastStoreForTests } = await import('../../../src/presentation-v2/stores/toast-store');
+    const toast = useToastStore();
+    const infoSpy = vi.spyOn(toast, 'info');
+
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    applyTemplatePresetToCurrent.mockImplementationOnce(async (_name: string, opts: any) => {
+      opts.rewriteState.rewriteUsed = true;
+      opts.rewriteState.rewriteKind = 'current_table_archive';
+      opts.rewriteState.unreadableOldRecordCount = 1;
+      opts.rewriteState.unreadableNotice = archiveText;
+      return { saved: true, presetName: 'global-B' };
+    });
+
+    await management.setAsDefault('global-B');
+
+    expect(applyTemplatePresetToCurrent).toHaveBeenCalledTimes(1);
+    expect(infoSpy).toHaveBeenCalledWith(archiveText, {
+      muteable: false,
+      durationMs: 6000,
+      alwaysShowContent: true,
+    });
+    __resetToastStoreForTests();
   });
 });

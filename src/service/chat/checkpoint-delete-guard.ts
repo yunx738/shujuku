@@ -16,7 +16,7 @@
  *   权威重建 vault，因此插件侧的删除天然不会被本模块复活（防"删了重生"语义保持）。
  * - 恢复点：MESSAGE_DELETED 调度轮开头（冷回放之前）。丢失产物嫁接到其原位置之后
  *   第一个幸存 frame 楼层：帧内 checkpoint 先于 logEntries 回放，嫁接后顺序与原
- *   语义完全一致；被删楼层自身的 logEntries 不恢复（删楼 = 撤销该楼编辑）。
+ *   语义完全一致；被删楼层自身的编辑不恢复，属于早期批次的更正随存档合并迁移。
  *
  * 残余竞态（接受并记录）：删楼后调度防抖窗口（1.2s）内若插件恰好完成一次保存，
  * post-save 同步会先丢弃待恢复产物。生成 / 填表落盘耗时远大于该窗口，实际不可达。
@@ -30,6 +30,7 @@ import { readIsolatedDataContainer_ACU, readIsolatedTagData_ACU } from '../../da
 import { readDeletedReplyRollback_ACU, type DeletedReplySkippedEarlierFloor_ACU } from '../table/native-swipe-table';
 import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
 import { assertSingleActiveFullCheckpointV2_ACU } from '../table/storage-frame-v2-persist';
+import { buildCurrentTableArchivePreTailBaseFrame_ACU } from '../table/table-v2-recovery-service';
 import {
   assertMaterialContinuationCheckpoint_ACU,
   assertMaterialSimulationCheckpoint_ACU,
@@ -41,6 +42,7 @@ import {
 } from './material-checkpoint-sync';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
+import { captureChatOperationScope_ACU, chatOperationScopeMatches_ACU, type ChatOperationScopeSnapshot_ACU } from '../runtime/chat-operation-scope';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from '../table/storage-frame-v2-sheet-events';
 import type {
@@ -55,6 +57,8 @@ interface CheckpointVaultFrameEntry_ACU {
     /** 幸存判定锚：宿主 splice 不改变幸存消息的对象引用。 */
     messageRef: any;
     fullCheckpoint: TableCheckpointV2_ACU | null;
+    corrections: TableStorageFrameV2_ACU['logEntries'];
+    newColumnProgress?: TableStorageFrameV2_ACU['newColumnProgress'];
     perSheetCheckpoints: Record<string, TableSheetCheckpointV2_ACU> | null;
     sheetTimelineEvents: TableSheetTimelineEventV2_ACU[];
     summaryVectorCheckpoint: {
@@ -63,6 +67,7 @@ interface CheckpointVaultFrameEntry_ACU {
     } | null;
     spv79TransitionCheckpoint: any | null;
     compatTransitionCheckpoint: any | null;
+    isCurrentTableArchive: boolean;
 }
 
 interface MaterialCheckpointVaultEntry_ACU {
@@ -73,6 +78,8 @@ interface MaterialCheckpointVaultEntry_ACU {
 
 interface CheckpointVaultState_ACU {
     chatKey: string;
+    /** 网关在严格保存返回前同步通知监听器，此时也必须按本次删楼的聊天核对。 */
+    recoveryScope?: ChatOperationScopeSnapshot_ACU;
     messageIndices: Map<any, number>;
     /** isolationKey → 按楼层序的 frame 条目（含 log-only 信标）。 */
     entriesByIsolationKey: Map<string, CheckpointVaultFrameEntry_ACU[]>;
@@ -103,6 +110,14 @@ function deepClone_ACU<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function isSameMessageIdentity_ACU(left: any, right: any): boolean {
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    return Boolean(left.is_user) === Boolean(right.is_user)
+        && String(left.name ?? '') === String(right.name ?? '')
+        && String(left.send_date ?? '') === String(right.send_date ?? '')
+        && String(left.mes ?? '') === String(right.mes ?? '');
+}
+
 function hasEntries_ACU(record: Record<string, unknown> | null | undefined): boolean {
     return !!record && typeof record === 'object' && !Array.isArray(record) && Object.keys(record).length > 0;
 }
@@ -116,7 +131,10 @@ function entryHasArtifacts_ACU(entry: CheckpointVaultFrameEntry_ACU): boolean {
         || !!entry.compatTransitionCheckpoint;
 }
 
-function captureFrameEntry_ACU(message: any, tagData: unknown): CheckpointVaultFrameEntry_ACU | null {
+function captureFrameEntry_ACU(
+    message: any,
+    tagData: unknown,
+): CheckpointVaultFrameEntry_ACU | null {
     if (!tagData || typeof tagData !== 'object') return null;
     const frame = isV2TagData_ACU(tagData) ? tagData.storageFrame : null;
     const spv79 = (tagData as any).spv79TransitionCheckpoint;
@@ -124,9 +142,14 @@ function captureFrameEntry_ACU(message: any, tagData: unknown): CheckpointVaultF
     const spv79TransitionCheckpoint = spv79?.kind === 'spv79_duplicate_row_id_transition' ? deepClone_ACU(spv79) : null;
     const compatTransitionCheckpoint = compat?.kind === 'compat_replay_transition' ? deepClone_ACU(compat) : null;
     if (!frame && !spv79TransitionCheckpoint && !compatTransitionCheckpoint) return null;
+    const isCurrentTableArchive = frame?.checkpoint?.kind === 'full'
+        && frame.checkpoint.reason === 'integrity_repair'
+        && frame.checkpoint.archiveProvenance?.kind === 'current_table_archive';
     return {
         messageRef: message,
         fullCheckpoint: frame?.checkpoint?.kind === 'full' ? deepClone_ACU(frame.checkpoint) : null,
+        corrections: frame?.checkpoint ? deepClone_ACU(frame.logEntries.filter(log => log.ownerMessageIndex !== undefined)) : [],
+        newColumnProgress: frame?.checkpoint && frame.newColumnProgress ? deepClone_ACU(frame.newColumnProgress) : undefined,
         perSheetCheckpoints: frame && hasEntries_ACU(frame.perSheetCheckpoints) ? deepClone_ACU(frame.perSheetCheckpoints!) : null,
         sheetTimelineEvents: frame?.sheetTimelineEvents ? deepClone_ACU(frame.sheetTimelineEvents) : [],
         summaryVectorCheckpoint: frame?.summaryVectorIndexFrame?.checkpoint?.kind === 'vector_full'
@@ -135,6 +158,7 @@ function captureFrameEntry_ACU(message: any, tagData: unknown): CheckpointVaultF
             : null,
         spv79TransitionCheckpoint,
         compatTransitionCheckpoint,
+        isCurrentTableArchive,
     };
 }
 
@@ -178,12 +202,17 @@ export function resetCheckpointVault_ACU(): void {
     vault_ACU = null;
 }
 
+function inRecoveryChat_ACU(scope: ChatOperationScopeSnapshot_ACU): boolean {
+    return chatOperationScopeMatches_ACU(scope, getChatArray_ACU(), scope.isolationKey);
+}
+
 /** 注册 post-save 捕获监听。幂等，重复调用只注册一次。 */
 export function installCheckpointDeleteGuard_ACU(): void {
     if (installed_ACU) return;
     installed_ACU = true;
     registerPostChatSaveListener_ACU(() => {
         try {
+            if (vault_ACU?.recoveryScope && !inRecoveryChat_ACU(vault_ACU.recoveryScope)) return;
             captureCheckpointVaultForCurrentChat_ACU();
         } catch (error: any) {
             logWarn_ACU('[删楼守卫] post-save 保管库同步失败:', error?.message || error);
@@ -239,7 +268,11 @@ function findGraftTargetMessage_ACU(
         const message = chat[i];
         if (!message || message.is_user) continue;
         const tagData = readIsolatedTagData_ACU(message, isolationKey);
-        const hasEarlierFrame = isV2TagData_ACU(tagData) && tagData.storageFrame.logEntries.length > 0;
+        const hasEarlierFrame = isV2TagData_ACU(tagData) && (
+            tagData.storageFrame.logEntries.length > 0
+            || hasEntries_ACU(tagData.storageFrame.perSheetCheckpoints)
+            || (Array.isArray(tagData.storageFrame.sheetTimelineEvents) && tagData.storageFrame.sheetTimelineEvents.length > 0)
+        );
         return { message, absorbedEarlierFrame: hasEarlierFrame };
     }
     return null;
@@ -321,6 +354,68 @@ function shouldGraftSheetCheckpoint_ACU(
 }
 
 /**
+ * 从将被 full checkpoint 吸收的更早楼层帧中，筛选仍有效、未被 fullToGraft.data 吸收、
+ * 且未被 lostRecords / untimedPerSheetToGraft 携带的 sheet_hide 事件（涵盖 perSheetCheckpoints
+ * 与 sheetTimelineEvents 两种存储形式），并把 timeline 归一到目标楼层 afterSeq=0 保持顺序合法。
+ */
+function collectPreservedHiddenSheetCheckpoints_ACU(
+    frame: TableStorageFrameV2_ACU,
+    targetIndex: number,
+    fullToGraft: TableCheckpointV2_ACU,
+    lostRecords: readonly { checkpoint?: TableSheetCheckpointV2_ACU }[],
+    untimedPerSheetToGraft: readonly [string, TableSheetCheckpointV2_ACU][],
+): TableSheetCheckpointV2_ACU[] {
+    let orderedRecords;
+    try {
+        orderedRecords = getOrderedFrameSheetCheckpointRecords_ACU(frame);
+    } catch {
+        return [];
+    }
+    if (orderedRecords.length === 0) return [];
+
+    const latestBySheetKey = new Map<string, TableSheetCheckpointV2_ACU>();
+    for (const record of orderedRecords) {
+        const checkpoint = record.checkpoint;
+        const sheetKey = checkpoint?.sheetKey || record.recordKey;
+        if (!sheetKey || typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
+        if (!checkpoint || typeof checkpoint !== 'object') continue;
+        // 先删后插，使 Map 迭代顺序反映每张表最后一次事件的先后，避免同帧重隐后顺序倒置。
+        latestBySheetKey.delete(sheetKey);
+        latestBySheetKey.set(sheetKey, checkpoint);
+    }
+
+    const fullData = fullToGraft.data as Record<string, unknown> | undefined;
+    const carriedSheetKeys = new Set<string>();
+    for (const record of lostRecords) {
+        if (record.checkpoint?.sheetKey) carriedSheetKeys.add(record.checkpoint.sheetKey);
+    }
+    for (const [sheetKey] of untimedPerSheetToGraft) {
+        carriedSheetKeys.add(sheetKey);
+    }
+
+    const preserved: TableSheetCheckpointV2_ACU[] = [];
+    for (const [sheetKey, checkpoint] of latestBySheetKey) {
+        if (checkpoint.timeline?.kind !== 'sheet_hide') continue;
+        const absorbedByFull = Boolean(
+            fullData
+            && Object.prototype.hasOwnProperty.call(fullData, sheetKey)
+            && fullData[sheetKey] !== undefined
+            && fullData[sheetKey] !== null,
+        );
+        if (absorbedByFull) continue;
+        if (carriedSheetKeys.has(sheetKey)) continue;
+        const cloned = deepClone_ACU(checkpoint);
+        cloned.timeline = {
+            kind: 'sheet_hide',
+            activateAtMessageIndex: targetIndex,
+            afterSeq: 0,
+        };
+        preserved.push(cloned);
+    }
+    return preserved;
+}
+
+/**
  * MESSAGE_DELETED 后的前移恢复：把被删楼层携带的不可替代产物嫁接到最近的幸存楼层。
  * 在冷回放之前调用；无丢失时零写入零保存。
  */
@@ -379,6 +474,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         };
     }
 
+    const operationScope = captureChatOperationScope_ACU(chat, rolledIsolationKey);
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'message_delete_checkpoint_recovery',
@@ -386,18 +482,15 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async (): Promise<CheckpointDeleteRecoveryResult_ACU> => {
+        if (!inRecoveryChat_ACU(operationScope)) {
+            return { recovered: false, graftedCount: 0, error: '聊天已切换，未保存删楼恢复。' };
+        }
         // 只快照将被改写的消息的 IsolatedData 与 NativeSwipeState 字段，失败时整体还原。
         const snapshots = new Map<any, string | undefined>();
         const snapshotTarget = (message: any): void => {
             if (snapshots.has(message)) return;
             const field = message.TavernDB_ACU_IsolatedData;
             snapshots.set(message, field === undefined ? undefined : JSON.stringify(field));
-        };
-        const restoreSnapshots = (): void => {
-            for (const [message, serialized] of snapshots) {
-                if (serialized === undefined) delete message.TavernDB_ACU_IsolatedData;
-                else message.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
-            }
         };
         const swipeSnapshots = new Map<any, { existed: boolean; value: unknown }>();
         const invalidateMessageSwipeState = (message: any, isolationKey: string): void => {
@@ -417,17 +510,70 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             if (Object.keys(remaining).length > 0) message[NATIVE_SWIPE_FIELD_ACU] = remaining;
             else delete message[NATIVE_SWIPE_FIELD_ACU];
         };
-        const restoreSwipeSnapshots = (): void => {
-            for (const [message, snap] of swipeSnapshots) {
-                if (snap.existed) message[NATIVE_SWIPE_FIELD_ACU] = snap.value;
-                else delete message[NATIVE_SWIPE_FIELD_ACU];
-            }
-        };
 
         let graftedCount = 0;
         const rolledBackEarlierFloorIndices: number[] = [];
         const affectedIsolationKeys = new Set<string>();
-        const materialSnapshots = snapshotMaterialCheckpointFields_ACU(chat);
+        const originalMessages = chat.slice();
+        const materialSnapshots = snapshotMaterialCheckpointFields_ACU(originalMessages);
+        const getLiveReplacementTargets = (): Map<any, any> => {
+            const replacements = new Map<any, any>();
+            if (!inRecoveryChat_ACU(operationScope)) return replacements;
+            const liveChat = getChatArray_ACU();
+            if (!Array.isArray(liveChat)) return replacements;
+            const liveMessages = new Set<any>(liveChat);
+            originalMessages.forEach((original, index) => {
+                if (!original || liveMessages.has(original)) return;
+                const target = liveChat[index];
+                if (!target || presentMessages.has(target)) return;
+                if (!isSameMessageIdentity_ACU(original, target)) return;
+                replacements.set(original, target);
+            });
+            return replacements;
+        };
+        const rollbackAllChanges = (): void => {
+            // 同聊天替换消息对象或整个数组时，先于还原原对象定位携带本次未保存改动的当前克隆对象。
+            const replacements = getLiveReplacementTargets();
+            for (const [message, serialized] of snapshots) {
+                const replacement = replacements.get(message);
+                if (
+                    replacement
+                    && JSON.stringify(replacement.TavernDB_ACU_IsolatedData) === JSON.stringify(message.TavernDB_ACU_IsolatedData)
+                ) {
+                    if (serialized === undefined) delete replacement.TavernDB_ACU_IsolatedData;
+                    else replacement.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
+                }
+                if (serialized === undefined) delete message.TavernDB_ACU_IsolatedData;
+                else message.TavernDB_ACU_IsolatedData = JSON.parse(serialized);
+            }
+            for (const [message, snap] of swipeSnapshots) {
+                const replacement = replacements.get(message);
+                if (
+                    replacement
+                    && JSON.stringify(replacement[NATIVE_SWIPE_FIELD_ACU]) === JSON.stringify(message[NATIVE_SWIPE_FIELD_ACU])
+                ) {
+                    if (snap.existed) replacement[NATIVE_SWIPE_FIELD_ACU] = snap.value === undefined ? undefined : deepClone_ACU(snap.value);
+                    else delete replacement[NATIVE_SWIPE_FIELD_ACU];
+                }
+                if (snap.existed) message[NATIVE_SWIPE_FIELD_ACU] = snap.value;
+                else delete message[NATIVE_SWIPE_FIELD_ACU];
+            }
+            if (replacements.size > 0) {
+                const clones = originalMessages.map((original, index) => {
+                    const target = replacements.get(original);
+                    if (!target) return null;
+                    return materialSnapshots[index].every(({ field }) =>
+                        JSON.stringify(target[field]) === JSON.stringify(original[field]),
+                    ) ? target : null;
+                });
+                const clonedMaterialSnapshots = materialSnapshots.map(fields => fields.map(item => ({
+                    ...item,
+                    value: item.existed && item.value !== undefined ? deepClone_ACU(item.value) : item.value,
+                })));
+                restoreMaterialCheckpointFields_ACU(clones, clonedMaterialSnapshots);
+            }
+            restoreMaterialCheckpointFields_ACU(originalMessages, materialSnapshots);
+        };
         const graftTargetByLostMessage = new Map<any, any>();
         const timelineGrafts = new Map<TableStorageFrameV2_ACU, {
             targetMessage: any;
@@ -514,7 +660,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                             logDebug_ACU(`[删楼守卫] 被删末尾楼层的 ${sheetKey} per-sheet checkpoint（reason=${checkpoint.reason}, timeline=${checkpoint.timeline?.kind || 'legacy'}）属于被删楼层状态，跳过向更早楼层 #${targetIndex} 回退嫁接。`);
                             continue;
                         }
-                        if (!checkpoint.timeline && existingFrame && getLatestFrameSheetCheckpoint_ACU(existingFrame, sheetKey)) {
+                        if (!checkpoint.timeline && !(target.absorbedEarlierFrame && fullToGraft) && existingFrame && getLatestFrameSheetCheckpoint_ACU(existingFrame, sheetKey)) {
                             logDebug_ACU(`[删楼守卫] 楼层 #${targetIndex} 已有 ${sheetKey} 的 per-sheet checkpoint（幸存者优先），跳过嫁接。`);
                             continue;
                         }
@@ -546,11 +692,57 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                     filteredTimelineEvents.push(cloned);
                 }
 
-                const lostRecords = getOrderedFrameSheetCheckpointRecords_ACU({
+                let lostRecords = getOrderedFrameSheetCheckpointRecords_ACU({
                     version: 2, logEntries: [],
                     perSheetCheckpoints: Object.fromEntries(lostTimelineCheckpoints.map(checkpoint => [checkpoint.sheetKey, checkpoint])),
                     sheetTimelineEvents: filteredTimelineEvents,
                 });
+
+                // 仅针对「以当前表格建立新存档」建立的末楼存档：回退嫁接到更早楼层时，
+                // 直接根据当前幸存前缀 [0 .. targetIndex] 实时重放构造上一楼状态作为唯一完整存档
+                // （不得残留被删末楼自身增量，也不使用会过期的预存快照）；
+                // 上一楼状态无法可信读出时保留整份回退并记录告警，绝不静默丢数据。
+                if (isBackwardGraft && fullToGraft && entry.isCurrentTableArchive) {
+                    const preTail = await buildCurrentTableArchivePreTailBaseFrame_ACU(
+                        chat,
+                        isolationKey,
+                        targetIndex,
+                        { activateAtMessageIndex: targetIndex },
+                    );
+                    if (!inRecoveryChat_ACU(operationScope)) throw new Error('聊天已切换，未保存删楼恢复。');
+                    if (preTail.ok) {
+                        fullToGraft = preTail.fullCheckpoint;
+                        vectorToGraft = null;
+                        untimedPerSheetToGraft.length = 0;
+                        lostRecords = preTail.hiddenCheckpoints.map((checkpoint, idx) => ({
+                            recordKey: checkpoint.sheetKey,
+                            checkpoint,
+                            ordinal: idx,
+                            position: idx,
+                        }));
+                    } else {
+                        const preTailReason = 'reason' in preTail ? preTail.reason : 'unknown';
+                        logWarn_ACU(
+                            `[删楼守卫] 新存档上一楼状态无法可信读出（${preTailReason}），保留完整存档回退到楼层 #${targetIndex} 以免静默丢失数据。`,
+                        );
+                    }
+                }
+
+                if (fullToGraft && entry.corrections.length) {
+                    // 不把被删层自己的普通日志带入新根，也不提前吸收目标层的后续写入。
+                    const source: TableStorageFrameV2_ACU = {
+                        version: 2, checkpoint: fullToGraft, logEntries: entry.corrections,
+                        perSheetCheckpoints: Object.fromEntries(untimedPerSheetToGraft),
+                        newColumnProgress: entry.newColumnProgress,
+                    };
+                    appendFrameSheetTimelineEvents_ACU(source, lostRecords.map(record => record.checkpoint));
+                    const { foldCheckpointCorrections_ACU } = await import('./chat-service');
+                    await foldCheckpointCorrections_ACU(chat, isolationKey, targetIndex, targetAiFloor, source);
+                    if (!inRecoveryChat_ACU(operationScope)) throw new Error('聊天已切换，未保存删楼恢复。');
+                    fullToGraft = source.checkpoint!;
+                    untimedPerSheetToGraft.length = 0;
+                    lostRecords = getOrderedFrameSheetCheckpointRecords_ACU(source);
+                }
 
                 const spv79ToGraft = entry.spv79TransitionCheckpoint && !(existingTagData as any)?.spv79TransitionCheckpoint
                     ? deepClone_ACU(entry.spv79TransitionCheckpoint)
@@ -572,13 +764,35 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 graftTargetByLostMessage.set(entry.messageRef, target.message);
                 const frame = ensureTargetFrame_ACU(target.message, isolationKey);
 
-                if (target.absorbedEarlierFrame && fullToGraft && frame.logEntries.length > 0) {
-                    logWarn_ACU(`[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其 logs 已被恢复的 full checkpoint 吸收，清空以保持回放顺序正确。`);
-                    frame.logEntries = [];
+                if (target.absorbedEarlierFrame && fullToGraft) {
+                    const hadLogs = frame.logEntries.length > 0;
+                    const hadPerSheet = hasEntries_ACU(frame.perSheetCheckpoints);
+                    const hadTimeline = Array.isArray(frame.sheetTimelineEvents) && frame.sheetTimelineEvents.length > 0;
+                    if (hadLogs || hadPerSheet || hadTimeline) {
+                        const preservedHidden = collectPreservedHiddenSheetCheckpoints_ACU(
+                            frame,
+                            targetIndex,
+                            fullToGraft,
+                            lostRecords,
+                            untimedPerSheetToGraft,
+                        );
+                        logWarn_ACU(
+                            `[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其已被 full checkpoint 吸收的 logs/perSheetCheckpoints/sheetTimelineEvents 已清理${preservedHidden.length > 0 ? `，并保留 ${preservedHidden.length} 条仍有效的隐藏表事件（${preservedHidden.map(item => item.sheetKey).join('、')}）` : ''}。`,
+                        );
+                        frame.logEntries = [];
+                        delete frame.perSheetCheckpoints;
+                        delete frame.sheetTimelineEvents;
+                        if (preservedHidden.length > 0) {
+                            appendFrameSheetTimelineEvents_ACU(frame, preservedHidden);
+                        }
+                    }
                 }
 
                 if (fullToGraft) {
                     frame.checkpoint = fullToGraft;
+                    if (entry.newColumnProgress) {
+                        frame.newColumnProgress = { ...entry.newColumnProgress, ...frame.newColumnProgress };
+                    }
                     graftedCount += 1;
                     logWarn_ACU(`[删楼守卫] 被删楼层携带的回放根（reason=${fullToGraft.reason}）已前移嫁接到楼层 #${targetIndex}（isolationKey=[${isolationKey || '无标签'}]）。`);
                 }
@@ -635,7 +849,15 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             for (const [frame, { targetMessage, groups }] of timelineGrafts) {
                 const targetIndex = chat.indexOf(targetMessage);
                 const originalTargetIndex = vault_ACU!.messageIndices.get(targetMessage) ?? Number.POSITIVE_INFINITY;
-                const tailSeq = Math.max(0, ...frame.logEntries.map(log => log.seq));
+                const surviving = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(record => record.checkpoint.timeline);
+                const tailSeq = Math.max(
+                    0,
+                    ...frame.logEntries.map(log => log.seq),
+                    ...surviving.map(record => {
+                        const afterSeq = record.checkpoint.timeline?.afterSeq;
+                        return Number.isInteger(afterSeq) && (afterSeq as number) > 0 ? (afterSeq as number) : 0;
+                    }),
+                );
                 const before: TableSheetCheckpointV2_ACU[] = [];
                 const after: TableSheetCheckpointV2_ACU[] = [];
                 for (const group of groups.sort((left, right) => left.sourceIndex - right.sourceIndex)) {
@@ -647,7 +869,6 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                         (prepend ? before : after).push(checkpoint);
                     }
                 }
-                const surviving = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(record => record.checkpoint.timeline);
                 for (const record of surviving) {
                     if (record.ordinal === undefined) delete frame.perSheetCheckpoints![record.recordKey];
                 }
@@ -689,9 +910,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             if (graftedCount === 0 && rolledBackEarlierFloorIndices.length === 0) {
                 // 全部被跳过、属于被删末尾楼层状态或已无幸存 AI 楼层：无写入无需保存，
                 // 但必须以当前幸存聊天同步保管库，避免已丢弃的被删楼层产物在后续删楼时复活。
-                restoreSnapshots();
-                restoreSwipeSnapshots();
-                restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
+                rollbackAllChanges();
                 captureCheckpointVaultForCurrentChat_ACU(chat);
                 return {
                     recovered: false,
@@ -710,8 +929,13 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             const simulationViolation = assertMaterialSimulationCheckpoint_ACU(chat);
             if (simulationViolation) throw new Error(simulationViolation);
 
-            await saveChatToHostStrict_ACU();
-            captureCheckpointVaultForCurrentChat_ACU(chat);
+            capturedVault.recoveryScope = operationScope;
+            try {
+                await saveChatToHostStrict_ACU();
+            } finally {
+                delete capturedVault.recoveryScope;
+            }
+            if (inRecoveryChat_ACU(operationScope)) captureCheckpointVaultForCurrentChat_ACU();
             if (graftedCount > 0) {
                 logWarn_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复完成：共嫁接 ${graftedCount} 个产物。`);
             }
@@ -723,9 +947,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 ...(rollbackNotice ? { notice: rollbackNotice } : {}),
             };
         } catch (error: any) {
-            restoreSnapshots();
-            restoreSwipeSnapshots();
-            restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
+            rollbackAllChanges();
             const message = error?.message || String(error || '删楼 checkpoint 恢复失败。');
             logError_ACU(`[删楼守卫] 删楼 checkpoint 前移恢复失败，已回滚改动（保管库保留，下次删楼事件重试）：${message}`);
             return {

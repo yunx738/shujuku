@@ -221,24 +221,6 @@ function makeJsonCompletionResponse(content: string, finishReason = 'stop'): Res
   });
 }
 
-function makeSseCompletionResponse(chunks: string[], includeDone = true): Response {
-  const encoder = new TextEncoder();
-  return new Response(new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const chunk of chunks) {
-        controller.enqueue(encoder.encode(`data: ${chunk}\n\n`));
-      }
-      if (includeDone) {
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-      }
-      controller.close();
-    },
-  }), {
-    status: 200,
-    headers: { 'Content-Type': 'text/event-stream' },
-  });
-}
-
 async function seedEnabledEnvelope(apiPresetName: string): Promise<ZeroLayerEnvelope_ACU> {
   mocks.chat = [{ mes: '序幕：旧哨站的风雪', is_user: false, is_system: false, swipe_id: 0 }];
   const fp = await physicalHistoryFingerprint_ACU(physicalHistorySnapshot_ACU(mocks.chat));
@@ -371,53 +353,24 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
     expect(mocks.callAIWithResolvedPreset).not.toHaveBeenCalled();
   });
 
-  it('流式跟随酒馆当前预设 stream_openai：quiet 请求被宿主强制 stream:false 时覆盖为 true 并透传预览与终态校验', async () => {
+  it.each([
+    { name: '宿主扩展已格式化工具正文', formatted: true },
+    { name: '正文仍附带工具调用', formatted: false },
+  ])('$name：强制非流式，只在完整 JSON 读取后预览、提交一次', async ({ formatted }) => {
     const receivedBodies: Record<string, unknown>[] = [];
+    const content = '<game>第一段，第二段。</game>';
+    const tool = { type: 'function', function: { name: 'soliumbra_reply', arguments: '{"game_content":"第一段，第二段。"}' } };
+    const response = Response.json({ choices: [{ message: { content: null, tool_calls: [tool] }, finish_reason: 'tool_calls' }] });
+    // 宿主包装只改写 response.json() 的结果，原始响应体仍只有工具参数。
+    const json = vi.spyOn(response, 'json').mockResolvedValue({
+      choices: [formatted
+        ? { message: { content }, finish_reason: 'stop' }
+        : { message: { content, tool_calls: [tool] }, finish_reason: 'tool_calls' }],
+    });
     mocks.hostWindow.fetch = vi.fn(async (_url: unknown, init?: any) => {
       receivedBodies.push(JSON.parse(init.body));
-      return makeSseCompletionResponse([
-        JSON.stringify({ choices: [{ delta: { content: '第一段' } }] }),
-        JSON.stringify({ choices: [{ delta: { content: '，第二段。' }, finish_reason: 'stop' }] }),
-      ]);
+      return response;
     });
-    mocks.sillyTavern.chatCompletionSettings = { stream_openai: true };
-
-    const previews: string[] = [];
-    const lease: ZeroLayerRequestLease_ACU = {
-      signal: new AbortController().signal,
-      isCurrent: () => true,
-      beforeDispatch: vi.fn(async () => undefined),
-      commitReply: vi.fn(async () => undefined),
-      preview: body => { previews.push(body); },
-      endPreview: vi.fn(),
-      fail: vi.fn(async () => undefined),
-    };
-    releaseForwarder = installZeroLayerRequestForwarder_ACU({
-      isActive: () => true,
-      claim: () => lease,
-    });
-
-    await expect(mocks.hostWindow.fetch('/api/backends/chat-completions/generate', {
-      method: 'POST',
-      body: JSON.stringify({
-        messages: [{ role: 'user', content: '观察营地' }],
-        type: 'quiet',
-        stream: false,
-        _acu_zero_layer_attempt_id: 'attempt-stream-1',
-      }),
-    })).rejects.toMatchObject({ name: 'AbortError' });
-
-    expect(receivedBodies).toHaveLength(1);
-    expect(receivedBodies[0].stream).toBe(true);
-    expect(previews).toContain('第一段，第二段。');
-    expect(lease.commitReply).toHaveBeenCalledWith('第一段，第二段。');
-    expect(lease.endPreview).toHaveBeenCalledTimes(1);
-  });
-
-  it('流式响应缺少完整终态时按 requireComplete:true 拒绝，不调用 commitReply', async () => {
-    mocks.hostWindow.fetch = vi.fn(async () => makeSseCompletionResponse([
-      JSON.stringify({ choices: [{ delta: { content: '被截断的正文' } }] }),
-    ], false));
     mocks.sillyTavern.chatCompletionSettings = { stream_openai: true };
 
     const lease: ZeroLayerRequestLease_ACU = {
@@ -437,33 +390,103 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
     await expect(mocks.hostWindow.fetch('/api/backends/chat-completions/generate', {
       method: 'POST',
       body: JSON.stringify({
-        messages: [{ role: 'user', content: '探索' }],
+        messages: [{ role: 'user', content: '观察营地' }],
         type: 'quiet',
-        stream: false,
-        _acu_zero_layer_attempt_id: 'attempt-incomplete-1',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'soliumbra_reply' } }],
+        tool_choice: 'required',
+        _acu_zero_layer_attempt_id: 'attempt-json-1',
       }),
     })).rejects.toMatchObject({ name: 'AbortError' });
 
-    expect(lease.commitReply).not.toHaveBeenCalled();
-    expect(lease.fail).toHaveBeenCalledWith(expect.objectContaining({
-      message: expect.stringContaining('完整终态'),
-    }));
+    expect(receivedBodies).toHaveLength(1);
+    expect(receivedBodies[0]).toMatchObject({
+      stream: false, tool_choice: 'required', tools: [{ function: { name: 'soliumbra_reply' } }],
+    });
+    expect(json).toHaveBeenCalledTimes(1);
+    expect(json).toHaveBeenCalledBefore(lease.preview!);
+    expect(lease.preview).toHaveBeenCalledTimes(1);
+    expect(lease.preview).toHaveBeenCalledWith(content);
+    expect(lease.preview).toHaveBeenCalledBefore(lease.commitReply);
+    expect(lease.commitReply).toHaveBeenCalledTimes(1);
+    expect(lease.commitReply).toHaveBeenCalledWith(content);
     expect(lease.endPreview).toHaveBeenCalledTimes(1);
   });
 
-  it('取消语义：流式读取期间中止 lease.signal 时触发 fail 且不提交正文，宿主只收到 AbortError', async () => {
-    const controller = new AbortController();
-    const encoder = new TextEncoder();
-    mocks.hostWindow.fetch = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
-      async start(streamController) {
-        streamController.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '半截内容' } }] })}\n\n`));
-        controller.abort();
-        await new Promise(resolve => setTimeout(resolve, 10));
-        streamController.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '后续' }, finish_reason: 'stop' }] })}\n\n`));
-        streamController.enqueue(encoder.encode('data: [DONE]\n\n'));
-        streamController.close();
+  it('非流式空正文、纯工具、上游错误或异常终态不触发 preview 与 commitReply', async () => {
+    mocks.sillyTavern.chatCompletionSettings = { stream_openai: true };
+
+    const cases: Array<{ name: string; response: () => Response; expectedError: RegExp }> = [
+      {
+        name: '正常终态但没有正文',
+        response: () => makeJsonCompletionResponse('   '),
+        expectedError: /未返回有效正文/,
       },
-    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+      {
+        name: '上游返回错误',
+        response: () => Response.json({ error: { code: 'overloaded', message: 'Service overloaded' } }),
+        expectedError: /返回上游错误.*Service overloaded/,
+      },
+      {
+        name: '非正常 finish_reason=content_filter',
+        response: () => makeJsonCompletionResponse('半截正文', 'content_filter'),
+        expectedError: /finish_reason=content_filter/,
+      },
+      {
+        name: '只有工具调用没有正文',
+        response: () => Response.json({ choices: [{
+          message: { content: null, tool_calls: [{ function: { name: 'soliumbra_reply', arguments: '{"game_content":"不能自行取用"}' } }] },
+          finish_reason: 'tool_calls',
+        }] }),
+        expectedError: /^模型只返回了工具调用，没有正文，未确认正文。$/,
+      },
+    ];
+
+    for (const testCase of cases) {
+      mocks.hostWindow.fetch = vi.fn(async () => testCase.response());
+      const lease: ZeroLayerRequestLease_ACU = {
+        signal: new AbortController().signal,
+        isCurrent: () => true,
+        beforeDispatch: vi.fn(async () => undefined),
+        commitReply: vi.fn(async () => undefined),
+        preview: vi.fn(),
+        endPreview: vi.fn(),
+        fail: vi.fn(async () => undefined),
+      };
+      releaseForwarder?.();
+      releaseForwarder = installZeroLayerRequestForwarder_ACU({
+        isActive: () => true,
+        claim: () => lease,
+      });
+
+      await expect(mocks.hostWindow.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: `探索-${testCase.name}` }],
+          type: 'quiet',
+          stream: false,
+          _acu_zero_layer_attempt_id: `attempt-err-${testCase.name}`,
+        }),
+      })).rejects.toMatchObject({ name: 'AbortError' });
+
+      expect(lease.preview).not.toHaveBeenCalled();
+      expect(lease.commitReply).not.toHaveBeenCalled();
+      expect(lease.fail).toHaveBeenCalledWith(expect.objectContaining({
+        message: expect.stringMatching(testCase.expectedError),
+      }));
+      expect(lease.endPreview).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('读取 JSON 期间中止 lease.signal 时触发 fail 且不提交或预览，宿主只收到 AbortError', async () => {
+    const controller = new AbortController();
+    const response = makeJsonCompletionResponse('已取消的正文');
+    const read = response.json.bind(response);
+    vi.spyOn(response, 'json').mockImplementation(async () => {
+      controller.abort();
+      return read();
+    });
+    mocks.hostWindow.fetch = vi.fn(async () => response);
     mocks.sillyTavern.chatCompletionSettings = { stream_openai: true };
 
     const lease: ZeroLayerRequestLease_ACU = {
@@ -490,6 +513,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
       }),
     })).rejects.toMatchObject({ name: 'AbortError' });
 
+    expect(lease.preview).not.toHaveBeenCalled();
     expect(lease.commitReply).not.toHaveBeenCalled();
     expect(lease.fail).toHaveBeenCalledTimes(1);
     expect(lease.endPreview).toHaveBeenCalledTimes(1);
@@ -502,10 +526,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
     const forwardedCalls: Array<{ url: unknown; init: any }> = [];
     mocks.hostWindow.fetch = vi.fn(async (url: unknown, init?: any) => {
       forwardedCalls.push({ url, init });
-      return makeSseCompletionResponse([
-        JSON.stringify({ choices: [{ delta: { content: '事件开篇：' } }] }),
-        JSON.stringify({ choices: [{ delta: { content: '警钟响彻哨站。' }, finish_reason: 'stop' }] }),
-      ]);
+      return makeJsonCompletionResponse('事件开篇：警钟响彻哨站。');
     });
 
     const runtime = new ZeroLayerRuntime_ACU();
@@ -544,7 +565,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
       expect(result.ok).toBe(true);
       expect(result.committed).toBe(false);
       expect(result.body).toBe('事件开篇：警钟响彻哨站。');
-      expect(previews.some(text => text.includes('警钟响彻哨站'))).toBe(true);
+      expect(previews).toEqual(['事件开篇：警钟响彻哨站。']);
 
       // Stage 1 捕获时未发出网络请求；Stage 2 锁外经 pristineFetch 发往主 API 生成端点
       expect(forwardedCalls).toHaveLength(1);
@@ -556,7 +577,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
       expect(sentBody.chat_completion_source).toBe('custom');
       expect(sentBody.custom_url).toBe('https://st-main.local/v1');
       expect(sentBody.extra_host_field).toBe('preserved');
-      expect(sentBody.stream).toBe(true);
+      expect(sentBody.stream).toBe(false);
       expect('_acu_zero_layer_attempt_id' in sentBody).toBe(false);
 
       expect(mocks.getApiConfigByPreset).not.toHaveBeenCalled();
@@ -994,7 +1015,7 @@ describe('零层步骤 3：进正文请求原样转发到酒馆主 API', () => {
     expect(mocks.settings.lastZeroLayerApiPreset).toBeUndefined();
   });
 
-  it('数组元组形式请求头（HeadersInit tuples）与 o1 禁流规则按酒馆约定原样处理', async () => {
+  it('非流式转发保留数组元组形式请求头（HeadersInit tuples）', async () => {
     const received: Array<{ url: unknown; init: any }> = [];
     mocks.hostWindow.fetch = vi.fn(async (url: unknown, init?: any) => {
       received.push({ url, init });

@@ -8,7 +8,7 @@ import { withSqlTemplateReadContext_ACU } from '../template-vars/sql-query-var';
  * 剧情推进 — Task 执行引擎（排序/分组/上下文构建/单任务执行/运行时调度）+ 世界书内容获取
  * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
  */
-import { DEFAULT_PLOT_SETTINGS_ACU } from '../../../shared/defaults-json.js';
+import { DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../../shared/defaults-json.js';
 import { callApi_ACU, callApiWithPlotPreset_ACU, getApiConfigByPreset_ACU, isApiPresetUnresolvedError_ACU, isRetryableAiRequestError_ACU } from '../../ai/api-call';
 import { abortController_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, planningGuard_ACU, settings_ACU, tempPlotToSave_ACU, _set_tempPlotToSave_ACU, _set_currentJsonTableData_ACU, _set_pendingFinalGenerationGreenlights_ACU } from '../state-manager';
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../../data/gateways/character-gateway';
@@ -20,11 +20,11 @@ import { buildCombinedWorldbookContentByStrategy_ACU, collectCombinedWorldbookEn
 import { createPlotWorldbookReadContext_ACU, type PlotWorldbookReadContext_ACU } from './plot-worldbook-read-context';
 import { isDatabaseGeneratedLorebookEntry_ACU, resolveGeneratedEntriesForTable_ACU } from '../../worldbook/worldbook-placeholder-classification';
 
-import { hashUserInput_ACU, isEntryBlocked_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
-import { stripThinkingAndUiBlocks_ACU } from '../../../shared/text-thinking-utils';
+import { hashUserInput_ACU, isEntryBlocked_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, normalizeExcludeRules_ACU } from '../../../shared/utils';
+import { extractStoryContext_ACU } from '../../hybrid-algo-recall/story-context';
 import { ensurePlotTasksCompat_ACU, getPlotPromptContentByIdFromSettings_ACU, normalizePlotTask_ACU, normalizePlotTasks_ACU } from '../../plot/plot-logic';
 import { parseRandomTags_ACU, replaceRandomVariables_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, replaceDbSqlVariables } from '../template-vars';
-import { applyContextTagFilters_ACU, applyExcludeRulesToText_ACU } from '../helpers-context-tags';
+import { applyExcludeRulesToText_ACU } from '../helpers-context-tags';
 import { mergeAllIndependentTables_ACU } from '../helpers-data-merge';
 import { formatTableDataForLLM_ACU, formatOutlineTableForPlot_ACU, formatSummaryIndexForPlot_ACU, getSummaryIndexContentForPlot_ACU, unwrapEventOverviewShell_ACU } from './plot-data-format';
 import { getNormalizedPlotMessageRole_ACU, tryRenderPlotTemplateWithEjs_ACU, renderPlotTaskContentWithIsolatedVariables_ACU, extractPlotTagsFromResponse_ACU, inspectPlotTagExtraction_ACU, parseTagList_ACU, getPlotPlaceholderTagNames_ACU, buildPlotTagMapFromText_ACU, replacePlotTagPlaceholders_ACU, buildTaskWorldbookTriggerText_ACU, sortPlotTaskResults_ACU, aggregatePlotTaskTags_ACU, buildPlotSaveContentFromTaskResults_ACU, buildFinalPlotInjectionMessage_ACU } from './plot-tag-utils';
@@ -164,6 +164,16 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     return stageGroups;
   }
 
+  // 旧版自定义任务也可能沿用 defaultPlotTask，不能只按 ID 或显示名称放行。
+  function isBuiltInRecallTask_ACU(task: Record<string, any>): boolean {
+    return task.id === 'defaultPlotTask'
+      && task.extractTags === DEFAULT_PLOT_SETTINGS_ACU.extractTags
+      && !task.extractInjectTags && !task.finalDirectiveTemplate && !task.minLength
+      && task.promptGroup?.length === DEFAULT_PLOT_PROMPT_GROUP_ACU.length
+      && DEFAULT_PLOT_PROMPT_GROUP_ACU.every((segment, i) =>
+        segment.role === task.promptGroup[i]?.role && segment.content === task.promptGroup[i]?.content);
+  }
+
   function getEnabledPlotTasks_ACU(plotSettings: Record<string, any>) {
     return sortPlotTasksForRuntime_ACU(
       normalizePlotTasks_ACU(plotSettings)
@@ -216,8 +226,6 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     requestContext?.assertCurrent();
     const chat = requestContext?.history ?? getChatArray_ACU();
     let tableData = requestContext?.tableData ?? currentJsonTableData_ACU;
-    const contextTurnCount = plotSettings.contextTurnCount ?? 1;
-    let slicedContext: { role: string; content: string }[] = [];
     let contextEndIndex = (chat?.length || 0) - 1;
     // 真实 AI 占位不属于历史；当前 user 通过独立用户输入注入。
     while (contextEndIndex >= 0 && chat[contextEndIndex]?._qrf_plot_pending_placeholder) contextEndIndex--;
@@ -230,31 +238,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       ? chat.slice(0, contextEndIndex + 1).filter((message: any) => !message?._qrf_plot_pending_placeholder)
       : [];
 
-    if (contextTurnCount > 0) {
-      let aiCount = 0;
-      const extracted: { role: string; content: string }[] = [];
-
-      for (let i = contextEndIndex; i >= 0 && aiCount < contextTurnCount; i--) {
-        const msg = chat[i];
-        if (!msg) continue;
-        if (msg.is_user) continue;
-        if (msg._qrf_from_planning || msg._qrf_plot_pending_placeholder) continue;
-
-        let content = msg.mes;
-        const extractTags = (plotSettings.contextExtractTags || '').trim();
-        const extractRules = normalizeExtractRules_ACU(plotSettings.contextExtractRules, extractTags);
-        const excludeTags = (plotSettings.contextExcludeTags || '').trim();
-        const excludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, excludeTags);
-        if (extractTags || extractRules.length > 0 || excludeTags || excludeRules.length > 0) {
-          content = applyContextTagFilters_ACU(content, { extractTags, extractRules, excludeTags, excludeRules });
-        }
-
-        extracted.unshift({ role: 'assistant', content });
-        aiCount++;
-      }
-
-      slicedContext = extracted;
-    }
+    const slicedContext = extractStoryContext_ACU(chat ?? [], plotSettings);
 
     const historyAnchorText = String(runtimeOptions.inputForHash ?? userMessage ?? '');
     const historyLookupOptions = runtimeOptions.hasExistingUserMessage && historyAnchorText.trim()
@@ -390,22 +374,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       return text.replace(/\{\{([^{}]+)\}\}/g, (rawToken) => resolvedByToken.get(rawToken) ?? rawToken);
     };
 
-    const sanitizeHtml = (htmlString: string): string => {
-      if (!htmlString) return '';
-      return stripThinkingAndUiBlocks_ACU(String(htmlString))
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/?[^>]+(>|$)/g, '')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#039;/g, "'")
-        .replace(/&nbsp;/g, ' ')
-        .trim();
-    };
-
-    const formattedHistory = (slicedContext && Array.isArray(slicedContext) ? slicedContext : [])
-      .map(msg => `assistant："${sanitizeHtml(msg.content)}"`)
+    const formattedHistory = slicedContext
+      .map(text => `assistant："${text}"`)
       .join(' \n ');
 
     const contextInjectionText = formattedHistory && formattedHistory.trim()
@@ -908,7 +878,10 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
             lastErrorMessage = '任务回复标签提取失败。';
           }
           if (apiSucceeded) break;
-          sharedContext.reportWarning?.(`任务「${taskLabel}」的第 ${attemptIndex + 1} 次回复未通过验收：${lastErrorMessage}`);
+          // 默认召回只在最终放弃时提示一次，避免重试通知排队到下一轮。
+          if (!runtimeOptions.singleDefaultRecall || !lastTagFailureDiagnostics) {
+            sharedContext.reportWarning?.(`任务「${taskLabel}」的第 ${attemptIndex + 1} 次回复未通过验收：${lastErrorMessage}`);
+          }
         }
 
         if (attemptIndex < maxRetries - 1) {
@@ -949,6 +922,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           error: `任务回复验收失败且已耗尽重试次数：${lastErrorMessage}`,
           apiRetriesExhausted: false,
           validationRetriesExhausted: true,
+          tagValidationFailed: lastTagFailureDiagnostics !== null,
           attempts: attemptsUsed,
           stage: taskStage,
           order: normalizedTask.order ?? 0,
@@ -1254,6 +1228,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       };
     }
 
+    const singleDefaultRecall = !requestContext && !agentWorldbookControl
+      && enabledTasks.length === 1 && isBuiltInRecallTask_ACU(enabledTasks[0]);
     const stageGroups = groupPlotTasksByStage_ACU(enabledTasks);
     const historyTagMap = buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent || '', null);
 
@@ -1283,6 +1259,7 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
           relayTagMap: stageRelayTagMap,
           historyTagMap,
           historyLookupOptions,
+          singleDefaultRecall,
         });
       });
       const settled = await Promise.allSettled(operations);
@@ -1307,6 +1284,13 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
         });
       }
       const validationFailures = stageFailedResults.filter((result: any) => result.validationRetriesExhausted === true);
+      // 普通发送只有默认召回时，标签不完整就放弃这次召回。不要拼接残片或产生待保存记录。
+      if (singleDefaultRecall && validationFailures[0]?.tagValidationFailed) {
+        return {
+          finalMessage: null as string | null, successfulResults, failedResults, aggregatedTags,
+          enabledTaskCount: 1, skippedDefaultRecall: true,
+        };
+      }
       if (validationFailures.length > 0) {
         logError_ACU('[剧情推进] 任务回复验收重试耗尽，本轮剧情推进失败。', {
           stage: stageGroup.stage,
@@ -1718,13 +1702,32 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
   async function resolveAgentFinalPromptWorldbookNames_ACU(apiSettings: Record<string, any>): Promise<string[]> {
     let bookNames: string[] = [];
-    const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
-    const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
+    const agentControl = apiSettings?.agentWorldbookControl
+      && typeof apiSettings.agentWorldbookControl === 'object'
+      && !Array.isArray(apiSettings.agentWorldbookControl)
+      ? apiSettings.agentWorldbookControl
+      : null;
+    const agentScope = agentControl?.worldbookScope
+      && typeof agentControl.worldbookScope === 'object'
+      && !Array.isArray(agentControl.worldbookScope)
+      ? agentControl.worldbookScope
+      : null;
 
-    if (worldbookSource === 'manual') {
-      bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
+    if (agentScope) {
+      if (agentScope.source === 'manual') {
+        bookNames = Array.isArray(agentScope.manualSelection) ? agentScope.manualSelection : [];
+      } else {
+        bookNames = await resolveCharacterLorebookNamesStable_ACU();
+      }
     } else {
-      bookNames = await resolveCharacterLorebookNamesStable_ACU();
+      const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
+      const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
+
+      if (worldbookSource === 'manual') {
+        bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
+      } else {
+        bookNames = await resolveCharacterLorebookNamesStable_ACU();
+      }
     }
 
     return [...new Set<string>((Array.isArray(bookNames) ? bookNames : []).filter((name): name is string => typeof name === 'string' && !!name.trim()))];

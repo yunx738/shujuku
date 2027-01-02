@@ -1,6 +1,6 @@
 import type { TableDataObject_ACU } from './models/table-data';
 import { getRuntimeEffectiveSchema_ACU, parseDDLColumnInfos_ACU, parseDDLTableName } from './ddl-utils';
-import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, resolvePhysicalTableNames_ACU } from './sheet-identity';
+import { canonicalizeDisplayName_ACU, getPhysicalTableNameFromResolvedMap_ACU, PhysicalTableNameCollisionError_ACU, resolvePhysicalTableNames_ACU } from './sheet-identity';
 import { resolveEffectiveDDL } from './effective-ddl';
 import { rebindSqlReadIdentifiers_ACU } from './sql-mutation-table-rebind';
 import { mapSqlColumnIdentifiers_ACU } from './sql-identifier-mapper';
@@ -47,11 +47,128 @@ export interface SheetAliasMapResult_ACU {
   conflicts: Set<string>;
 }
 
+export type SheetTableAliasResolutionErrorReason_ACU =
+  | 'target_unavailable'
+  | 'target_alias_ambiguous'
+  | 'target_physical_missing'
+  | 'source_alias_ambiguous'
+  | 'source_alias_unresolved'
+  | 'no_target_candidate'
+  | 'multiple_target_candidates'
+  | 'many_to_one_conflict';
+
+export interface SheetTableAliasResolutionErrorDetails_ACU {
+  reason: SheetTableAliasResolutionErrorReason_ACU;
+  selector?: string;
+  sourceSheetKey?: string;
+  sourceSheetName?: string;
+}
+
 export class SheetTableAliasResolutionError_ACU extends Error {
-  constructor(message: string) {
+  readonly reason?: SheetTableAliasResolutionErrorReason_ACU;
+  readonly selector?: string;
+  readonly sourceSheetKey?: string;
+  readonly sourceSheetName?: string;
+
+  constructor(message: string, details?: SheetTableAliasResolutionErrorDetails_ACU) {
     super(message);
     this.name = 'SheetTableAliasResolutionError_ACU';
+    this.reason = details?.reason;
+    this.selector = details?.selector;
+    this.sourceSheetKey = details?.sourceSheetKey;
+    this.sourceSheetName = details?.sourceSheetName;
   }
+}
+
+type SheetLabel_ACU = { key: string; name?: string };
+
+/** 同一份原因和提示用于填表、换模板及提示词准备。先说原因与表名，避免日志截断后只剩候选清单。 */
+export function formatSheetIdentityFailure_ACU(
+  reason: SheetTableAliasResolutionErrorReason_ACU,
+  name: string,
+  candidates: SheetLabel_ACU[] = [],
+  location: '当前表格数据' | '当前模板' | '该楼层' = '当前表格数据',
+  sharedNames: string[] = [],
+): string {
+  switch (reason) {
+    case 'source_alias_unresolved':
+      return `当前表格数据或模板里找不到表「${name}」。`;
+    case 'no_target_candidate':
+      return location === '该楼层' ? `该楼层还没有表「${name}」。` : `${location}里找不到表「${name}」。`;
+    case 'target_unavailable':
+    case 'target_physical_missing':
+      return name ? `读不出当前表格数据中的表「${name}」。` : '读不出当前表格数据。';
+    case 'target_alias_ambiguous':
+    case 'source_alias_ambiguous':
+    case 'multiple_target_candidates':
+    case 'many_to_one_conflict': {
+      const seen = new Set<string>();
+      const duplicates = new Set<string>();
+      for (const candidate of candidates) {
+        const normalized = canonicalizeDisplayName_ACU(candidate.name);
+        if (seen.has(normalized)) duplicates.add(normalized);
+        seen.add(normalized);
+      }
+      const labels = candidates.map(({ key, name }) => {
+        const duplicate = name && duplicates.has(canonicalizeDisplayName_ACU(name));
+        return `「${name || key}」${duplicate ? `（${key}）` : ''}`;
+      });
+      const names = sharedNames.length ? `（共同名称：${sharedNames.map(value => `「${value}」`).join('、')}）` : '';
+      return `无法区分「${name}」对应的多张表${names}：${labels.join('、')}。请核对模板中的表名，让每张表只对应一张原表。`;
+    }
+  }
+}
+
+/** 同名或同音会在登记之前抛错；复用已有的全部候选，保留错误类型和原有字段。 */
+export function formatSheetNameCollision_ACU(error: PhysicalTableNameCollisionError_ACU): string {
+  const groups = new Map<string, Map<string, string>>();
+  for (const { physicalTableName, sheetNames, sheetKeys } of error.collisions) {
+    const names = groups.get(physicalTableName) ?? new Map<string, string>();
+    sheetKeys.forEach((key, i) => names.set(key, sheetNames[i]));
+    groups.set(physicalTableName, names);
+  }
+  return [...groups.values()].map(names => {
+    const candidates = [...names].map(([key, name]) => ({ key, name }));
+    return formatSheetIdentityFailure_ACU('target_alias_ambiguous', candidates[0].name, candidates);
+  }).join('') + '请重命名其中的表，让表名和拼音都不同。';
+}
+
+function sheetLabel_ACU(data: Record<string, unknown> | null | undefined, key: string): SheetLabel_ACU {
+  return { key, name: String((data?.[key] as { name?: string } | undefined)?.name || '').trim() };
+}
+
+function sheetResolutionError_ACU(
+  details: SheetTableAliasResolutionErrorDetails_ACU,
+  candidates: SheetLabel_ACU[] = [],
+  name = details.sourceSheetName || details.sourceSheetKey || details.selector || '',
+  aliases: string[] = [],
+): SheetTableAliasResolutionError_ACU {
+  const sharedNames = aliases.filter(alias => !alias.startsWith('sheet_') && alias !== canonicalizeDisplayName_ACU(name));
+  return new SheetTableAliasResolutionError_ACU(
+    formatSheetIdentityFailure_ACU(details.reason, name, candidates, '当前表格数据', sharedNames),
+    details,
+  );
+}
+
+function resolveNamesForRebind_ACU(data: Record<string, unknown>): Map<string, string> {
+  try {
+    return resolvePhysicalTableNames_ACU(data);
+  } catch (error) {
+    if (error instanceof PhysicalTableNameCollisionError_ACU) error.message = formatSheetNameCollision_ACU(error);
+    throw error;
+  }
+}
+
+export interface UnmatchedSheetTableAliasEntry_ACU {
+  selector: string;
+  sourceSheetKey: string;
+  sourceSheetName: string;
+  reason: 'no_target_candidate';
+}
+
+export interface RebindSheetKeysDetailedResult_ACU {
+  reboundSheetKeys: string[];
+  unmatchedSourceSheets: UnmatchedSheetTableAliasEntry_ACU[];
 }
 
 export interface ReadQueryResolveResult_ACU {
@@ -180,24 +297,79 @@ export function resolveHistoricalSheetKeyMigrations_ACU(
   return migrations;
 }
 
+function collectDeclaredSheetAliases_ACU(
+  sheetKey: string,
+  sheet: unknown,
+  physicalName: string,
+): string[] {
+  const sheetObj = sheet && typeof sheet === 'object' ? (sheet as Record<string, any>) : null;
+  const declaredAliases = Array.isArray(sheetObj?.sourceData?.tableAliases) ? sheetObj.sourceData.tableAliases : [];
+  const rawAliases = [
+    parseDDLTableName(String(sheetObj?.sourceData?.ddl || '')),
+    physicalName,
+    ...declaredAliases,
+    sheetKey,
+    sheetObj?.uid,
+    sheetObj?.name,
+  ];
+  return [...new Set(rawAliases.map(alias => canonicalizeSheetTableAlias_ACU(alias)).filter(Boolean))];
+}
+
+// 登记表只保留冲突标记。仅在报错时，用原来的名称集合找回所有声明该名称的表。
+function aliasCandidates_ACU(
+  data: Record<string, unknown> | null | undefined,
+  physicalNames: Map<string, string>,
+  aliases: string[],
+): SheetLabel_ACU[] {
+  const candidates: SheetLabel_ACU[] = [];
+  for (const [key, physicalName] of physicalNames) {
+    const declared = collectDeclaredSheetAliases_ACU(key, data?.[key], physicalName);
+    if (aliases.some(alias => declared.includes(alias))) candidates.push(sheetLabel_ACU(data, key));
+  }
+  return candidates;
+}
+
+function unavailableSheetName_ACU(data: Record<string, unknown> | null | undefined, selector: string): string {
+  if (!data || !selector) return selector;
+  const direct = sheetLabel_ACU(data, selector);
+  if (direct.name) return direct.name;
+  try {
+    const matches = aliasCandidates_ACU(data, resolvePhysicalTableNames_ACU(data), [canonicalizeSheetTableAlias_ACU(selector)]);
+    return matches.length === 1 ? matches[0].name || matches[0].key : selector;
+  } catch {
+    // 不能让原表读取失败覆盖已经确定的目标不可用错误。
+    return selector;
+  }
+}
+
 /**
  * Rebinds scheduling-time table selectors to sheet keys in a later snapshot by
  * using the same conflict-safe alias registry as SQL readers and writers.
  * Selectors may be sheet keys, uid values, display names, pinyin physical names,
  * or author DDL table names. Ambiguous and unprovable aliases fail closed.
+ *
+ * When `options.collectUnmatchedTarget` is true, selectors that uniquely resolve
+ * in `sourceData` and have zero candidates (and no alias conflicts) in `targetData`
+ * are collected into `unmatchedSourceSheets` instead of throwing. All ambiguity,
+ * many-to-one, multiple-candidate, unresolved-source, and unavailable-target cases
+ * remain fail closed.
  */
-export function rebindSheetKeysThroughTableAliases_ACU(
+export function rebindSheetKeysThroughTableAliasesDetailed_ACU(
   selectors: readonly string[],
   sourceData: TableDataObject_ACU | Record<string, unknown> | null | undefined,
   targetData: TableDataObject_ACU | Record<string, unknown> | null | undefined,
-): string[] {
+  options?: {
+    collectUnmatchedTarget?: boolean;
+  },
+): RebindSheetKeysDetailedResult_ACU {
   if (!targetData || typeof targetData !== 'object') {
-    throw new SheetTableAliasResolutionError_ACU('表身份重绑定失败：当前基底不可用。');
+    const selector = String(selectors?.find(value => String(value || '').trim()) || '').trim();
+    throw sheetResolutionError_ACU({ reason: 'target_unavailable' }, [], unavailableSheetName_ACU(sourceData, selector));
   }
   const sourcePhysicalNames = sourceData && typeof sourceData === 'object'
-    ? resolvePhysicalTableNames_ACU(sourceData)
+    ? resolveNamesForRebind_ACU(sourceData)
     : new Map<string, string>();
-  const targetPhysicalNames = resolvePhysicalTableNames_ACU(targetData);
+  const targetPhysicalNames = resolveNamesForRebind_ACU(targetData);
   const targetSheetKeyByPhysicalName = new Map<string, string>();
   for (const [sheetKey, physicalName] of targetPhysicalNames) {
     targetSheetKeyByPhysicalName.set(canonicalizeSheetTableAlias_ACU(physicalName), sheetKey);
@@ -205,6 +377,8 @@ export function rebindSheetKeysThroughTableAliases_ACU(
   const sourceRegistry = buildSheetTableAliasMap_ACU([sourceData], { includeExtendedAliases: true });
   const targetRegistry = buildSheetTableAliasMap_ACU([targetData], { includeExtendedAliases: true });
   const rebound: string[] = [];
+  const unmatchedSourceSheets: UnmatchedSheetTableAliasEntry_ACU[] = [];
+  const seenUnmatchedSourceKeys = new Set<string>();
   const sourceOwnerByTargetKey = new Map<string, string>();
   for (const rawSelector of selectors || []) {
     const selector = String(rawSelector || '').trim();
@@ -218,17 +392,28 @@ export function rebindSheetKeysThroughTableAliases_ACU(
       : normalized;
 
     if (targetRegistry.conflicts.has(normalized)) {
-      throw new SheetTableAliasResolutionError_ACU(`表身份重绑定存在歧义：别名「${selector}」同时指向多张物理表。`);
+      throw sheetResolutionError_ACU(
+        { reason: 'target_alias_ambiguous', selector },
+        aliasCandidates_ACU(targetData, targetPhysicalNames, [normalized]),
+        sheetLabel_ACU(sourceData, sourceOwner).name || selector, [normalized],
+      );
     }
     const directTargetPhysicalName = targetRegistry.aliases.get(normalized);
     if (directTargetPhysicalName) {
       const directTargetSheetKey = targetSheetKeyByPhysicalName.get(canonicalizeSheetTableAlias_ACU(directTargetPhysicalName));
       if (!directTargetSheetKey) {
-        throw new SheetTableAliasResolutionError_ACU(`表身份重绑定失败：别名「${selector}」对应的物理表不在当前基底中。`);
+        throw sheetResolutionError_ACU(
+          { reason: 'target_physical_missing', selector }, [],
+          sheetLabel_ACU(sourceData, sourceOwner).name || selector,
+        );
       }
       const directOwner = sourceOwnerByTargetKey.get(directTargetSheetKey);
       if (directOwner && directOwner !== sourceOwner) {
-        throw new SheetTableAliasResolutionError_ACU(`表身份重绑定存在多对一冲突：${directOwner}、${sourceOwner} 同时指向 ${directTargetSheetKey}。`);
+        throw sheetResolutionError_ACU(
+          { reason: 'many_to_one_conflict', selector },
+          [directOwner, sourceOwner].map(key => sheetLabel_ACU(sourceData, key)),
+          sheetLabel_ACU(targetData, directTargetSheetKey).name || directTargetSheetKey,
+        );
       }
       sourceOwnerByTargetKey.set(directTargetSheetKey, sourceOwner);
       if (!rebound.includes(directTargetSheetKey)) rebound.push(directTargetSheetKey);
@@ -236,40 +421,119 @@ export function rebindSheetKeysThroughTableAliases_ACU(
     }
 
     if (sourceRegistry.conflicts.has(normalized)) {
-      throw new SheetTableAliasResolutionError_ACU(`表身份重绑定存在歧义：调度快照中的别名「${selector}」同时指向多张物理表。`);
+      throw sheetResolutionError_ACU(
+        { reason: 'source_alias_ambiguous', selector }, aliasCandidates_ACU(sourceData, sourcePhysicalNames, [normalized]),
+      );
     }
     const sourcePhysicalName = sourceRegistry.aliases.get(normalized);
     if (!sourcePhysicalName) {
-      throw new SheetTableAliasResolutionError_ACU(`表身份重绑定失败：无法解析别名「${selector}」。`);
+      throw sheetResolutionError_ACU({ reason: 'source_alias_unresolved', selector });
     }
+    const resolvedSourceSheetKey = [...sourcePhysicalNames].find(
+      ([, physicalName]) => canonicalizeSheetTableAlias_ACU(physicalName) === canonicalizeSheetTableAlias_ACU(sourcePhysicalName),
+    )?.[0];
+    const sourceSheetName = resolvedSourceSheetKey && sourceData && typeof sourceData === 'object'
+      ? String((sourceData as Record<string, any>)[resolvedSourceSheetKey]?.name || '').trim()
+      : '';
     const sourceAliases = [...sourceRegistry.aliases.entries()]
       .filter(([, physicalName]) => canonicalizeSheetTableAlias_ACU(physicalName) === canonicalizeSheetTableAlias_ACU(sourcePhysicalName))
       .map(([alias]) => alias);
     const ambiguousAliases = sourceAliases.filter(alias => targetRegistry.conflicts.has(alias));
     if (ambiguousAliases.length > 0) {
-      throw new SheetTableAliasResolutionError_ACU(`表身份重绑定存在歧义：别名「${ambiguousAliases[0]}」在当前基底中同时指向多张物理表。`);
+      throw sheetResolutionError_ACU(
+        { reason: 'target_alias_ambiguous', selector, sourceSheetKey: resolvedSourceSheetKey, sourceSheetName },
+        aliasCandidates_ACU(targetData, targetPhysicalNames, ambiguousAliases),
+        sourceSheetName || resolvedSourceSheetKey || selector, ambiguousAliases,
+      );
     }
     const targetCandidates = new Set(
       sourceAliases
         .map(alias => targetRegistry.aliases.get(alias) && canonicalizeSheetTableAlias_ACU(targetRegistry.aliases.get(alias)))
         .filter((physicalName): physicalName is string => Boolean(physicalName)),
     );
-    if (targetCandidates.size !== 1) {
-      const reason = targetCandidates.size === 0 ? '无法证明其在当前基底中的对应表' : '多个别名证据指向不同物理表';
-      throw new SheetTableAliasResolutionError_ACU(`表身份重绑定失败：别名「${selector}」${reason}。`);
+    if (targetCandidates.size === 0) {
+      if (options?.collectUnmatchedTarget && resolvedSourceSheetKey) {
+        const declaredAliases = collectDeclaredSheetAliases_ACU(
+          resolvedSourceSheetKey,
+          sourceData && typeof sourceData === 'object' ? (sourceData as Record<string, any>)[resolvedSourceSheetKey] : null,
+          sourcePhysicalName,
+        );
+        const isConflictingBridgeAlias = (alias: string) => sourceRegistry.conflicts.has(alias)
+          && (targetRegistry.aliases.has(alias) || targetRegistry.conflicts.has(alias));
+        const conflictingBridgeAlias = declaredAliases.find(isConflictingBridgeAlias);
+        if (conflictingBridgeAlias) {
+          // 判定只需要一个命中；提示还要列出同一原表的其余重名候选。
+          const bridgeAliases = declaredAliases.filter(isConflictingBridgeAlias);
+          throw sheetResolutionError_ACU(
+            { reason: 'source_alias_ambiguous', selector, sourceSheetKey: resolvedSourceSheetKey, sourceSheetName },
+            aliasCandidates_ACU(sourceData, sourcePhysicalNames, bridgeAliases),
+            sourceSheetName || resolvedSourceSheetKey, bridgeAliases,
+          );
+        }
+        if (!seenUnmatchedSourceKeys.has(resolvedSourceSheetKey)) {
+          seenUnmatchedSourceKeys.add(resolvedSourceSheetKey);
+          unmatchedSourceSheets.push({
+            selector,
+            sourceSheetKey: resolvedSourceSheetKey,
+            sourceSheetName,
+            reason: 'no_target_candidate',
+          });
+        }
+        continue;
+      }
+      throw sheetResolutionError_ACU({
+        reason: 'no_target_candidate',
+        selector,
+        sourceSheetKey: resolvedSourceSheetKey,
+        sourceSheetName,
+      });
+    }
+    if (targetCandidates.size > 1) {
+      throw sheetResolutionError_ACU(
+        { reason: 'multiple_target_candidates', selector, sourceSheetKey: resolvedSourceSheetKey, sourceSheetName },
+        [...targetCandidates].map(name => sheetLabel_ACU(targetData, targetSheetKeyByPhysicalName.get(name) || name)),
+      );
     }
     const targetPhysicalName = [...targetCandidates][0];
     const targetSheetKey = targetSheetKeyByPhysicalName.get(targetPhysicalName);
-    if (!targetSheetKey) throw new SheetTableAliasResolutionError_ACU(`表身份重绑定失败：别名「${selector}」对应的物理表不在当前基底中。`);
-    const sourceSheetKey = [...sourcePhysicalNames].find(([, physicalName]) => canonicalizeSheetTableAlias_ACU(physicalName) === canonicalizeSheetTableAlias_ACU(sourcePhysicalName))?.[0] || normalized;
+    if (!targetSheetKey) {
+      throw sheetResolutionError_ACU({
+        reason: 'target_physical_missing',
+        selector,
+        sourceSheetKey: resolvedSourceSheetKey,
+        sourceSheetName,
+      });
+    }
+    const sourceSheetKey = resolvedSourceSheetKey || normalized;
     const existingOwner = sourceOwnerByTargetKey.get(targetSheetKey);
     if (existingOwner && existingOwner !== sourceSheetKey) {
-      throw new SheetTableAliasResolutionError_ACU(`表身份重绑定存在多对一冲突：${existingOwner}、${sourceSheetKey} 同时指向 ${targetSheetKey}。`);
+      throw sheetResolutionError_ACU(
+        { reason: 'many_to_one_conflict', selector, sourceSheetKey: resolvedSourceSheetKey, sourceSheetName },
+        [existingOwner, sourceSheetKey].map(key => sheetLabel_ACU(sourceData, key)),
+        sheetLabel_ACU(targetData, targetSheetKey).name || targetSheetKey,
+      );
     }
     sourceOwnerByTargetKey.set(targetSheetKey, sourceSheetKey);
     if (!rebound.includes(targetSheetKey)) rebound.push(targetSheetKey);
   }
-  return rebound;
+  return {
+    reboundSheetKeys: rebound,
+    unmatchedSourceSheets,
+  };
+}
+
+/**
+ * Rebinds scheduling-time table selectors to sheet keys in a later snapshot by
+ * using the same conflict-safe alias registry as SQL readers and writers.
+ * Selectors may be sheet keys, uid values, display names, pinyin physical names,
+ * or author DDL table names. Ambiguous and unprovable aliases fail closed.
+ */
+export function rebindSheetKeysThroughTableAliases_ACU(
+  selectors: readonly string[],
+  sourceData: TableDataObject_ACU | Record<string, unknown> | null | undefined,
+  targetData: TableDataObject_ACU | Record<string, unknown> | null | undefined,
+): string[] {
+  return rebindSheetKeysThroughTableAliasesDetailed_ACU(selectors, sourceData, targetData).reboundSheetKeys;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { getSelectedProfileCode_ACU } from '../../../shared/profile-selection';
 /**
  * service/template/chat-scope/chat-scope-template.ts
  * Template Scope 管理 + Global Template（B+C 组）
@@ -22,8 +23,10 @@ import { readIsolatedTagData_ACU, readLegacyIndependentData_ACU, readLegacyStand
 import { normalizeChatScopedConfigSource_ACU, normalizeGuideData_ACU, parseReadableSheetSource_ACU } from './chat-scope-base';
 // 循环 import — 运行时安全（无模块级立即执行代码）
 import { migrateLegacyTemplateScopeForCurrentChat_ACU, clearChatSheetGuideDataForIsolationKey_ACU, getChatSheetGuideDataForIsolationKey_ACU, buildChatSheetGuideDataFromTemplateObj_ACU, setChatSheetGuideDataForIsolationKey_ACU } from './chat-scope-guide';
+import { resolvePreviousChatTemplateForArchive_ACU } from './chat-scope-guide';
 import { sanitizeChatSheetsObject_ACU } from './chat-scope-sheet';
 import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
+import { isExplicitGlobalGuide_ACU, markGuideFollowingGlobal_ACU } from './chat-scope-global';
 
   export function normalizeTemplateScopeMode_ACU(mode: string) {
       if (mode === 'chat_override') return 'chat_override';
@@ -302,7 +305,7 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
   }
 
   function getChatTemplateArchiveEntries_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU() } = {}) {
-      const container = getChatScopedConfigContainer_ACU(chat);
+      const container = peekChatScopedConfigContainer_ACU(chat);
       const rawSlots = container?.templateArchives;
       if (!rawSlots || typeof rawSlots !== 'object' || Array.isArray(rawSlots)) return [];
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
@@ -406,14 +409,18 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
   }
 
 
-  export function getCurrentChatTemplateScopeState_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}): any | null {
-      const container = readOnly ? peekChatScopedConfigContainer_ACU(chat, { strict: true }) : getChatScopedConfigContainer_ACU(chat);
+  // true 保留事务快照的严格校验；日常读取只禁止迁移落盘，仍允许旧版回退。
+  export type TemplateReadOnly_ACU = boolean | 'lenient';
+
+  export function getCurrentChatTemplateScopeState_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), readOnly = 'lenient' as TemplateReadOnly_ACU } = {}): any | null {
+      const strict = readOnly === true;
+      const container = readOnly ? peekChatScopedConfigContainer_ACU(chat, { strict }) : getChatScopedConfigContainer_ACU(chat);
       const rawSlots = container?.template;
       if (!rawSlots || typeof rawSlots !== 'object' || Array.isArray(rawSlots)) return null;
 
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       let rawState = (rawSlots as Record<string, any>)[normalizedKey];
-      if (readOnly && Object.prototype.hasOwnProperty.call(rawSlots, normalizedKey)) {
+      if (strict && Object.prototype.hasOwnProperty.call(rawSlots, normalizedKey)) {
           if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)
               || rawState.mode !== undefined && !['inherit_global', 'chat_override', 'preset_link'].includes(rawState.mode)
               || rawState.isolationKey !== undefined && rawState.isolationKey !== normalizedKey) {
@@ -462,12 +469,12 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
       return getDefaultTemplateSnapshot_ACU();
   }
 
-  function materializePresetLinkScopeState_ACU(scopeState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), readOnly = false } = {}): any | null {
+  function materializePresetLinkScopeState_ACU(scopeState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), readOnly = false as TemplateReadOnly_ACU } = {}): any | null {
       const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
       const normalizedState = normalizeChatTemplateScopeState_ACU(scopeState, { isolationKey: normalizedKey });
       if (normalizedState.mode !== 'preset_link') return null;
       const linkedPresetName = normalizeTemplatePresetSelectionValue_ACU(normalizedState.presetName || '');
-      const snapshot = resolveSnapshotForPresetName_ACU(linkedPresetName, { readOnly });
+      const snapshot = resolveSnapshotForPresetName_ACU(linkedPresetName, { readOnly: readOnly === true });
       if (!snapshot?.templateStr || !snapshot?.templateObj) return null;
       const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(snapshot.templateObj, { stripSeedRows: false });
       const templateState = buildChatTemplateScopeStateFromCurrent_ACU({
@@ -521,7 +528,7 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
       }, { isolationKey: normalizedKey });
   }
 
-  export function setCurrentChatTemplateScopeState_ACU(templateState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), reason = '' } = {}): any | null {
+  export function setCurrentChatTemplateScopeState_ACU(templateState: Record<string, any>, { isolationKey = getCurrentIsolationKey_ACU(), reason = '', previousTemplate = undefined as Record<string, any> | null | undefined } = {}): any | null {
       const chat = getChatArray_ACU();
       const first = getChatFirstLayerMessage_ACU(chat);
       if (!first) return null;
@@ -555,7 +562,11 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
           ? (container.template as Record<string, any>)[normalizedKey]
           : null;
 
-      archiveTemplateStateIntoContainer_ACU(container, currentRawState, {
+      const previous = previousTemplate !== undefined ? previousTemplate
+          : currentRawState?.mode === 'chat_override' && currentRawState.templateStr
+          ? currentRawState
+          : resolvePreviousChatTemplateForArchive_ACU(chat, normalizedKey);
+      archiveTemplateStateIntoContainer_ACU(container, previous, {
           isolationKey: normalizedKey,
           nextTemplateState: normalizedState,
           reason,
@@ -579,6 +590,10 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
 
       const hasPayload = Object.keys(container).some(key => key !== 'version');
       setChatScopedConfigContainer_ACU(chat, hasPayload ? container : null);
+      // 只有协调完成后的两种翻转需要保留指引身份；普通清除覆盖不改变旧行为。
+      if (isExplicitGlobalGuide_ACU({ templateScopeMode: normalizedState.mode, reason })) {
+          markGuideFollowingGlobal_ACU(chat, normalizedKey, reason);
+      }
 
       return getCurrentChatTemplateScopeState_ACU({ chat, isolationKey: normalizedKey });
   }
@@ -729,9 +744,8 @@ import { normalizeIsolationCode_ACU } from '../../../shared/data-constants';
   }
 
   export function getGlobalTemplateSnapshotForCurrentProfile_ACU({ readOnly = false } = {}) {
-      const code = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || '');
       const previousTemplate = TABLE_TEMPLATE_ACU;
-      const savedTemplate = readProfileTemplateFromStorage_ACU(code);
+      const savedTemplate = readProfileTemplateFromStorage_ACU(getSelectedProfileCode_ACU());
       const source = savedTemplate || DEFAULT_TABLE_TEMPLATE_ACU;
       let snapshot = sanitizeTemplateSnapshotForChat_ACU(readOnly
           ? parseReadableSheetSource_ACU(source)

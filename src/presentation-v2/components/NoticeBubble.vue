@@ -122,8 +122,12 @@ const tone = computed(() => {
   return props.task?.kind || "info";
 });
 
-/** 错误始终显示真实内容，不受桌宠工作内容开关影响。 */
-const showRealContent = computed(() => props.showRealWork || tone.value === "error");
+/** 错误与显式要求直出的提醒始终显示真实内容，不受桌宠工作内容开关影响。 */
+const showRealContent = computed(() =>
+  props.showRealWork
+  || tone.value === "error"
+  || (props.slide?.type === "notice" && props.slide.notice.alwaysShowContent === true),
+);
 
 /** 调用方随通知或任务传入的业务错误码（如续写的 CONTINUATION_*），只在错误气泡展示。 */
 const noticeCode = computed(() => {
@@ -156,10 +160,10 @@ const errorHint = computed<LogErrorHint | null>(() => {
   if (hint.id === "generic") {
     return {
       ...hint,
-      summary: "请到「高级工具」→「运行日志」查看完整报错详情。",
+      summary: "请到「运行日志」页查看完整报错详情。",
       steps: [
-        "打开插件「高级工具」→「运行日志」，查看相邻日志中的完整报错与上下文。",
-        "如果反复出现，到「高级工具」→「运行日志」点「导出」，把日志连同复现步骤反馈给作者。",
+        "打开插件「运行日志」页，查看相邻日志中的完整报错与上下文。",
+        "如果反复出现，到「运行日志」页点「导出」，把日志连同复现步骤反馈给作者。",
       ],
     };
   }

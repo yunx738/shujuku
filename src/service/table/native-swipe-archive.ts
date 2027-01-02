@@ -1,7 +1,15 @@
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { inspectTailSwipe_ACU, readTailSwipe_ACU } from '../../data/gateways/chat-message-snapshot';
 import { NATIVE_SWIPE_TABLE_FIELD_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { peekChatScopedConfigContainer_ACU } from '../../data/storage/chat-history';
+import {
+  captureChatOperationScope_ACU,
+  chatOperationScopeMatches_ACU,
+  type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
+import { getFrameSheetCheckpointRecords_ACU } from './storage-frame-v2-sheet-events';
+import type { TableCheckpointV2_ACU } from './storage-frame-v2-types';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
 export type SwipeTag_ACU = NonNullable<ReturnType<typeof readIsolatedTagData_ACU>>;
@@ -45,6 +53,7 @@ export interface NativeSwipeStateFieldPatch_ACU {
 }
 
 export interface NativeSwipeWriteReconcileOptions_ACU {
+  mergedCheckpoint?: TableCheckpointV2_ACU;
   beforeChat: any[];
   afterChat: any[];
   isolationKey: string;
@@ -127,16 +136,71 @@ export function computeSwipeFingerprint_ACU(chat: any[], isolationKey: string): 
   return getTableDataFingerprint_ACU(readSwipeFrames_ACU(chat, isolationKey).map(tag => stripSwipeVectorMirror_ACU(tag)));
 }
 
+function isManualRebaseTimelineEvent_ACU(
+  event: NonNullable<SwipeTag_ACU['storageFrame']['sheetTimelineEvents']>[number] | undefined,
+): boolean {
+  return event?.checkpoint?.kind === 'sheet_full'
+    && event.checkpoint.reason === 'manual'
+    && event.checkpoint.timeline?.kind === 'sheet_rebase';
+}
+
+function isArchiveMigratedHiddenTimelineEvents_ACU(tag: SwipeTag_ACU): boolean {
+  const events = tag.storageFrame?.sheetTimelineEvents;
+  if (!events || events.length === 0) return true;
+  return events.every(event => (
+    (event?.checkpoint?.reason === 'integrity_repair'
+      && event?.checkpoint?.timeline?.kind === 'sheet_hide'
+      && event?.checkpoint?.timeline?.afterSeq === 0)
+    || isManualRebaseTimelineEvent_ACU(event)
+  ));
+}
+
+/** 精确识别当前 storageFrame.checkpoint 本身是否由「以当前表格建立新存档」创建（不依赖 recoveryBackup 兜底）。 */
+export function isCurrentTableArchiveTag_ACU(tag: SwipeTag_ACU | null | undefined): boolean {
+  if (!tag || !isV2TagData_ACU(tag)) return false;
+  const { checkpoint, perSheetCheckpoints, manualRefillProgress, newColumnProgress } = tag.storageFrame;
+  if (manualRefillProgress || checkpoint?.manualRefillProgress || newColumnProgress
+    || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return false;
+  if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'integrity_repair') return false;
+  if (checkpoint.archiveProvenance?.kind !== 'current_table_archive') return false;
+  if (Object.keys(perSheetCheckpoints || {}).length > 0) return false;
+  return isArchiveMigratedHiddenTimelineEvents_ACU(tag);
+}
+
 /** Remove reply-local edits while keeping storage anchors needed by the normal fill path. */
 export function rollTailTag_ACU(tag: SwipeTag_ACU | null): SwipeTag_ACU | null | undefined {
   if (!tag) return null;
-  if (!isV2TagData_ACU(tag) || tag.storageFrame.manualRefillProgress || tag.storageFrame.checkpoint?.manualRefillProgress
-    || tag.storageFrame.sheetTimelineEvents?.length || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
+  if (!isV2TagData_ACU(tag) || tag.storageFrame.checkpoint?.manualRefillProgress
+    || tag.storageFrame.newColumnProgress
+    || tag.compatTransitionCheckpoint || tag.spv79TransitionCheckpoint) return undefined;
+  const remainingTimelineEvents = tag.storageFrame.sheetTimelineEvents?.filter(event => !isManualRebaseTimelineEvent_ACU(event));
+  if (isCurrentTableArchiveTag_ACU(tag)) {
+    const { checkpoint, logEntries } = tag.storageFrame;
+    return {
+      ...tag,
+      storageFrame: {
+        version: 2,
+        logEntries: [],
+        checkpoint,
+        ...(remainingTimelineEvents?.length ? { sheetTimelineEvents: structuredClone(remainingTimelineEvents) } : {}),
+        headRevision: logEntries[0] ? logEntries[0].parentRevision : tag.storageFrame.headRevision,
+      },
+    };
+  }
+  if (remainingTimelineEvents?.length) return undefined;
   const { checkpoint, perSheetCheckpoints, summaryVectorIndexFrame, logEntries } = tag.storageFrame;
+  // 无锚点的批末帧随整批撤销；追平游标与同批日志一起退回，不能单独保留。
+  const progress = tag.storageFrame.manualRefillProgress;
+  if (progress && (checkpoint || Object.keys(perSheetCheckpoints || {}).length
+    || progress.kind !== 'manual_refill' || progress.mode !== 'catch_up'
+    || !logEntries.some(entry => entry.targetMessageIndex === progress.completedUntilMessageIndex))) return undefined;
   if (checkpoint?.kind === 'full' && checkpoint.reason === 'compaction') return undefined;
-  const initialFill = checkpoint?.kind === 'full' && checkpoint.reason === 'init'
-    && Boolean(checkpoint.event?.filledSheetKeys?.length || checkpoint.event?.groupKeys?.length);
-  if (initialFill) return Object.keys(perSheetCheckpoints || {}).length ? undefined : null;
+  const discardableFullCheckpoint = checkpoint?.kind === 'full' && (
+    checkpoint.reason === 'manual'
+    || (checkpoint.reason === 'init'
+      && Boolean(checkpoint.event?.filledSheetKeys?.length || checkpoint.event?.groupKeys?.length))
+  );
+  if (discardableFullCheckpoint) return Object.keys(perSheetCheckpoints || {}).length ? undefined : null;
   if (!checkpoint && !Object.keys(perSheetCheckpoints || {}).length) return null;
   return {
     ...tag,
@@ -397,8 +461,115 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
     const beforeFp = m < beforeChat.length ? computeSwipeFingerprint_ACU(beforeChat, isolationKey) : '';
     const afterFp = computeSwipeFingerprint_ACU(afterChat, isolationKey);
     const activeEntry = archive ? archive.entries.find(entry => entry.body === archive.activeBody) : undefined;
-    const onlyTailChanged = changedIndices.every(i => i === m);
-    const rolledAfterTail = afterTag === null ? null : (isV2TagData_ACU(afterTag) ? rollTailTag_ACU(afterTag) : undefined);
+    const changed = targetIndex !== undefined && targetIndex >= 0 && targetIndex < m ? targetIndex : m;
+    const changedTag = changed === m ? afterTag : readIsolatedTagData_ACU(afterChat[changed], isolationKey);
+    const rolledAfterTail = changed === m ? rollTailTag_ACU(afterTag) : undefined;
+    // 带追平进度的更正不能反推共同起点。新候选还没有自己的帧时，写前帧就是共同起点。
+    const canSyncCandidateCheckpoint = () => {
+      if (!archive || archive.entries.length < 2 || !selected || selected.swipes.length < 2 || targetIndex !== changed) return false;
+      const beforeTag = stripSwipeVectorMirror_ACU(readIsolatedTagData_ACU(beforeChat[changed], isolationKey));
+      const nextTag = stripSwipeVectorMirror_ACU(changedTag);
+      if (!beforeTag || !nextTag || !isV2TagData_ACU(beforeTag) || !isV2TagData_ACU(nextTag)) return false;
+      const before = beforeTag.storageFrame;
+      const next = nextTag.storageFrame;
+      if (before.checkpoint?.kind !== 'full' || next.checkpoint?.kind !== 'full') return false;
+      // 只允许真实追加的存档更正改变前缀。普通前楼改写仍作废整个归档。
+      if (changed !== m) {
+        const last = next.logEntries[next.logEntries.length - 1];
+        if (last?.ownerMessageIndex === undefined || last.targetMessageIndex !== changed
+          || !Number.isInteger(last.ownerMessageIndex) || last.ownerMessageIndex < 0 || last.ownerMessageIndex >= changed
+          || !beforeChat[last.ownerMessageIndex] || beforeChat[last.ownerMessageIndex].is_user
+          || !last.operations.length || !last.operations.every(op => op.kind === 'row_upsert' || op.kind === 'row_delete')) return false;
+      }
+      const tagMatchesExceptFrameFields = (omitFrameFields: readonly (keyof SwipeTag_ACU['storageFrame'])[]) => {
+        const project = (tag: SwipeTag_ACU) => {
+          const frameCopy: Record<string, unknown> = { ...tag.storageFrame };
+          for (const field of omitFrameFields) delete frameCopy[field];
+          return { ...tag, storageFrame: frameCopy };
+        };
+        return swipeEqual_ACU(project(beforeTag), project(nextTag));
+      };
+      const isColumnProgressValid = (maxFloor?: number, allowedKeys?: ReadonlySet<string>) => {
+        if (swipeEqual_ACU(before.newColumnProgress, next.newColumnProgress)) return true;
+        if (!next.newColumnProgress || typeof next.newColumnProgress !== 'object' || Array.isArray(next.newColumnProgress)) return false;
+        const beforeMap = before.newColumnProgress ?? {};
+        if (before.newColumnProgress === undefined && Object.keys(next.newColumnProgress).length === 0) return false;
+        if (Object.keys(beforeMap).some(key => !Object.prototype.hasOwnProperty.call(next.newColumnProgress, key))) return false;
+        return Object.entries(next.newColumnProgress).every(([key, nextCols]) => {
+          if (Object.prototype.hasOwnProperty.call(beforeMap, key) && swipeEqual_ACU(beforeMap[key], nextCols)) return true;
+          if (allowedKeys && !allowedKeys.has(key)) return false;
+          const prevCols = beforeMap[key] ?? before.checkpoint?.scheduleSummary?.[key]?.newColumns;
+          if (!Array.isArray(prevCols) || !Array.isArray(nextCols) || prevCols.length !== nextCols.length) return false;
+          return nextCols.every((curr, index) => {
+            const prev = prevCols[index];
+            return !!curr && !!prev
+              && curr.header === prev.header
+              && curr.addedAiFloor === prev.addedAiFloor
+              && curr.targetAiFloor === prev.targetAiFloor
+              && curr.completedAiFloor >= prev.completedAiFloor
+              && curr.completedAiFloor <= prev.targetAiFloor
+              && (maxFloor === undefined || curr.completedAiFloor <= Math.max(prev.completedAiFloor, maxFloor))
+              && !(curr.autoPending && !prev.autoPending);
+          });
+        });
+      };
+      if (!next.logEntries.length) {
+        if (options.mergedCheckpoint !== next.checkpoint || next.perSheetCheckpoints !== undefined) return false;
+        let expectedHidden;
+        try {
+          expectedHidden = getFrameSheetCheckpointRecords_ACU(before)
+            .map(record => record.checkpoint)
+            .filter(cp => cp.timeline?.kind === 'sheet_hide' && !next.checkpoint!.data?.[cp.sheetKey]);
+        } catch {
+          return false;
+        }
+        const expectedTimelineEvents = expectedHidden.length
+          ? expectedHidden.map((checkpoint, ordinal) => ({ ordinal, checkpoint }))
+          : undefined;
+        const refillProgressValid = swipeEqual_ACU(before.manualRefillProgress, next.manualRefillProgress)
+          || (next.manualRefillProgress?.kind === 'manual_refill'
+            && next.manualRefillProgress.completedUntilMessageIndex === m);
+        return swipeEqual_ACU(next.sheetTimelineEvents, expectedTimelineEvents)
+          && refillProgressValid
+          && isColumnProgressValid()
+          && tagMatchesExceptFrameFields([
+            'checkpoint',
+            'headRevision',
+            'logEntries',
+            'manualRefillProgress',
+            'newColumnProgress',
+            'perSheetCheckpoints',
+            'sheetTimelineEvents',
+          ]);
+      }
+      if (!swipeEqual_ACU(before.checkpoint, next.checkpoint)) return false;
+      if (before.logEntries.length + 1 !== next.logEntries.length || !swipeEqual_ACU(before.logEntries, next.logEntries.slice(0, -1))) return false;
+      const last = next.logEntries[next.logEntries.length - 1];
+      if (last.entryId === before.logEntries[before.logEntries.length - 1]?.entryId) return false;
+      if (last.ownerMessageIndex !== undefined) {
+        // 新增更正：除本次更正日志、head 及同一次提交推进的追平/补列进度外，其余帧字段与顶层字段均不得变化。
+        const refillProgressValid = swipeEqual_ACU(before.manualRefillProgress, next.manualRefillProgress)
+          || (next.manualRefillProgress?.kind === 'manual_refill'
+            && next.manualRefillProgress.completedUntilMessageIndex === last.ownerMessageIndex);
+        const lastTouchedSheetKeys = new Set<string>([
+          ...(Array.isArray(last.filledSheetKeys) ? last.filledSheetKeys : []),
+          ...(Array.isArray(last.changedSheetKeys) ? last.changedSheetKeys : []),
+          ...(Array.isArray(last.operations)
+            ? last.operations
+              .map(op => ('sheetKey' in op && typeof op.sheetKey === 'string' ? op.sheetKey : undefined))
+              .filter((key): key is string => Boolean(key))
+            : []),
+        ]);
+        return refillProgressValid
+          && isColumnProgressValid(last.aiFloor, lastTouchedSheetKeys)
+          && tagMatchesExceptFrameFields(['headRevision', 'logEntries', 'manualRefillProgress', 'newColumnProgress']);
+      }
+      // 普通行追加只接受当前候选已保存的帧；除 storageFrame 的日志及随之推进的 head 外，整个 tag 不允许任何变更。
+      return swipeTagsEqualIgnoringVectorMirror_ACU(activeEntry?.frames[m], beforeTag)
+        && !!last.operations?.length
+        && last.operations.every(op => op.kind === 'row_upsert' || op.kind === 'row_delete')
+        && tagMatchesExceptFrameFields(['headRevision', 'logEntries']);
+    };
 
     const flightSyncValid = !afterFlight.enabled
       || (
@@ -417,21 +588,25 @@ export function planNativeSwipeStateReconcileForWrite_ACU(
       && archive.activeFingerprint === beforeFp
       && !!selected?.body
       && selected.body === archive.activeBody
-      && onlyTailChanged
-      && (afterTag === null || (isV2TagData_ACU(afterTag) && !hasSchemaMigrateOperation_ACU(afterTag)))
-      && rolledAfterTail !== undefined
-      && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m])
+      && changedIndices.every(i => i === changed)
+      && (changedTag === null || (isV2TagData_ACU(changedTag) && !hasSchemaMigrateOperation_ACU(changedTag)))
+      && ((rolledAfterTail !== undefined && swipeAnchorTagsEqual_ACU(rolledAfterTail, archive.base[m]))
+        || canSyncCandidateCheckpoint())
       && flightSyncValid;
 
     if (canSyncArchive) {
       const nextFrames: SwipeFrames_ACU = { ...activeEntry.frames };
-      if (swipeTagsEqualIgnoringVectorMirror_ACU(afterTag, archive.base[m])) {
-        delete nextFrames[m];
+      const base = hasSwipeFrame_ACU(archive.base, changed) ? archive.base : {
+        ...archive.base, [changed]: structuredClone(readIsolatedTagData_ACU(beforeChat[changed], isolationKey)),
+      };
+      if (swipeTagsEqualIgnoringVectorMirror_ACU(changedTag, base[changed])) {
+        delete nextFrames[changed];
       } else {
-        nextFrames[m] = afterTag ? structuredClone(afterTag) : null;
+        nextFrames[changed] = changedTag ? structuredClone(changedTag) : null;
       }
       const nextArchive: SwipeArchiveV2_ACU = {
         ...archive,
+        base,
         activeFingerprint: afterFp,
         entries: archive.entries.map(entry => (entry === activeEntry
           ? {
@@ -619,21 +794,40 @@ export function planNativeSwipeStateReconcileForBodyEdit_ACU(
   return null;
 }
 
-/** 原地应用归档补丁，并返回原子回滚闭包。 */
+/** 原地应用归档补丁，并返回带原聊天作用域核对与幂等保护的原子回滚闭包。 */
 export function applyNativeSwipeStatePatches_ACU(
   chat: any[],
   patches: readonly NativeSwipeStateFieldPatch_ACU[],
+  expectedScope?: ChatOperationScopeSnapshot_ACU,
 ): () => void {
+  const boundToLiveChat = getChatArray_ACU() === chat;
+  const scopeAtApply = expectedScope ?? (boundToLiveChat ? captureChatOperationScope_ACU(chat) : null);
+  const appliedEntries: Array<{ patch: NativeSwipeStateFieldPatch_ACU; message: Record<string, any> }> = [];
   for (const patch of patches) {
     const message = chat[patch.messageIndex];
     if (!message || typeof message !== 'object') continue;
+    appliedEntries.push({ patch, message });
     if (patch.next === undefined) delete message[NATIVE_SWIPE_TABLE_FIELD_ACU];
     else message[NATIVE_SWIPE_TABLE_FIELD_ACU] = patch.next;
   }
+  let rolledBack = false;
   return () => {
-    for (const patch of patches) {
+    if (rolledBack) return;
+    rolledBack = true;
+    if (boundToLiveChat || expectedScope) {
+      const liveChat = getChatArray_ACU();
+      if (
+        liveChat !== chat
+        || !scopeAtApply
+        || !chatOperationScopeMatches_ACU(scopeAtApply, liveChat, scopeAtApply.isolationKey)
+      ) {
+        return;
+      }
+    }
+    for (const { patch, message: appliedMessage } of appliedEntries) {
       const message = chat[patch.messageIndex];
       if (!message || typeof message !== 'object') continue;
+      if (!boundToLiveChat && !expectedScope && message !== appliedMessage) continue;
       if (patch.existed) message[NATIVE_SWIPE_TABLE_FIELD_ACU] = patch.previous;
       else delete message[NATIVE_SWIPE_TABLE_FIELD_ACU];
     }

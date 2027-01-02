@@ -17,6 +17,7 @@ const mountedApps: Array<{ app: App<Element>; el: HTMLElement }> = [];
 
 function mountBubble(initialSlide: NoticeSlide, opts: {
   task?: Record<string, unknown> | null;
+  showRealWork?: boolean;
   onPause?: () => void;
   onResume?: () => void;
 } = {}) {
@@ -34,7 +35,7 @@ function mountBubble(initialSlide: NoticeSlide, opts: {
       viewportWidth: 1024,
       viewportHeight: 768,
       actionBusy: false,
-      showRealWork: true,
+      showRealWork: opts.showRealWork ?? true,
       appearance: defaultNoticeBubbleAppearance_ACU(),
       onPause,
       onResume,
@@ -178,7 +179,7 @@ describe('NoticeBubble 错误诊断与交互', () => {
     const details = el.querySelector<HTMLDetailsElement>('.acu-notice-bubble__hint');
     expect(details).not.toBeNull();
     expect(details!.dataset.hintId).toBe('generic');
-    expect(details!.textContent).toContain('高级工具');
+    expect(details!.textContent).not.toContain('高级工具');
     expect(details!.textContent).toContain('运行日志');
   });
 
@@ -242,5 +243,100 @@ describe('NoticeBubble 错误诊断与交互', () => {
 
     dispatchPointerLeave(bubble, 'mouse');
     expect(onResume).toHaveBeenCalledTimes(2);
+  });
+
+  it('showRealWork 默认关闭时，带 alwaysShowContent 的本地副本提醒直接展示真实标题和正文', () => {
+    const warningText = '本地配置副本（IndexedDB）暂不可用，设置仍会正常保存到酒馆。';
+    const { el } = mountBubble(
+      {
+        type: 'notice',
+        key: 'warn-local-cache',
+        word: '整理',
+        notice: {
+          id: 'n-warn-1',
+          kind: 'warning',
+          title: '本地配置副本',
+          text: warningText,
+          alwaysShowContent: true,
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+
+    expect(el.querySelector('.acu-notice-bubble__heading')?.textContent?.trim()).toBe('本地配置副本');
+    expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe(warningText);
+    expect(el.querySelector('.acu-notice-bubble__detail')).toBeNull();
+    expect(el.querySelector('.acu-notice-bubble__hint')).toBeNull();
+  });
+
+  it('showRealWork 默认关闭时，其他普通 warning 仍按原样用桌宠状态词隐藏正文', () => {
+    const otherWarningText = '当前聊天缺少部分辅助信息，已按默认规则继续。';
+    const { el } = mountBubble(
+      {
+        type: 'notice',
+        key: 'warn-ordinary',
+        word: '整理',
+        notice: {
+          id: 'n-warn-ordinary',
+          kind: 'warning',
+          title: '普通警告',
+          text: otherWarningText,
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+
+    expect(el.querySelector('.acu-notice-bubble__heading')).toBeNull();
+    expect(el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe('正在整理…');
+    const detail = el.querySelector<HTMLElement>('.acu-notice-bubble__detail');
+    expect(detail).not.toBeNull();
+    expect(detail!.style.display).toBe('none');
+    expect(detail!.textContent).toContain(otherWarningText);
+  });
+
+  it('showRealWork 默认关闭时，普通 info 提示仍显示状态词，带 alwaysShowContent 的 info 提示直接展示正文', () => {
+    const ordinary = mountBubble(
+      {
+        type: 'notice',
+        key: 'info-ordinary',
+        word: '整理',
+        notice: {
+          id: 'n-info-ordinary',
+          kind: 'info',
+          title: '',
+          text: '普通状态通知',
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+    expect(ordinary.el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe('正在整理…');
+    expect(ordinary.el.querySelector<HTMLElement>('.acu-notice-bubble__detail')?.style.display).toBe('none');
+
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    const alwaysShow = mountBubble(
+      {
+        type: 'notice',
+        key: 'info-archive',
+        word: '整理',
+        notice: {
+          id: 'n-info-archive',
+          kind: 'info',
+          title: '',
+          text: archiveText,
+          alwaysShowContent: true,
+          createdAt: 0,
+          actions: [],
+        },
+      },
+      { showRealWork: false },
+    );
+    expect(alwaysShow.el.querySelector('.acu-notice-bubble__text')?.textContent?.trim()).toBe(archiveText);
+    expect(alwaysShow.el.querySelector('.acu-notice-bubble__detail')).toBeNull();
   });
 });

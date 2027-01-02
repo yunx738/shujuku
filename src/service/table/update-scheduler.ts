@@ -1,3 +1,4 @@
+import { activeNewColumns_ACU, type NewColumnBatch_ACU, type NewColumnFill_ACU } from './new-column-fill';
 import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
 /**
  * service/table/update-scheduler.ts — 自动更新调度核心逻辑
@@ -10,42 +11,35 @@ import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logWarn_ACU } from '../../sh
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
 import { extractAutoFillErrorDetails_ACU, logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
-import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStatesFromChat_ACU } from './table-history';
+import { resolveTableHistoryStatesFromChat_ACU } from './table-history';
 import { isNonFillAiFloor_ACU, selectFillEligibleIndices_ACU } from '../runtime/message-handler';
 import type { TableUpdatePostCommitWarning_ACU } from './update-orchestrator';
 
 export interface TableUpdateItem {
+    newColumns?: NewColumnFill_ACU[];
     sheetKey: string;
     sheetName: string;
     indices: number[];
     /** 完整历史待填缺口（未与 contextDepth 裁剪求交），跨根判定与全量追补使用。 */
     allIndices: number[];
-    /** 该表的待填范围是否跨当前唯一 full checkpoint（需要走 run 级隔离 staging）。 */
-    requiresBoundaryStaging: boolean;
     groupId: number;
     batchSize: number;
     scheduleSignature: string;
 }
 
 export interface UpdateGroup {
+    newColumnBatch?: NewColumnBatch_ACU;
     indices: number[];
     batchSize: number;
     groupId: number;
     scheduleSignature: string;
     sheetKeys: string[];
     sheetNames: string[];
-    /** 该组是否跨当前唯一 full checkpoint（需要走 run 级隔离 staging，与普通组分离执行）。 */
-    requiresBoundaryStaging: boolean;
 }
 
 export interface AutoUpdatePlan {
     tablesToUpdate: TableUpdateItem[];
     updateGroups: Record<string, UpdateGroup>;
-    /** 跨 full checkpoint 边界元数据（调度层预计算，执行层据此走 staging 流程）。 */
-    boundary: {
-        fullCheckpointIndices: number[];
-        requiresBoundaryStaging: boolean;
-    };
 }
 
 /**
@@ -97,17 +91,14 @@ export function buildAutoUpdatePlan_ACU(
 
     const totalAiMessages = allAiMessageIndices.length;
     // 可填楼集合整份计划只算一次，各表只查集合；下标已按 !is_user 过滤，不再重复读取 is_user。
-    const fillEligibleIndices = logicalHistory
-        ? null
-        : new Set(allAiMessageIndices.filter(index => !isNonFillAiFloor_ACU(liveChat[index])));
+    const eligibleIndices = logicalHistory ? null : allAiMessageIndices.filter(index => !isNonFillAiFloor_ACU(liveChat[index]));
+    const fillEligibleIndices = eligibleIndices && new Set(eligibleIndices);
     const isFillEligibleIndex = (index: number): boolean => fillEligibleIndices?.has(index) ?? false;
 
     // 统一的全局默认参数
     const globalFrequency = settings.autoUpdateFrequency || 1;
     const globalSkip = settings.skipUpdateFloors || 0;
 
-    // 当前唯一 full checkpoint（replay 正式根）：为 -1 时表示尚无 full，不触发跨根 staging。
-    const originalFullIndex = logicalHistory ? -1 : getLatestV2FullCheckpointMessageIndex_ACU(liveChat, isolationKey);
 
     for (const sheetKey of sheetKeys) {
         const table = tableData[sheetKey];
@@ -127,7 +118,7 @@ export function buildAutoUpdatePlan_ACU(
         const skipFloors = Math.max(0, (rawSkip === -1) ? globalSkip : rawSkip);
         const groupId = rawGroupId;
 
-        const history = historyBySheetKey.get(sheetKey);
+        const history: { lastCompletedAiFloor: number; newColumns?: NewColumnFill_ACU[] } | undefined = historyBySheetKey.get(sheetKey);
         const lastUpdatedAiFloor = history?.lastCompletedAiFloor ?? 0;
 
         // 待填楼层：物理模式只取可填楼（排除工具楼与旁白），skip 也只数可填楼；前沿仍是 !is_user 序号。
@@ -142,38 +133,47 @@ export function buildAutoUpdatePlan_ACU(
 
         // updateFrequency=0：该表不参与自动更新
         if (frequency > 0 && effectiveUnrecordedFloors >= frequency && threshold > 0) {
-            const requiresBoundaryStaging = originalFullIndex >= 0
-                && indicesToUpdate[0] < originalFullIndex;
             tablesToUpdate.push({
                 sheetKey,
                 sheetName: table.name,
                 indices: indicesToUpdate,
                 allIndices: indicesToUpdate,
-                requiresBoundaryStaging,
                 groupId,
                 batchSize: (rawBatch === -1) ? (settings.updateBatchSize || 3) : ((rawBatch > 0) ? rawBatch : (settings.updateBatchSize || 3)),
                 scheduleSignature: [groupId, threshold, frequency, skipFloors, rawBatch].join('|'),
             });
+        } else if (frequency > 0 && history?.newColumns && eligibleIndices) {
+            const pending = activeNewColumns_ACU(history.newColumns, table).filter(c => c.addedAiFloor < totalAiMessages);
+            if (!pending.length || !isFillEligibleIndex(allAiMessageIndices[totalAiMessages - 1])) continue;
+            const recent = eligibleIndices.slice(-(skipFloors + frequency), skipFloors ? -skipFloors : undefined);
+            if (!recent.length) continue;
+            const override = settings.tableApiPresetOverridesByName?.[String(table.name).trim()];
+            const preset = (typeof override === 'string' && override.trim()) || settings.tableApiPreset || '';
+            tablesToUpdate.push({
+                sheetKey, sheetName: table.name, indices: recent, allIndices: recent, groupId,
+                batchSize: recent.length, newColumns: pending,
+                scheduleSignature: JSON.stringify(['new-columns', groupId, preset]),
+            });
         }
     }
 
-    // 分组：将待更新的表按 (groupId + indices + batchSize + staging 归属) 进行分组。
-    // 同组混合正常表与跨根表必须拆开（计划 §5.6）：staging 表走隔离提交，
-    // 普通表走常规提交，两者不能混在一次统一提交中。
     const updateGroups: Record<string, UpdateGroup> = {};
 
     tablesToUpdate.forEach(item => {
-        const key = item.scheduleSignature + '|' + item.indices.join(',') + '|' + item.batchSize + '|' + (item.requiresBoundaryStaging ? 'staging' : 'normal');
+        const key = item.scheduleSignature + '|' + item.indices.join(',') + '|' + item.batchSize;
         if (!updateGroups[key]) {
             updateGroups[key] = {
                 indices: item.indices,
                 batchSize: item.batchSize,
                 groupId: item.groupId,
                 scheduleSignature: item.scheduleSignature,
-                requiresBoundaryStaging: item.requiresBoundaryStaging,
                 sheetKeys: [],
                 sheetNames: []
             };
+        }
+        if (item.newColumns) {
+            const batch = updateGroups[key].newColumnBatch ??= { progress: {} } as NewColumnBatch_ACU;
+            batch.progress[item.sheetKey] = item.newColumns;
         }
         updateGroups[key].sheetKeys.push(item.sheetKey);
         updateGroups[key].sheetNames.push(item.sheetName);
@@ -186,10 +186,6 @@ export function buildAutoUpdatePlan_ACU(
     return {
         tablesToUpdate,
         updateGroups,
-        boundary: {
-            fullCheckpointIndices: originalFullIndex >= 0 ? [originalFullIndex] : [],
-            requiresBoundaryStaging: tablesToUpdate.some(item => item.requiresBoundaryStaging),
-        },
     };
 }
 
@@ -232,10 +228,6 @@ export interface AutoUpdateResult {
     totalGroups: number;
     errors?: string[];
     postCommitWarnings?: TableUpdatePostCommitWarning_ACU[];
-    /** 稳定失败分类（spv8.9）：staging 组无可用 runner 时为 'staging_runner_unavailable'。 */
-    diagnosticCode?: 'staging_runner_unavailable';
-    /** 稳定结构化诊断字段：标记因缺少 staging runner 而失败的组 key；不含聊天内容。 */
-    diagnostic?: { stagingGroupKeys: string[]; requiresBoundaryStaging: boolean; aiStarted: false };
     autoMergeTriggered?: boolean;
     autoMergeSuccess?: boolean;
 }
@@ -247,12 +239,6 @@ export interface AutoUpdateResult {
 export interface AutoUpdateOperations {
     processUpdates: (indices: number[], mode: string, options: any) => Promise<any>;
     processGroupedUpdates?: (groups: Array<{ key: string; groupId: number; indices: number[]; batchSize: number; sheetKeys: string[]; requestOptions: Record<string, any> | null }>, mode: string, options: any) => Promise<{ success: boolean; failedGroups: string[]; error?: string; postCommitWarnings?: TableUpdatePostCommitWarning_ACU[] }>;
-    /**
-     * 跨 full checkpoint 边界分组的执行委托（由 orchestrator 提供共享 staging runner）。
-     * 传入的是 requiresBoundaryStaging=true 的组；执行器负责 pre 段 stage_only、
-     * 边界原子汇合与 post 段普通持久化。缺省时降级为 processGroupedUpdates。
-     */
-    processStagingGroupedUpdates?: (groups: Array<{ key: string; groupId: number; indices: number[]; batchSize: number; sheetKeys: string[]; requestOptions: Record<string, any> | null }>, mode: string, options: any) => Promise<{ success: boolean; failedGroups: string[]; error?: string; postCommitWarnings?: TableUpdatePostCommitWarning_ACU[] }>;
     refreshData: () => Promise<any>;
     loadAllChatMessages: () => Promise<void>;
     purgeOldLayerData: () => Promise<void>;
@@ -290,30 +276,26 @@ export async function executeAutoUpdatePlan_ACU(
     const maxConcurrentGroups = Math.max(1, settings.maxConcurrentGroups || 1);
     const failedGroupKeys: string[] = [];
     const failedGroupErrors: string[] = [];
-    const runnerUnavailableGroupKeys: string[] = [];
     let executionStage = 'execute';
     const pushGroupError_ACU = (groupKey: string, error: unknown): void => {
         const message = error instanceof Error ? error.message : String(error || '').trim();
         if (!message) return;
         failedGroupErrors.push(`group ${groupKey}: ${message}`);
     };
-    // 跨 full checkpoint 边界组分离：staging 组必须与普通组分开调度，
-    // 由共享 staging runner（processStagingGroupedUpdates）处理边界分段与原子汇合。
-    const stagingGroupKeys = groupKeys.filter(key => updateGroups[key].requiresBoundaryStaging === true);
-    const normalGroupKeys = groupKeys.filter(key => updateGroups[key].requiresBoundaryStaging !== true);
     const executeGroupChunk = async (
         chunkKeys: string[],
         runner: NonNullable<AutoUpdateOperations['processGroupedUpdates']>,
     ): Promise<void> => {
         const groupedChunk = chunkKeys.map(key => {
             const group = updateGroups[key];
-            logDebug_ACU(`[Parallel] Processing ${group.requiresBoundaryStaging ? 'staging' : 'grouped'} update for groupId=${group.groupId}, sheets: ${group.sheetNames.join(', ')}`);
+            logDebug_ACU(`[Parallel] Processing grouped update for groupId=${group.groupId}, sheets: ${group.sheetNames.join(', ')}`);
             return {
                 key,
                 groupId: group.groupId,
                 indices: group.indices,
                 batchSize: group.batchSize,
                 sheetKeys: group.sheetKeys,
+                ...(group.newColumnBatch ? { newColumnBatch: group.newColumnBatch } : {}),
                 requestOptions: { skipProfileSwitch: true, forceDirectApi: true },
             };
         });
@@ -343,11 +325,9 @@ export async function executeAutoUpdatePlan_ACU(
     try {
       setAutoUpdating(true);
 
-    // 调度顺序：先普通组（现有并发语义），再 staging 组（边界分段 + 原子汇合）。
-    // staging 组不与普通组并发：边界汇合需要独占 run 级写集，混跑会破坏原子性。
-    for (let start = 0; start < normalGroupKeys.length; start += maxConcurrentGroups) {
+    for (let start = 0; start < groupKeys.length; start += maxConcurrentGroups) {
         if (abortController.signal.aborted) break;
-        const chunkKeys = normalGroupKeys.slice(start, start + maxConcurrentGroups);
+        const chunkKeys = groupKeys.slice(start, start + maxConcurrentGroups);
         if (ops.processGroupedUpdates) {
             await executeGroupChunk(chunkKeys, ops.processGroupedUpdates);
         } else {
@@ -359,6 +339,7 @@ export async function executeAutoUpdatePlan_ACU(
                     abortController,
                     planManaged: true,
                     targetSheetKeys: group.sheetKeys,
+                    ...(group.newColumnBatch ? { newColumnBatch: group.newColumnBatch, groupKey: key, groupId: group.groupId } : {}),
                     batchSize: group.batchSize,
                     ...(performanceContext?.runId ? { performanceRunId: performanceContext.runId } : {}),
                     requestOptions: { skipProfileSwitch: true, forceDirectApi: true }
@@ -393,30 +374,8 @@ export async function executeAutoUpdatePlan_ACU(
         }
     }
 
-    // staging 组：使用共享 staging runner（orchestrator 提供）。
-    // spv8.9 硬化：跨 replay 根（requiresBoundaryStaging）的组绝不允许降级到普通
-    // processUpdates —— 那会让写目标早于最新 full checkpoint 的 bucket 在 AI 消耗
-    // token 后才被 persist 层 fail-fast，违背「AI 前准入」目标。无任何可用 runner 时
-    // 必须把 staging 组记为稳定失败（staging_runner_unavailable），而不是退回普通执行。
-    // 调用方（presentation）负责为 staging 提供 processStagingGroupedUpdates 接线。
-    for (let start = 0; start < stagingGroupKeys.length; start += maxConcurrentGroups) {
-        if (abortController.signal.aborted) break;
-        const chunkKeys = stagingGroupKeys.slice(start, start + maxConcurrentGroups);
-        const stagingRunner = ops.processStagingGroupedUpdates || ops.processGroupedUpdates;
-        if (stagingRunner) {
-            await executeGroupChunk(chunkKeys, stagingRunner);
-        } else {
-            // 无 staging/grouped runner：结构化失败，绝不用 legacy processUpdates 兜底。
-            chunkKeys.forEach(key => {
-                runnerUnavailableGroupKeys.push(key);
-                failedGroupKeys.push(key);
-                pushGroupError_ACU(key, 'staging_runner_unavailable：跨 replay 根的分组缺少 staging runner，已阻止本次填表。');
-            });
-        }
-    }
-
     if (failedGroupKeys.length > 0) {
-        logAutoFillSkip_ACU(runnerUnavailableGroupKeys.length ? 'staging_runner_unavailable' : 'execution_failed', {
+        logAutoFillSkip_ACU('execution_failed', {
             runId: performanceContext?.runId, stage: 'execute', groupCount: totalGroups,
             failedGroupCount: failedGroupKeys.length,
             ...(failedGroupErrors.length > 0 ? extractAutoFillErrorDetails_ACU(failedGroupErrors[0]) : {}),
@@ -477,16 +436,6 @@ export async function executeAutoUpdatePlan_ACU(
         autoMergeTriggered,
         autoMergeSuccess,
         ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
-        ...(runnerUnavailableGroupKeys.length > 0
-            ? {
-                diagnosticCode: 'staging_runner_unavailable' as const,
-                diagnostic: {
-                    stagingGroupKeys: runnerUnavailableGroupKeys,
-                    requiresBoundaryStaging: true,
-                    aiStarted: false as const,
-                },
-            }
-            : {}),
     };
     performanceSpan.end({ success: result.success, failedGroupCount: result.failedGroups });
     return result;

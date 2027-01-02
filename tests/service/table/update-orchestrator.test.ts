@@ -59,6 +59,7 @@ let mockSettings: any = {
 };
 
 let mockCurrentJsonTableData: any = null;
+let mockCurrentChatFileIdentifier = 'test-chat';
 let mockIsAutoUpdating = false;
 let mockWasStopped = false;
 let mockCoreApisReady = true;
@@ -67,7 +68,7 @@ let mockPendingFinalGenerationGreenlights: any[] = [];
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   get settings_ACU() { return mockSettings; },
   get currentJsonTableData_ACU() { return mockCurrentJsonTableData; },
-  get currentChatFileIdentifier_ACU() { return 'test-chat'; },
+  get currentChatFileIdentifier_ACU() { return mockCurrentChatFileIdentifier; },
   get isAutoUpdatingCard_ACU() { return mockIsAutoUpdating; },
   get wasStoppedByUser_ACU() { return mockWasStopped; },
   get coreApisAreReady_ACU() { return mockCoreApisReady; },
@@ -90,6 +91,7 @@ const mockStageFlightModeHiddenRowIds = vi.fn(() => null);
 const mockGetHiddenChronicleRowIdsAfterBigSummaryInsert = vi.fn(() => null);
 const mockPrepareAIInput = vi.fn();
 const mockReloadStorageProvider = vi.hoisted(() => vi.fn().mockResolvedValue({ ok: true, degraded: false, source: 'merged' }));
+let mockActiveProvider: any;
 const mockEnsureStorageProviderReady = vi.hoisted(() => vi.fn().mockResolvedValue({ mode: 'sqlite', isReady: () => true }));
 const mockResolveTemplateScope = vi.hoisted(() => vi.fn(() => null as any));
 
@@ -212,6 +214,35 @@ vi.mock('../../../src/service/flight-mode/flight-mode-hidden-rows', () => ({
 const mockCheckIfFirstTimeInit = vi.fn().mockResolvedValue(false);
 const mockEnsureLegacyStorageMigratedBeforeWrite = vi.fn().mockResolvedValue({ success: true, migrated: false });
 const mockSaveIndependentTable = vi.fn().mockResolvedValue({ saved: true });
+// 仅替换宿主保存。让真实 table-service、persist 和冷回放共同验证写入位置与行值。
+async function useRealFillPersistence(chat: any[], key = 'sheet_0') {
+  const service = await vi.importActual<typeof import('../../../src/service/table/table-service')>('../../../src/service/table/table-service');
+  const replay = await import('../../../src/service/table/storage-frame-v2-replay');
+  mockGetChatArray_ACU.mockReturnValue(chat);
+  const saves: any[][] = [];
+  const initial = structuredClone(chat);
+  mockSaveChatToHostStrict.mockImplementation(async () => { saves.push(JSON.parse(JSON.stringify(mockGetChatArray_ACU()))); });
+  mockPersistTablesToChatMessage.mockReset().mockImplementation(service.persistTablesToChatMessage_ACU);
+  mockParseAndApplyTableEditsToData.mockImplementation((_response, data) => {
+    const content = data[key].content;
+    content.push([String(content.length), '新增']);
+    return { success: true, modifiedKeys: [key], appliedEdits: 1 };
+  });
+  function snapshot(index = saves.length - 1) { return saves[index] ?? initial; }
+  return {
+    saves,
+    entries(index: number, save?: number) {
+      return snapshot(save)[index]?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.logEntries;
+    },
+    async read(save?: number): Promise<any> {
+      const result = await replay.loadTableStateFromFramesV2Detailed_ACU(structuredClone(snapshot(save)), '', {
+        updateRuntimeState: false, backgroundFixation: 'skip',
+      });
+      return result?.data;
+    },
+  };
+}
+
 const mockPersistTablesToChatMessage = vi.fn().mockResolvedValue({ saved: true, messageIndex: 0 });
 
 vi.mock('../../../src/service/table/table-service', () => ({
@@ -244,7 +275,12 @@ vi.mock('../../../src/service/table/table-storage-strategy', async (importOrigin
   return {
     ...actual,
     reloadStorageProvider: (...args: any[]) => mockReloadStorageProvider(...args),
-    ensureStorageProviderReady_ACU: (...args: any[]) => mockEnsureStorageProviderReady(...args),
+    ensureStorageProviderReady_ACU: async (...args: any[]) => {
+      mockActiveProvider = await mockEnsureStorageProviderReady(...args);
+      return mockActiveProvider;
+    },
+    getActiveStorageProvider: () => mockActiveProvider,
+    isSqliteRuntimeReadyForCurrentChat_ACU: () => mockActiveProvider?.mode === 'sqlite' && mockActiveProvider.isReady(),
   };
 });
 
@@ -294,7 +330,7 @@ const mockArchiveSummaryVectorIndexNow = vi.fn().mockResolvedValue({
 vi.mock('../../../src/service/vector/summary-vector-index-archive-service', () => ({ archiveSummaryVectorIndexNow_ACU: (...args: any[]) => mockArchiveSummaryVectorIndexNow(...args) }));
 
 const mockEnqueueSummaryVectorIndexFlush = vi.fn().mockResolvedValue({ queued: true, scopeKey: 'test-scope' });
-vi.mock('../../../src/service/vector/summary-vector-index-flush-queue', () => ({ enqueueSummaryVectorIndexFlush_ACU: (...args: any[]) => mockEnqueueSummaryVectorIndexFlush(...args) }));
+vi.mock('../../../src/service/vector/summary-vector-index-flush-queue', () => ({ scheduleSummaryVectorMirrorFlushAfterPersist_ACU: vi.fn(), enqueueSummaryVectorIndexFlush_ACU: (...args: any[]) => mockEnqueueSummaryVectorIndexFlush(...args) }));
 
 const mockEnsureSummaryVectorMirrorAfterTableFill = vi.fn().mockResolvedValue({
   attempted: false,
@@ -334,20 +370,44 @@ const mockPrepareV2Recovery = vi.fn(async (options: any) => ({
   message: '仅检测到无 base 的 V2 日志；无法编造恢复数据。',
 }));
 const mockCommitPreparedV2Recovery = vi.fn(async (planId: string) => ({ status: 'committed', planId }));
-vi.mock('../../../src/service/table/table-v2-recovery-service', () => ({
-  prepareV2Recovery_ACU: (...args: any[]) => mockPrepareV2Recovery(...args),
-  commitPreparedV2Recovery_ACU: (...args: any[]) => mockCommitPreparedV2Recovery(...args),
-}));
+vi.mock('../../../src/service/table/table-v2-recovery-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/table-v2-recovery-service')>();
+  return {
+    ...actual,
+    prepareV2Recovery_ACU: (...args: any[]) => mockPrepareV2Recovery(...args),
+    commitPreparedV2Recovery_ACU: (...args: any[]) => mockCommitPreparedV2Recovery(...args),
+    tryAutoEstablishCurrentTableArchive_ACU: vi.fn(async () => ({
+      outcome: 'blocked' as const,
+      assessment: {
+        status: 'unreadable_or_empty' as const,
+        isolationKey: '',
+        requiresConfirmation: false,
+        hasRestorableRecoveryBackup: false,
+        unreadableOldRecords: [],
+        unreadableSheets: [],
+        runtimeDiffs: [],
+        conflictingIdentityMerges: [],
+        rowIdRepairCount: 0,
+        message: '聊天记录中没有可独立回放的表格数据。',
+      },
+    })),
+    requiresUserConfirmationForInPlaceV2Recovery_ACU: (summary: any) => (
+      Boolean(summary && (summary.requiresConfirmation === true || summary.status === 'recoverable_from_recovery_backup'))
+    ),
+    buildV2RecoveryCommitOptions_ACU: (summary: any, confirmed: boolean) => {
+      if (!confirmed || !summary?.requiresConfirmation) return {};
+      if (summary.status === 'recoverable_compat_tolerant_replay') return { confirmCompatTolerantFixation: true };
+      if (summary.status === 'recoverable_orphan_data_replace') return { confirmOrphanDataReplace: true };
+      return {};
+    },
+  };
+});
 
-// provisional bridge 模块 mock：orchestrator 的 catch-up 测试默认不走 bridge 路径，
-// 跨边界用例显式驱动 establish/finalize/rollback/recover 的调用顺序与结果。
-const mockEstablishProvisionalBridge = vi.fn();
 const mockFinalizeProvisionalBridge = vi.fn();
 const mockRollbackProvisionalBridge = vi.fn();
 const mockRecoverProvisionalBridgeSession = vi.fn();
 const mockHasActiveProvisionalBridgeAnywhere = vi.fn();
 vi.mock('../../../src/service/table/manual-catch-up-provisional-bridge', () => ({
-  establishProvisionalBridge_ACU: (...args: any[]) => mockEstablishProvisionalBridge(...args),
   finalizeProvisionalBridge_ACU: (...args: any[]) => mockFinalizeProvisionalBridge(...args),
   rollbackProvisionalBridge_ACU: (...args: any[]) => mockRollbackProvisionalBridge(...args),
   recoverProvisionalBridgeSession_ACU: (...args: any[]) => mockRecoverProvisionalBridgeSession(...args),
@@ -357,20 +417,18 @@ vi.mock('../../../src/service/table/manual-catch-up-provisional-bridge', () => (
   authorizeManualCatchUpBucketWrite_ACU: vi.fn(() => ({ ok: true })),
   validateProvisionalBridge_ACU: vi.fn(() => ({ valid: true })),
   assertBridgeScopeMatchesLiveChat_ACU: vi.fn(() => ({ ok: true })),
-  isTargetBeforeOriginalFullCheckpoint_ACU: vi.fn(() => true),
   getOriginalFullFrameFingerprint_ACU: vi.fn(() => 'test-fingerprint'),
 }));
 
-// table-fill-boundary-staging 模块 mock：planTableFillBoundaryStaging_ACU（冻结 scope）与
-// splitMessageIndicesAtBoundary_ACU（拆段）是纯函数，保留真实实现；只有
-// commitStagedSheetsAtFullBoundaryAtomic_ACU（原子汇合）依赖 saveChatToHostStrict_ACU 等
-// 未 mock 的重依赖，必须替换。
-const mockCommitStagedSheetsAtFullBoundaryAtomic = vi.fn();
+const mockCreateStagingRun = vi.fn();
 vi.mock('../../../src/service/table/table-fill-boundary-staging', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/service/table/table-fill-boundary-staging')>();
   return {
     ...actual,
-    commitStagedSheetsAtFullBoundaryAtomic_ACU: (...args: any[]) => mockCommitStagedSheetsAtFullBoundaryAtomic(...args),
+    createTableFillStagingRunContext_ACU: (...args: Parameters<typeof actual.createTableFillStagingRunContext_ACU>) => {
+      mockCreateStagingRun(...args);
+      return actual.createTableFillStagingRunContext_ACU(...args);
+    },
   };
 });
 
@@ -392,6 +450,7 @@ vi.mock('../../../src/data/gateways/chat-gateway', async (importOriginal) => {
   return {
     ...actual,
     getChatArray_ACU: (...args: any[]) => mockGetChatArray_ACU(...args),
+    saveChatToHostCoalesced_ACU: (...args: any[]) => mockSaveChatToHostStrict(...args),
     saveChatToHostStrict_ACU: (...args: any[]) => mockSaveChatToHostStrict(...args),
   };
 });
@@ -415,6 +474,7 @@ import {
 } from '../../../src/service/table/update-orchestrator';
 
 beforeEach(() => {
+  mockCurrentChatFileIdentifier = 'test-chat';
   mockChatArrayForSeedStage.length = 0;
   Object.keys(mockIndependentTableStates).forEach(key => delete mockIndependentTableStates[key]);
   mockGetChatArray_ACU.mockImplementation(() => mockChatArrayForSeedStage);
@@ -428,6 +488,7 @@ beforeEach(() => {
   mockEnsureBoundaryCheckpoint.mockResolvedValue({ success: true, changed: false, skipped: true });
   mockPurgeSheetKeysFromChatHistoryHard.mockResolvedValue({ changed: true, changedCount: 1 });
   mockReloadStorageProvider.mockResolvedValue({ ok: true, degraded: false, source: 'merged' });
+  mockActiveProvider = null;
   mockEnsureStorageProviderReady.mockImplementation(async () => {
     const { SqlTableService } = await vi.importActual<typeof import('../../../src/service/table/sql-table-service')>(
       '../../../src/service/table/sql-table-service',
@@ -462,12 +523,7 @@ beforeEach(() => {
   });
 });
 
-// staging boundary commit 默认 mock：默认成功。跨边界用例在各自 it 内覆写返回值，
-// 覆盖 zero-staging 丢弃（不调用 commit）与汇合失败（{ ok: false }）。
-mockCommitStagedSheetsAtFullBoundaryAtomic.mockReset().mockResolvedValue({
-  ok: true,
-  boundaryCommitSummary: { selectedSheetKeys: ['sheet_a', 'sheet_b'], originalFullCheckpointIndex: 2 },
-});
+mockCreateStagingRun.mockReset();
 
 // ═══════════════════════════════════════════════════════════════
 // resolveUpdateMode_ACU
@@ -805,6 +861,35 @@ describe('buildBatchMergeBase_ACU', () => {
     const result = await buildBatchMergeBase_ACU(1);
     expect(result.error).toBeNull();
     expect(showUiSurfaceToast_ACU).not.toHaveBeenCalled();
+  });
+
+  it('历史基底只让出被新表占用的旧名，保留其它聊天表名、参数和数据', async () => {
+    const { getChatSheetGuideDataForIsolationKey_ACU, buildGuidedBaseDataFromSheetGuide_ACU } = await import('../../../src/service/template/chat-scope');
+    const sheet = (uid: string, name: string) => ({ uid, name, content: [['row_id', '值']], updateConfig: { groupId: 0 } });
+    const guide = {
+      sheet_new: sheet('sheet_new', '甲表'),
+      sheet_old: sheet('sheet_old', '乙表'),
+      sheet_other: sheet('sheet_other', '指导表名称'),
+    };
+    const original = { ...sheet('sheet_old', '甲表'), content: [['row_id', '值'], ['1', '原行']], updateConfig: { groupId: 2 } };
+    const other = sheet('sheet_other', '聊天内自定');
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValueOnce(guide);
+    vi.mocked(buildGuidedBaseDataFromSheetGuide_ACU).mockReturnValueOnce(guide);
+    mockGetChatArray_ACU.mockReturnValue([{
+      is_user: false, mes: '历史', TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: {
+        version: 2, logEntries: [], checkpoint: { kind: 'full', reason: 'init', createdAt: 1,
+          data: { mate: { type: 'acu', version: 1 }, sheet_old: original, sheet_other: other } },
+      } } },
+    }]);
+    try {
+      const result = await buildBatchMergeBase_ACU(1, { maxMessageIndex: 0 });
+      expect(result.error).toBeNull();
+      expect(result.data).toMatchObject({ sheet_new: guide.sheet_new, sheet_old: { ...original, name: '乙表' }, sheet_other: other });
+      expect(original.name).toBe('甲表');
+    } finally {
+      mockGetChatArray_ACU.mockReturnValue([]);
+      mockCurrentJsonTableData = null;
+    }
   });
 
   it('SQLite runtime 历史随机 key 保留为已建立身份，guide 同名结构合并到同一 key 且不新增稳定 key', async () => {
@@ -1557,6 +1642,381 @@ describe('processUpdatesBatch_ACU', () => {
       mockCurrentJsonTableData = null;
     }
   });
+
+  it('SQLite 历史基底缺少后来新增表时，旧批次跳过缺表并记录 warn，后续含该表的批次恢复填写', async () => {
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: structuredClone(historicalSnapshot.sheet_bei_bao_wu_pin_biao),
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+    try {
+      vi.mocked(isSqliteMode).mockReturnValue(true);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+      mockCurrentJsonTableData = structuredClone(headSnapshot);
+      vi.mocked(getChatArray_ACU).mockReturnValue([
+        {
+          is_user: false,
+          mes: '开场白锚点（尚无场景表）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: structuredClone(historicalSnapshot) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+        { is_user: true, mes: 'u1' },
+        { is_user: false, mes: 'ai2' },
+        { is_user: true, mes: 'u3' },
+        { is_user: false, mes: 'ai4（第一批落盘目标）' },
+        { is_user: true, mes: 'u5' },
+        {
+          is_user: false,
+          mes: 'ai6（后续楼层才存在场景表）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                logEntries: [{
+                  seq: 1,
+                  createdAt: 600,
+                  operations: [{
+                    kind: 'sheet_replace',
+                    sheetKey: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+                    sheet: structuredClone(headSnapshot.sheet_quan_ju_yu_dang_qian_chang_jing_biao),
+                  }],
+                }],
+              },
+            },
+          },
+        },
+      ]);
+
+      const executeUpdate = vi.fn().mockResolvedValue({ success: true, modifiedKeys: [] } as CardUpdateResult);
+      const result = await processUpdatesBatch_ACU(
+        [0, 2, 4, 6],
+        'auto_standard',
+        {
+          batchSize: 3,
+          targetSheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        },
+        executeUpdate,
+      );
+
+      expect(result.success, result.error).toBe(true);
+      expect(executeUpdate).toHaveBeenCalledTimes(2);
+      // 第一批（target=4）跳过缺表，只填背包物品表，且不把新表注入历史基底
+      expect(executeUpdate.mock.calls[0][1]).toBe(4);
+      expect(executeUpdate.mock.calls[0][4]).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(executeUpdate.mock.calls[0][6].batchBaseSnapshot.sheet_quan_ju_yu_dang_qian_chang_jing_biao).toBeUndefined();
+      // 第二批（target=6）从原始目标重算，两张表都恢复填写
+      expect(executeUpdate.mock.calls[1][1]).toBe(6);
+      expect(executeUpdate.mock.calls[1][4]).toEqual([
+        'sheet_bei_bao_wu_pin_biao',
+        'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+      ]);
+      // warn 日志包含 sheetKey、显示名、批次和目标楼层
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg =>
+          typeof arg === 'string'
+          && arg.includes('该楼层还没有表')
+          && arg.includes('全局与当前场景表')
+          && arg.includes('Batch 1')
+          && arg.includes('target=4'),
+        ),
+      )).toBe(true);
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+        mate: { type: 'acu' },
+        sheet_0: { name: '测试表', updateConfig: { groupId: 0 } },
+      } as any);
+      mockCurrentJsonTableData = null;
+    }
+  });
+
+  it('SQLite 历史基底缺少整批全部目标表时跳过该批（不以空数组调 executeUpdate），后续含该表的批次恢复填写', async () => {
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: structuredClone(historicalSnapshot.sheet_bei_bao_wu_pin_biao),
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+    try {
+      vi.mocked(isSqliteMode).mockReturnValue(true);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+      mockCurrentJsonTableData = structuredClone(headSnapshot);
+      vi.mocked(getChatArray_ACU).mockReturnValue([
+        {
+          is_user: false,
+          mes: '开场白锚点（尚无场景表）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: structuredClone(historicalSnapshot) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+        { is_user: true, mes: 'u1' },
+        { is_user: false, mes: 'ai2' },
+        { is_user: true, mes: 'u3' },
+        { is_user: false, mes: 'ai4（第一批目标楼层）' },
+        { is_user: true, mes: 'u5' },
+        {
+          is_user: false,
+          mes: 'ai6（后续楼层引入场景表）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                logEntries: [{
+                  seq: 1,
+                  createdAt: 600,
+                  operations: [{
+                    kind: 'sheet_replace',
+                    sheetKey: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+                    sheet: structuredClone(headSnapshot.sheet_quan_ju_yu_dang_qian_chang_jing_biao),
+                  }],
+                }],
+              },
+            },
+          },
+        },
+      ]);
+
+      const executeUpdate = vi.fn().mockResolvedValue({ success: true, modifiedKeys: [] } as CardUpdateResult);
+      const result = await processUpdatesBatch_ACU(
+        [0, 2, 4, 6],
+        'auto_standard',
+        {
+          batchSize: 3,
+          targetSheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        },
+        executeUpdate,
+      );
+
+      expect(result.success, result.error).toBe(true);
+      // 第一批整批跳过，只调用第二批（target=6）
+      expect(executeUpdate).toHaveBeenCalledTimes(1);
+      expect(executeUpdate.mock.calls[0][1]).toBe(6);
+      expect(executeUpdate.mock.calls[0][4]).toEqual(['sheet_quan_ju_yu_dang_qian_chang_jing_biao']);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg =>
+          typeof arg === 'string'
+          && arg.includes('Batch 1')
+          && arg.includes('target=4')
+          && arg.includes('缺少本批全部目标表'),
+        ),
+      )).toBe(true);
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+        mate: { type: 'acu' },
+        sheet_0: { name: '测试表', updateConfig: { groupId: 0 } },
+      } as any);
+      mockCurrentJsonTableData = null;
+    }
+  });
+
+  it('SQLite 非历史基底缺表以及历史基底下源别名无法解析/多对一/歧义仍 fail closed', async () => {
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: structuredClone(historicalSnapshot.sheet_bei_bao_wu_pin_biao),
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+    try {
+      vi.mocked(isSqliteMode).mockReturnValue(true);
+      // 1. 非历史基底（目标楼层之后无任何 V2 变更帧）缺表时必须 fail closed
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(historicalSnapshot as any);
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(historicalSnapshot as any);
+      mockCurrentJsonTableData = structuredClone(headSnapshot);
+      vi.mocked(getChatArray_ACU).mockReturnValue([
+        {
+          is_user: false,
+          mes: '开场白锚点',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: structuredClone(historicalSnapshot) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+        { is_user: true, mes: 'u1' },
+        { is_user: false, mes: 'ai2（最新楼层，无后续 V2 帧）' },
+      ]);
+      const executeUpdate = vi.fn().mockResolvedValue({ success: true, modifiedKeys: [] } as CardUpdateResult);
+
+      // 非历史批次以 live SQLite 为基底：让 live provider 只含历史表，调度快照仍含场景表，才真正构成「基底缺表」。
+      mockEnsureStorageProviderReady.mockResolvedValueOnce({
+        mode: 'sqlite',
+        isReady: () => true,
+        getCurrentData: () => structuredClone(historicalSnapshot),
+      } as any);
+      const nonHistoricalRes = await processUpdatesBatch_ACU(
+        [2],
+        'auto_standard',
+        {
+          batchSize: 3,
+          targetSheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        },
+        executeUpdate,
+      );
+      expect(nonHistoricalRes.success).toBe(false);
+      expect(nonHistoricalRes.error).toContain('当前表格数据里找不到表「全局与当前场景表」');
+      expect(executeUpdate).not.toHaveBeenCalled();
+
+      // 2. 历史基底下，源别名无法解析仍 fail closed
+      vi.mocked(getChatArray_ACU).mockReturnValue([
+        {
+          is_user: false,
+          mes: '开场白锚点',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: structuredClone(historicalSnapshot) },
+                logEntries: [],
+              },
+            },
+          },
+        },
+        { is_user: true, mes: 'u1' },
+        { is_user: false, mes: 'ai2（早期目标楼层）' },
+        {
+          is_user: false,
+          mes: 'ai3（后续变更帧触发历史基底）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                logEntries: [{
+                  seq: 1,
+                  createdAt: 300,
+                  operations: [{ kind: 'row_upsert', sheetKey: 'sheet_bei_bao_wu_pin_biao', rowId: '1', cells: ['1', '铁剑'] }],
+                }],
+              },
+            },
+          },
+        },
+      ]);
+      const unresolvedRes = await processUpdatesBatch_ACU(
+        [2],
+        'auto_standard',
+        {
+          batchSize: 3,
+          targetSheetKeys: ['sheet_ghost_unknown', 'sheet_bei_bao_wu_pin_biao'],
+        },
+        executeUpdate,
+      );
+      expect(unresolvedRes.success).toBe(false);
+      expect(unresolvedRes.error).toContain('找不到表「sheet_ghost_unknown」');
+      expect(executeUpdate).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+        mate: { type: 'acu' },
+        sheet_0: { name: '测试表', updateConfig: { groupId: 0 } },
+      } as any);
+      mockCurrentJsonTableData = null;
+    }
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -1744,7 +2204,7 @@ describe('executeCardUpdateCore_ACU', () => {
       transactionId: 'tx-ai-sheet-1',
       chatKey: 'test-chat',
       isolationKey: '',
-      source: 'group_fill',
+      source: 'auto_fill',
       baseRevision: 'rev-base',
       writeSet: [{ kind: 'sheet' as const, sheetKey: 'sheet_1' }],
       runCommit: async (commitTask: any) => commitTask(),
@@ -1773,7 +2233,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(mockRunTableWriteTransaction).toHaveBeenCalledWith(expect.objectContaining({
-      source: 'group_fill',
+      source: 'auto_fill',
       writeSet: [{ kind: 'sheet', sheetKey: 'sheet_1' }],
     }), expect.any(Function));
     const persistOptions = mockPersistTablesToChatMessage.mock.calls[0][0];
@@ -1993,7 +2453,7 @@ describe('executeCardUpdateCore_ACU', () => {
       targetSheetKeys: [],
       updateGroupKeys: ['sheet_0'],
       trackingSheetKeys: [],
-      source: 'group_fill',
+      source: 'auto_fill',
     }));
   });
 
@@ -2019,7 +2479,7 @@ describe('executeCardUpdateCore_ACU', () => {
       targetSheetKeys: ['sheet_0'],
       updateGroupKeys: ['sheet_0', 'sheet_1'],
       trackingSheetKeys: ['sheet_0'],
-      source: 'group_fill',
+      source: 'auto_fill',
     }));
   });
 
@@ -2101,7 +2561,7 @@ describe('executeCardUpdateCore_ACU', () => {
       targetSheetKeys: ['sheet_0', 'sheet_1'],
       updateGroupKeys: ['sheet_0'],
       trackingSheetKeys: ['sheet_0'],
-      source: 'group_fill',
+      source: 'auto_fill',
     }));
   });
 
@@ -2450,7 +2910,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('无法编造恢复数据');
+    expect(result.error).toContain('导出原始数据帧备份');
     // 阻断前必须先尝试自动收敛（默认 mock 无恢复计划）
     expect(mockPrepareV2Recovery).toHaveBeenCalledTimes(1);
     expect(mockCommitPreparedV2Recovery).not.toHaveBeenCalled();
@@ -2531,7 +2992,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('无法编造恢复数据');
+    expect(result.error).toContain('导出原始数据帧备份');
     expect(mockPrepareV2Recovery).toHaveBeenCalledTimes(1);
     expect(processBatch).not.toHaveBeenCalled();
   });
@@ -2568,7 +3030,9 @@ describe('orchestrateManualUpdate_ACU', () => {
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData);
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('锚点预检');
+    expect(result.error).toContain('手动填表不会自动执行这项修复');
+    expect(result.error).toContain('无锚点 data_replace');
+    expect(result.error).toContain('导出原始数据帧备份');
     expect(mockCommitPreparedV2Recovery).not.toHaveBeenCalled();
     expect(processBatch).not.toHaveBeenCalled();
   });
@@ -3117,7 +3581,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '值A']] } } },
               logEntries: [{
                 seq: 1,
                 entryId: 'summary-row-1',
@@ -3196,6 +3660,11 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateContextDepth = 2;
     mockSettings.manualUpdateBatchSize = 1;
     mockSettings = { ...mockSettings, summaryVectorIndexModeEnabled: true };
+    mockEnsureSummaryVectorMirrorAfterTableFill.mockResolvedValue({
+      attempted: true,
+      skipped: false,
+      reason: 'mirror_synced',
+    });
     mockEnqueueSummaryVectorIndexFlush.mockClear();
     mockArchiveSummaryVectorIndexNow.mockClear();
     mockRebuildCurrentSummaryVectorIndexNow.mockClear();
@@ -3216,7 +3685,8 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(result.success).toBe(true);
     // 当前表仍含 1 至 4，但重填范围仅含 AI 楼层 3、4；清理目标不得由当前完整表反推。
     expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledTimes(1);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([4, 6], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([4, 6], ['sheet_0'], {}, null,
+      expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [4, 6] }));
     expect(mockReloadStorageProvider).toHaveBeenCalled();
     expect(commitManualRefillSheetSnapshotInRangeAtomic_ACU).toHaveBeenCalledTimes(1);
     expect(mockArchiveSummaryVectorIndexNow).not.toHaveBeenCalled();
@@ -3253,7 +3723,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '事件']] } } },
               logEntries: [{
                 seq: 1, entryId: 'opaque-summary-operation', createdAt: 1, source: 'manual_crud', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
@@ -3287,7 +3757,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['3'],
       sourceTableKey: 'sheet_0',
@@ -3298,9 +3768,13 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledWith({ reason: 'rebuild_repair' });
   });
 
-  it('手动重填范围含纪要表 data_replace 时仍 fail-closed，避免把整表替换误当成可按行清理', async () => {
-    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
-    const { isSummaryOrOutlineTable_ACU } = await import('../../../src/shared/utils');
+  it('手动重填范围含纪要表 data_replace 时不中止重填，降级为整表失效旧索引并在完成后整表重建', async () => {
+    const { getChatArray_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isSummaryOrOutlineTable_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+      mate: { type: 'acu' },
+      sheet_0: { name: '纪要表', updateConfig: { groupId: 0 }, content: [['row_id', '事件']] },
+    });
     vi.mocked(getChatArray_ACU).mockReturnValue([
       { is_user: true, mes: '用户0' },
       {
@@ -3311,14 +3785,28 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 0,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: { name: '纪要表', content: [['row_id', '事件'], ['1', '基线']] },
+                },
+              },
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
               logEntries: [{
                 seq: 1, entryId: 'summary-data-replace', createdAt: 1, source: 'manual_crud', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
                 operations: [{
                   kind: 'data_replace',
                   reason: 'import',
-                  data: { sheet_0: { name: '纪要表', content: [['row_id', '事件'], ['3', '无法按行归属']] } },
+                  data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '事件'], ['3', '无法按行归属']] } },
                 }],
               }],
             },
@@ -3331,23 +3819,40 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings = { ...mockSettings, summaryVectorIndexModeEnabled: true };
     mockClearManualRefillSheetDataInRange.mockClear();
     mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockClear();
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockClear();
+    mockRebuildCurrentSummaryVectorIndexNow.mockClear();
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation((name: any) => name === '纪要表');
     mockCurrentJsonTableData = {
       sheet_0: { name: '纪要表', updateConfig: {}, content: [['row_id', '事件'], ['3', '旧值']] },
     };
+    vi.mocked(commitManualRefillSheetSnapshotInRangeAtomic_ACU).mockResolvedValueOnce({ success: true, changed: true, clearedCount: 1, checkpointCount: 1, targetMessageIndex: 1 });
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
+    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
 
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('无法精确识别操作 data_replace 影响的纪要表历史 row_id');
-    expect(mockClearManualRefillSheetDataInRange).not.toHaveBeenCalled();
-    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).not.toHaveBeenCalled();
+    expect(result.success, result.error).toBe(true);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
+      excludedRowIds: ['3'],
+      sourceTableKey: 'sheet_0',
+      excludeAllCurrentRows: true,
+    });
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    }));
+    expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledWith({ reason: 'rebuild_repair' });
   });
 
-  it('手动重填范围含缺 row_id 的纪要表 row_upsert 时仍 fail-closed', async () => {
-    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
-    const { isSummaryOrOutlineTable_ACU } = await import('../../../src/shared/utils');
+  it('手动重填范围含缺 row_id 的纪要表 row_upsert 时不中止重填，降级为整表失效旧索引并在完成后整表重建', async () => {
+    const { getChatArray_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isSummaryOrOutlineTable_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+      mate: { type: 'acu' },
+      sheet_0: { name: '纪要表', updateConfig: { groupId: 0 }, content: [['row_id', '事件']] },
+    });
     vi.mocked(getChatArray_ACU).mockReturnValue([
       { is_user: true, mes: '用户0' },
       {
@@ -3358,7 +3863,13 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', '事件']] } } },
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
               logEntries: [{
                 seq: 1, entryId: 'missing-row-id', createdAt: 1, source: 'manual_crud', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
@@ -3372,20 +3883,45 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateContextDepth = 1;
     mockSettings.manualUpdateBatchSize = 1;
     mockSettings = { ...mockSettings, summaryVectorIndexModeEnabled: true };
+    // 和真实预清理一样，向量快照收集后移除待重填的坏记录，保留存档表头。
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      getChatArray_ACU()[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
     mockClearManualRefillSheetDataInRange.mockClear();
     mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockClear();
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockClear();
+    mockRebuildCurrentSummaryVectorIndexNow.mockClear();
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation((name: any) => name === '纪要表');
     mockCurrentJsonTableData = {
       sheet_0: { name: '纪要表', updateConfig: {}, content: [['row_id', '事件'], ['3', '旧值']] },
     };
+    vi.mocked(commitManualRefillSheetSnapshotInRangeAtomic_ACU).mockResolvedValueOnce({ success: true, changed: true, clearedCount: 1, checkpointCount: 1, targetMessageIndex: 1 });
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
+    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
+    const replayMod = await import('../../../src/service/table/storage-frame-v2-replay');
+    const validateSpy = vi.spyOn(replayMod, 'validateCurrentChatTableRecovery_ACU').mockResolvedValueOnce({ success: true } as any);
 
-    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
-    vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
+    let result;
+    try {
+      result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+    } finally {
+      validateSpy.mockRestore();
+      vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
+    }
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('无法确认纪要表 sheet_0 的历史 row_id');
-    expect(mockClearManualRefillSheetDataInRange).not.toHaveBeenCalled();
-    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).not.toHaveBeenCalled();
+    expect(result.success, result.error).toBe(true);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
+      excludedRowIds: ['3'],
+      sourceTableKey: 'sheet_0',
+      excludeAllCurrentRows: true,
+    });
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    }));
+    expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledWith({ reason: 'rebuild_repair' });
   });
 
   it('手动重填范围含 sql_sheet_batch 纪要表 INSERT 时，按语句里的 row_id 清理向量', async () => {
@@ -3405,7 +3941,19 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
-              checkpoint: undefined,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 0,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: {
+                    name: '纪要表',
+                    sourceData: { ddl: 'CREATE TABLE chronicle (row_id INTEGER PRIMARY KEY, code_index TEXT, summary TEXT);' },
+                    content: [['row_id', 'code_index', 'summary']],
+                  },
+                },
+              },
               logEntries: [{
                 seq: 1, entryId: 'sql-summary-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
                 filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
@@ -3445,7 +3993,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation(() => false);
 
     expect(result.success, result.error).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0']);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
     expect(mockArchiveSummaryVectorIndexNow).not.toHaveBeenCalled();
     expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith({
       excludedRowIds: ['1', '2'],
@@ -3459,7 +4007,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledWith({ reason: 'rebuild_repair' });
   });
 
-  it('范围末端 full checkpoint 被目标表全覆盖时禁用跨根 staging：清理后建模板临时根，各层普通 persist', async () => {
+  it('范围末端 full 全覆盖仍在原根写入更正', async () => {
     const { getChatArray_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
@@ -3513,6 +4061,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(getChatArray_ACU).mockReturnValue(chat);
     mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
       chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_0.content.length = 1;
       return 1;
     });
     mockSettings.maxConcurrentGroups = 1;
@@ -3520,34 +4069,29 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateBatchSize = 1;
     mockCurrentJsonTableData = { sheet_0: { name: '测试表A', updateConfig: {}, content: [['row_id', '值A'], ['1', '旧A']] } };
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
-    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
-
-    const processBatch = vi.fn().mockResolvedValue({ success: true });
-    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData, { clearBeforeUpdate: true });
-
-    expect(result.success).toBe(true);
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2, 4], ['sheet_0']);
-    expect(commitManualRefillSheetSnapshotInRangeAtomic_ACU).toHaveBeenCalledWith(expect.objectContaining({
-      isolationKey: '',
-      targetMessageIndices: [0, 2, 4],
-      targetSheetKeys: ['sheet_0'],
-      snapshotData: expect.objectContaining({ sheet_0: expect.any(Object) }),
-    }));
+    const disk = await useRealFillPersistence(chat);
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn(), mockRefreshData, {
+      clearBeforeUpdate: true,
+    });
+    expect(result.success, result.error).toBe(true);
+    expect(mockEstablishManualRefillTemplateRoot).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    const saved = await disk.read();
+    expect(disk.entries(4, 0)[0]).toMatchObject({ targetMessageIndex: 4, ownerMessageIndex: 0 });
+    expect(disk.entries(4, 0)[0].operations[0]).toMatchObject({ kind: 'sheet_replace', sheet: { content: [['row_id', '值A']] } });
+    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(3);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2, 4], ['sheet_0'], expect.any(Object), null, expect.any(Object));
+    expect(disk.entries(4).some((e: any) => e.ownerMessageIndex !== undefined)).toBe(false);
+    expect(saved.sheet_0.content).toEqual([['row_id', '值A'], ['1', '新增'], ['2', '新增'], ['3', '新增']]);
+    expect(mockCommitManualRefillSheetSnapshot).toHaveBeenCalledOnce();
     expect(mockClearManualRefillIncrementalDataInRange).not.toHaveBeenCalled();
     expect(mockReloadStorageProvider).toHaveBeenCalledTimes(1);
-    // 原 full checkpoint（#4）落在重填范围内，且其 checkpoint.data 的 sheet 键被 targetKeys
-    // 全量覆盖 —— 清理必然删除该 checkpoint，跨根 staging 失去汇合目标，因此被禁用，
-    // 改由清理后的模板临时根承载后续写入锚点。此时没有 stage_only 段，
-    // 范围内三个 AI 楼层（[0,2,4]）都走普通 persist。
-    expect(mockEstablishManualRefillTemplateRoot).toHaveBeenCalledWith(expect.objectContaining({
-      isolationKey: '',
-      targetSheetKeys: ['sheet_0'],
-      targetMessageIndices: [0, 2, 4],
+    expect(commitManualRefillSheetSnapshotInRangeAtomic_ACU).toHaveBeenCalledWith(expect.objectContaining({
+      isolationKey: '', targetMessageIndices: [0, 2, 4], targetSheetKeys: ['sheet_0'], snapshotData: expect.objectContaining({ sheet_0: expect.any(Object) }),
     }));
-    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(3);
   });
 
-  it('重填范围完全早于最后一层恢复根时改走跨根 staging，不硬阻断', async () => {
+  it('重填范围完全早于恢复根时无最终快照', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
@@ -3587,22 +4131,24 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockSettings.manualUpdateBatchSize = 1;
     mockCurrentJsonTableData = { sheet_0: { name: '测试表A', updateConfig: {}, content: [['row_id', '值A'], ['1', '旧A']] } };
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
-    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockResolvedValueOnce({
-      ok: true,
-      boundaryCommitSummary: { selectedSheetKeys: ['sheet_0'], originalFullCheckpointIndex: 4 },
-      verifiedHeadSnapshot: JSON.parse(JSON.stringify(mockCurrentJsonTableData)),
+    const disk = await useRealFillPersistence(chat);
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn(), mockRefreshData, {
+      clearBeforeUpdate: true,
     });
-
-    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
-
-    expect(result.error || '').not.toContain('回放根准入阻断');
     expect(result.success, result.error).toBe(true);
-    expect(mockCallCustomOpenAI).toHaveBeenCalled();
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2], ['sheet_0']);
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledTimes(1);
-    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    expect(mockEstablishManualRefillTemplateRoot).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    const saved = await disk.read();
+    expect(disk.entries(4, 0)[0]).toMatchObject({ targetMessageIndex: 4, ownerMessageIndex: 0 });
+    expect(disk.entries(4, 0)[0].operations[0]).toMatchObject({ kind: 'sheet_replace', sheet: { content: [['row_id', '值A']] } });
+    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2], ['sheet_0'], {}, null,
+      expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [0, 2] }));
+    expect(mockCommitManualRefillSheetSnapshot).not.toHaveBeenCalled();
+    expect(disk.entries(4)).toMatchObject([{ targetMessageIndex: 4, ownerMessageIndex: 0 }, { targetMessageIndex: 4, ownerMessageIndex: 2 }]);
+    expect(saved.sheet_0.content).toEqual([['row_id', '值A'], ['1', '新增'], ['2', '新增']]);
   });
+
   it('跨根 staging 的 pre 段失败时不继续 post 段写入，并恢复清理前 IsolatedData', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
@@ -3726,7 +4272,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     ];
   }
 
-  it('跨根 staging 的原 full 根指纹在破坏性清理之后冻结：清理改写 full 楼层不再触发指纹不匹配', async () => {
+  it('跨根清理改写进度后不依赖根指纹', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     const { getOriginalFullFrameFingerprint_ACU } = await import('../../../src/service/table/manual-catch-up-provisional-bridge');
@@ -3737,10 +4283,9 @@ describe('orchestrateManualUpdate_ACU', () => {
     const chat = buildPartialFullRootChatForRefill();
     vi.mocked(getChatArray_ACU).mockReturnValue(chat);
     // 用 frame 内容派生指纹，替代默认常量，才能观察「清理前 / 清理后」两份指纹的差异。
-    const fingerprintOf = (frame: any) => `fp:${JSON.stringify(frame?.checkpoint?.scheduleSummary ?? null)}`;
-    vi.mocked(getOriginalFullFrameFingerprint_ACU).mockImplementation(fingerprintOf as any);
-    const fingerprintBeforeCleanup = fingerprintOf(chat[4].TavernDB_ACU_IsolatedData[''].storageFrame);
+    vi.mocked(getOriginalFullFrameFingerprint_ACU).mockClear();
     mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_0 = { name: '测试表A', content: [['row_id', '值A']] };
       delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.scheduleSummary.sheet_0;
       return 1;
     });
@@ -3752,34 +4297,24 @@ describe('orchestrateManualUpdate_ACU', () => {
       sheet_other: { name: '其它表', updateConfig: {}, content: [['row_id', '值'], ['1', '保留']] },
     };
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
-    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockImplementationOnce(async () => ({
-      ok: true,
-      boundaryCommitSummary: { selectedSheetKeys: ['sheet_0'], originalFullCheckpointIndex: 4 },
-      verifiedHeadSnapshot: JSON.parse(JSON.stringify(mockCurrentJsonTableData)),
-    }));
-
-    try {
-      const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, {
-        clearBeforeUpdate: true,
-        executionSnapshot: { sheetKeys: ['sheet_0', 'sheet_other'] },
-      });
-
-      expect(result.success).toBe(true);
-      expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2, 4], ['sheet_0']);
-      expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledTimes(1);
-      const commitOptions = mockCommitStagedSheetsAtFullBoundaryAtomic.mock.calls[0][1];
-      const fingerprintAfterCleanup = fingerprintOf(chat[4].TavernDB_ACU_IsolatedData[''].storageFrame);
-      expect(fingerprintAfterCleanup).not.toBe(fingerprintBeforeCleanup);
-      // 汇合携带的是清理后的指纹：本任务自身的清理不再被当作外部改写。
-      expect(commitOptions.originalFullFingerprint).toBe(fingerprintAfterCleanup);
-      expect(commitOptions.originalFullIndex).toBe(4);
-      // pre 段（[0,2]）stage_only 不写帧；post 段（[4]）普通 persist 一次。
-      expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
-      expect(mockCommitManualRefillSheetSnapshot).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.mocked(getOriginalFullFrameFingerprint_ACU).mockImplementation(() => 'test-fingerprint');
-    }
+    const disk = await useRealFillPersistence(chat);
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn(), mockRefreshData, {
+      clearBeforeUpdate: true,
+      executionSnapshot: { sheetKeys: ['sheet_0', 'sheet_other'] },
+    });
+    expect(result.success, result.error).toBe(true);
+    expect(mockEstablishManualRefillTemplateRoot).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    const saved = await disk.read();
+    expect(disk.entries(4, 0)[0]).toMatchObject({ targetMessageIndex: 4, ownerMessageIndex: 0 });
+    expect(disk.entries(4, 0)[0].operations[0]).toMatchObject({ kind: 'sheet_replace', sheet: { content: [['row_id', '值A']] } });
+    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(3);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([0, 2, 4], ['sheet_0'], expect.any(Object), null, expect.any(Object));
+    expect(disk.entries(4).some((e: any) => e.ownerMessageIndex !== undefined)).toBe(false);
+    expect(saved.sheet_0.content).toEqual([['row_id', '值A'], ['1', '新增'], ['2', '新增'], ['3', '新增']]);
+    expect(mockCommitManualRefillSheetSnapshot).toHaveBeenCalledOnce();
+    expect(getOriginalFullFrameFingerprint_ACU).not.toHaveBeenCalled();
+    expect(saved.sheet_other.content).toEqual([['row_id', '值'], ['1', '保留']]);
   });
 
   it('清理后原 full checkpoint 消失时，在任何 AI 调用前 fail-closed 并按已提交事实对齐运行时', async () => {
@@ -3816,7 +4351,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(result.error).toContain('清理前 #4');
     // 零 token：在 AI 调用前停止；不进入边界汇合；清理已发生 → 按已提交事实刷新对齐。
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
     expect(mockRefreshData).toHaveBeenCalled();
   });
@@ -3926,7 +4461,7 @@ describe('orchestrateManualUpdate_ACU', () => {
 
 
 
-  it('boundary checkpoint 后写目标陈旧时，在 AI 调用前结构化阻断（零 token、零清理、零写 frame）', async () => {
+  it('boundary checkpoint 之前按原目标更正', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
@@ -3959,18 +4494,17 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockCurrentJsonTableData = { sheet_0: { name: '测试表A', updateConfig: {}, content: [['row_id', '值A']] } };
     mockCallCustomOpenAI.mockClear();
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
-    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
-    const processBatch = vi.fn().mockResolvedValue({ success: true });
-
-    const result = await orchestrateManualUpdate_ACU(['sheet_0'], processBatch, mockRefreshData, {
+    mockSettings.skipUpdateFloors = 1;
+    const disk = await useRealFillPersistence(chat);
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn(), mockRefreshData, {
       clearBeforeUpdate: false,
-      contextScopeIndices: [0, 2, 4],
-    } as any);
-
-    expect(result.success).toBe(false);
-    expect(result.diagnosticCode).toBe('stale_bucket_after_boundary_checkpoint');
-    // 零 token：AI 未被调用；零清理：不预清理；零写 frame：不写 bucket。
-    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    });
+    expect(result.success, result.error).toBe(true);
+    expect(mockEstablishManualRefillTemplateRoot).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    const saved = await disk.read();
+    expect(disk.entries(6)).toMatchObject([0, 2, 4].map(ownerMessageIndex => ({ targetMessageIndex: 6, ownerMessageIndex })));
+    expect(saved.sheet_0.content).toEqual([['row_id', '值A'], ['1', '基底'], ['2', '新增'], ['3', '新增'], ['4', '新增']]);
     expect(mockClearManualRefillSheetDataInRange).not.toHaveBeenCalled();
     expect(mockReloadStorageProvider).not.toHaveBeenCalled();
   });
@@ -4026,6 +4560,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '测试表', content: [['row_id', '值']] } } },
               logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '旧数据'] }], filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [] }],
             },
           },
@@ -4063,6 +4598,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '测试表', content: [['row_id', '值']] } } },
               logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '旧数据'] }], filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [] }],
             },
           },
@@ -4100,6 +4636,7 @@ describe('orchestrateManualUpdate_ACU', () => {
             _acu_storage_version: 2,
             storageFrame: {
               version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '测试表', content: [['row_id', '值']] } } },
               logEntries: [{ seq: 1, operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '旧数据'] }], filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [] }],
             },
           },
@@ -4737,13 +5274,7 @@ describe('executeCardUpdateCore_ACU — SQL 错误反馈重试', () => {
       expect(persistPayload.tableData.sheet_0.content).toEqual([
         ['row_id', 'col1'], ['1', '旧值'], ['2', '新值'],
       ]);
-      expect(persistPayload.operations).toEqual([{
-        kind: 'sql_sheet_batch',
-        sheetKey: 'sheet_0',
-        statements: ["INSERT INTO ceshibiao (row_id, col1) VALUES (2, '新值')"],
-        tableName: 'ceshibiao',
-        reason: 'system',
-      }]);
+      expect(persistPayload.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新值'] }]);
     } finally {
       vi.mocked(isSqliteMode).mockReturnValue(false);
     }
@@ -4826,51 +5357,24 @@ describe('executeCardUpdateCore_ACU — V2 replay-root 准入', () => {
     expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(1);
   });
 
-  it('target 早于 replay root 时在 AI 前被结构化阻断（AI/commit/frame 全为 0）', async () => {
-    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+  it.each([false, true])('legacy 早于存档按原目标更正，旧 bridge 不影响准入（active=%s）', async active => {
     const chat = withFullCheckpointAt24();
-    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
-
-    const result = await executeCardUpdateCore_ACU(
-      [{ is_user: false, mes: 'AI回复' }],
-      23, false, 'auto_standard', false,
-      ['sheet_0'], null, new AbortController()
-    );
-
-    expect(result.success).toBe(false);
-    expect(result.diagnosticCode).toBe('write_target_before_replay_root');
-    expect(result.diagnostic?.executionPath).toBe('legacy_auto');
-    expect(result.diagnostic?.targetMessageIndex).toBe(23);
-    expect(result.diagnostic?.latestReplayRootIndex).toBe(24);
-    expect(mockPrepareAIInput).not.toHaveBeenCalled();
-    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
-    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
-    expect(mockSaveIndependentTable).not.toHaveBeenCalled();
-  });
-
-  it('普通 legacy 路径不享受 provisional bridge 例外（target<root 即使有 active bridge 仍阻断）', async () => {
-    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
-    const chat = withFullCheckpointAt24();
-    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
-
-    // 即使存在 active provisional bridge，普通 legacy 自动入口（不传任何豁免参数）
-    // 也必须被结构化阻断——bridge 例外只存在于已有 catch-up/staging 专用路径。
+    const frame = chat[24].TavernDB_ACU_IsolatedData[''].storageFrame;
+    frame.checkpoint.data = { mate: { type: 'acu' }, sheet_0: { name: '测试表', content: [['row_id', '值']] } };
+    mockCurrentJsonTableData = structuredClone(frame.checkpoint.data);
     const { readActiveProvisionalBridge_ACU } = await import('../../../src/service/table/manual-catch-up-provisional-bridge');
-    vi.mocked(readActiveProvisionalBridge_ACU).mockReturnValue({
-      runId: 'bridge-1',
-      anchorMessageIndex: 20,
-      originalFullCheckpointIndex: 24,
+    if (active) vi.mocked(readActiveProvisionalBridge_ACU).mockReturnValue({
+      runId: 'bridge-1', anchorMessageIndex: 20, originalFullCheckpointIndex: 24,
     } as any);
-
+    const disk = await useRealFillPersistence(chat);
     const result = await executeCardUpdateCore_ACU(
-      [{ is_user: false, mes: 'AI回复' }],
-      23, false, 'auto_standard', false,
-      ['sheet_0'], null, new AbortController()
+      [{ is_user: false, mes: 'AI回复' }], 23, false, 'auto_standard', false,
+      ['sheet_0'], null, new AbortController(),
     );
-
-    expect(result.success).toBe(false);
-    expect(result.diagnosticCode).toBe('write_target_before_replay_root');
-    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(result.success, result.error).toBe(true);
+    expect(mockCallCustomOpenAI).toHaveBeenCalledOnce();
+    expect(disk.entries(24)).toMatchObject([{ targetMessageIndex: 24, ownerMessageIndex: 23 }]);
+    expect((await disk.read()).sheet_0.content).toEqual([['row_id', '值'], ['1', '新增']]);
   });
 
   it('无 full checkpoint 时放行（无 replay 根，不阻断）', async () => {
@@ -5241,6 +5745,20 @@ describe('collectGroupFillResponse_ACU', () => {
     expect(result.error).toContain('authored_table_name_conflict');
     expect(result.error).toContain('多个表共用作者 DDL 表名');
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+  });
+
+  it('SQLite collect 只剥外层包装，SQL 字面量中的 HTML 注释原样保留', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    try {
+      const text = "INSERT INTO inventory (item_name) VALUES ('药<!--水-->；');";
+      mockPrepareAIInput.mockResolvedValue({ tableDataText: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT);' });
+      mockCallCustomOpenAI.mockResolvedValueOnce(`<tableEdit><!-- ${text} --></tableEdit>`);
+      const result = await collectGroupFillResponse_ACU(createJob());
+      expect(result).toMatchObject({ success: true, tableEditText: text });
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+    }
   });
 
   it('普通 tableEdit 路径保留 AI 使用的作者英文 SQL 表名', async () => {
@@ -6020,8 +6538,8 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(mockCurrentJsonTableData.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'base-a'], ['2', 'sql-a']]);
     expect(mockCurrentJsonTableData.sheet_1.content).toEqual([['row_id', 'value'], ['1', 'base-b'], ['2', 'sql-b']]);
     expect(mockPersistTablesToChatMessage.mock.calls[0][0].operations).toEqual([
-      { kind: 'sql_sheet_batch', sheetKey: 'sheet_0', statements: ["INSERT INTO biaoa (row_id, value) VALUES (2, 'sql-a')"], tableName: 'biaoa', reason: 'system' },
-      { kind: 'sql_sheet_batch', sheetKey: 'sheet_1', statements: ["INSERT INTO biaob (row_id, value) VALUES (2, 'sql-b')"], tableName: 'biaob', reason: 'system' },
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'sql-a'] },
+      { kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: ['2', 'sql-b'] },
     ]);
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });
@@ -6048,9 +6566,9 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
       // 自动编号已应用到 live 出口（编码列按 /编码|索引/ 匹配失败时回退末列）
       const savedData = mockPersistTablesToChatMessage.mock.calls[0][0].tableData;
       expect(savedData.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'AM0001'], ['2', 'AM0002']]);
-      // 回放一致性：sql_sheet_batch 回放不应用编号，对编号变化的行追加最小化 row_upsert
+      // 编号变化同样以行记录保存。
       const operations = mockPersistTablesToChatMessage.mock.calls[0][0].operations;
-      expect(operations.some((op: any) => op.kind === 'sql_sheet_batch' && op.sheetKey === 'sheet_0')).toBe(true);
+      expect(operations[0]).toEqual({ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新总结'] });
       expect(operations.some((op: any) => op.kind === 'sheet_replace')).toBe(false);
       expect(operations.slice(1)).toEqual([
         { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001'] },
@@ -6432,8 +6950,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
     expect(persistArgs?.tableData?.sheet_0?.content).toContainEqual(['2', 'sql-conflict']);
     expect(persistArgs?.tableData?.sheet_0?.content.flat()).not.toContain('999');
-    expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).toContain("(row_id, value) VALUES (2, 'sql-conflict')");
-    expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).not.toContain('999');
+    expect(persistArgs.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'sql-conflict'] }]);
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });
 
@@ -6467,7 +6984,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(result.tableData?.sheet_1.content).toEqual([['row_id', 'value'], ['1', 'base-b']]);
     const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
     expect(persistArgs.operations).toEqual([
-      expect.objectContaining({ kind: 'sql_sheet_batch', sheetKey: 'sheet_0' }),
+      { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'allowed'] },
     ]);
     expect(JSON.stringify(persistArgs.operations)).not.toContain('discarded');
     vi.mocked(isSqliteMode).mockReturnValue(false);
@@ -6906,6 +7423,9 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
       ['2', '药水'],
     ]);
     vi.mocked(isSqliteMode).mockReturnValue(false);
+    // vi.clearAllMocks 不还原 mockReturnValue；不在此还原会把旧随机 key 的 guide 注入后续用例的 live 基底。
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    vi.mocked(buildGuidedBaseDataFromSheetGuide_ACU).mockReturnValue(undefined as any);
   });
 
   it('SQL 模式下部分表无反馈时，仍用模板结构与基础数据初始化缺失表', async () => {
@@ -7467,10 +7987,823 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     ], 'manual_independent');
 
     expect(result).toEqual(expect.objectContaining({ success: false, failedGroups: ['ambiguous-inventory'] }));
-    expect(result.error).toContain('身份重绑定存在歧义');
+    expect(result.error).toMatch(/无法区分.*背包物品表.*旧背包.*新背包/);
     expect(mockPrepareAIInput).not.toHaveBeenCalled();
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+  });
+
+  it('grouped 同组含模板未声明的表与有效表（模板范围已知）时，剔除未声明休眠表并记录 warn，有效表正常填写且保留运行时数据', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const runtimeSnapshot = {
+      mate: { type: 'acu' },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);' },
+        content: [['row_id', 'scene'], ['1', '历史场景数据']],
+      },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any;
+    const activeTemplate = {
+      mate: { type: 'acu' },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any;
+    mockCurrentJsonTableData = structuredClone(runtimeSnapshot);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(activeTemplate);
+    mockResolveTemplateScope.mockReturnValue({
+      sheetKeys: new Set(['sheet_bei_bao_wu_pin_biao']),
+      sheets: { sheet_bei_bao_wu_pin_biao: activeTemplate.sheet_bei_bao_wu_pin_biao },
+    } as any);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      {
+        is_user: false,
+        mes: '历史 V2 锚点',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 1,
+                data: structuredClone(runtimeSnapshot),
+              },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: '仅有效表' });
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>valid-only</tableEdit>');
+    mockParseAndApplyTableEditsToData.mockImplementation((_response: string, tableData: any) => {
+      tableData.sheet_bei_bao_wu_pin_biao.content.push(['1', '铁剑']);
+      return { success: true, modifiedKeys: ['sheet_bei_bao_wu_pin_biao'], appliedEdits: 1 };
+    });
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([
+        {
+          key: '0|3|3|0|-1|1|3|normal',
+          groupId: 0,
+          indices: [1],
+          batchSize: 3,
+          sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao', 'sheet_bei_bao_wu_pin_biao'],
+          requestOptions: null,
+        },
+      ], 'auto_standard');
+
+      expect(result.success, result.error).toBe(true);
+      expect(result.failedGroups).toEqual([]);
+      expect(mockPrepareAIInput).toHaveBeenCalledTimes(1);
+      expect(mockPrepareAIInput.mock.calls[0][2]).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
+      const persistPayload = mockPersistTablesToChatMessage.mock.calls[0][0];
+      expect(persistPayload.targetSheetKeys).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(persistPayload.targetSheetKeys).not.toContain('sheet_quan_ju_yu_dang_qian_chang_jing_biao');
+      expect(mockCurrentJsonTableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao.content).toEqual([
+        ['row_id', 'scene'],
+        ['1', '历史场景数据'],
+      ]);
+      expect(persistPayload.tableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao.content).toEqual([
+        ['row_id', 'scene'],
+        ['1', '历史场景数据'],
+      ]);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg => typeof arg === 'string' && arg.includes('sheet_quan_ju_yu_dang_qian_chang_jing_biao') && arg.includes('全局与当前场景表')),
+      )).toBe(true);
+    } finally {
+      mockResolveTemplateScope.mockReturnValue(null as any);
+    }
+  });
+
+  it('grouped 组内全部表均未在模板中声明（模板范围已知）时不调用 AI、不报失败，并记录 warn 且保留运行时数据', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    mockCurrentJsonTableData = {
+      mate: { type: 'acu' },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);' },
+        content: [['row_id', 'scene'], ['1', '休眠保留行']],
+      },
+    };
+    const activeTemplate = {
+      mate: { type: 'acu' },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any;
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(activeTemplate);
+    mockResolveTemplateScope.mockReturnValue({
+      sheetKeys: new Set(['sheet_bei_bao_wu_pin_biao']),
+      sheets: { sheet_bei_bao_wu_pin_biao: activeTemplate.sheet_bei_bao_wu_pin_biao },
+    } as any);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户' },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([
+        {
+          key: '0|3|3|0|-1|1|3|normal',
+          groupId: 0,
+          indices: [1],
+          batchSize: 3,
+          sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+          requestOptions: null,
+        },
+      ], 'auto_standard');
+
+      expect(result).toEqual({ success: true, failedGroups: [], committedBucketCount: 0 });
+      expect(mockPrepareAIInput).not.toHaveBeenCalled();
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+      expect(mockCurrentJsonTableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao.content).toEqual([
+        ['row_id', 'scene'],
+        ['1', '休眠保留行'],
+      ]);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg => typeof arg === 'string' && arg.includes('sheet_quan_ju_yu_dang_qian_chang_jing_biao') && arg.includes('全局与当前场景表')),
+      )).toBe(true);
+    } finally {
+      mockResolveTemplateScope.mockReturnValue(null as any);
+    }
+  });
+
+  it('SQLite 历史楼层基底缺少后来新增的表时，早期 bucket 跳过该表并记录 warn，后续含该表的 bucket 恢复填写', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+    mockCurrentJsonTableData = structuredClone(headSnapshot);
+    mockChatArrayForSeedStage.length = 0;
+    mockChatArrayForSeedStage.push(
+      {
+        is_user: false,
+        mes: '开场白锚点（当时尚无场景表）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: structuredClone(historicalSnapshot) },
+              logEntries: [],
+            },
+          },
+        },
+      } as any,
+      { is_user: true, mes: 'u1' } as any,
+      { is_user: false, mes: 'ai2' } as any,
+      { is_user: true, mes: 'u3' } as any,
+      { is_user: false, mes: 'ai4（第一批落盘目标）' } as any,
+      { is_user: true, mes: 'u5' } as any,
+      {
+        is_user: false,
+        mes: 'ai6（后续楼层引入场景表）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                createdAt: 600,
+                operations: [{
+                  kind: 'sheet_replace',
+                  sheetKey: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+                  sheet: structuredClone(headSnapshot.sheet_quan_ju_yu_dang_qian_chang_jing_biao),
+                }],
+              }],
+            },
+          },
+        },
+      } as any,
+    );
+
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: 'mock-prompt' });
+    mockCallCustomOpenAI
+      .mockResolvedValueOnce("<tableEdit>INSERT INTO inventory (item) VALUES ('铁剑');</tableEdit>")
+      .mockResolvedValueOnce("<tableEdit>INSERT INTO inventory (item) VALUES ('火把');\nINSERT INTO scene_state (scene) VALUES ('酒馆');</tableEdit>");
+    mockPersistTablesToChatMessage
+      .mockResolvedValueOnce({ saved: true, messageIndex: 4 })
+      .mockResolvedValueOnce({ saved: true, messageIndex: 6 });
+    // 历史 bucket 提交后运行时暂为历史楼层数据；生产 reloadStorageProvider 会从聊天重载回 head，这里模拟该副作用。
+    mockReloadStorageProvider.mockImplementationOnce(async () => {
+      mockCurrentJsonTableData = structuredClone(headSnapshot);
+      return { ok: true, degraded: false, source: 'merged' };
+    });
+    const committedBuckets: Array<{ saveTargetIndex: number; sheetKeys: string[] }> = [];
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([{
+        key: '0|3|3|0|-1|0,2,4,6|3|normal',
+        groupId: 0,
+        indices: [0, 2, 4, 6],
+        batchSize: 3,
+        sheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        requestOptions: null,
+      }], 'auto_standard', {
+        syncAfterCommit: false,
+        onBucketCommitted: bucket => {
+          committedBuckets.push({ saveTargetIndex: bucket.saveTargetIndex, sheetKeys: [...bucket.sheetKeys] });
+        },
+      });
+
+      expect(result.success, result.error).toBe(true);
+      expect(result.failedGroups).toEqual([]);
+      expect(mockPrepareAIInput).toHaveBeenCalledTimes(2);
+      // 第一批（target=4）跳过尚不存在的场景表，且历史基底不注入场景表
+      expect(mockPrepareAIInput.mock.calls[0][2]).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(mockPrepareAIInput.mock.calls[0][3].tableData.sheet_quan_ju_yu_dang_qian_chang_jing_biao).toBeUndefined();
+      // 第二批（target=6）两张表都恢复填写
+      expect(mockPrepareAIInput.mock.calls[1][2]).toEqual([
+        'sheet_bei_bao_wu_pin_biao',
+        'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+      ]);
+      expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(2);
+      expect(mockPersistTablesToChatMessage.mock.calls[0][0].targetMessageIndex).toBe(4);
+      expect(mockPersistTablesToChatMessage.mock.calls[0][0].targetSheetKeys).toEqual(['sheet_bei_bao_wu_pin_biao']);
+      expect(mockPersistTablesToChatMessage.mock.calls[0][0].targetSheetKeys).not.toContain('sheet_quan_ju_yu_dang_qian_chang_jing_biao');
+      expect(mockPersistTablesToChatMessage.mock.calls[1][0].targetMessageIndex).toBe(6);
+      expect(mockPersistTablesToChatMessage.mock.calls[1][0].targetSheetKeys).toEqual([
+        'sheet_bei_bao_wu_pin_biao',
+        'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+      ]);
+      expect(committedBuckets).toEqual([
+        { saveTargetIndex: 4, sheetKeys: ['sheet_bei_bao_wu_pin_biao'] },
+        { saveTargetIndex: 6, sheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'] },
+      ]);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg =>
+          typeof arg === 'string'
+          && arg.includes('该楼层还没有表')
+          && arg.includes('全局与当前场景表')
+          && arg.includes('Batch 1')
+          && arg.includes('target=4'),
+        ),
+      )).toBe(true);
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    }
+  });
+
+  it.each(['auto_standard', 'manual_independent'] as const)('SQLite %s 历史楼层缺少整批全部目标表时跳过该 bucket（不调 AI/不持久化），后续含该表的 bucket 恢复填写', async mode => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { logWarn_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: structuredClone(historicalSnapshot.sheet_bei_bao_wu_pin_biao),
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+    mockCurrentJsonTableData = structuredClone(headSnapshot);
+    mockChatArrayForSeedStage.length = 0;
+    mockChatArrayForSeedStage.push(
+      {
+        is_user: false,
+        mes: '开场白锚点（当时尚无场景表）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: structuredClone(historicalSnapshot) },
+              logEntries: [],
+            },
+          },
+        },
+      } as any,
+      { is_user: true, mes: 'u1' } as any,
+      { is_user: false, mes: 'ai2' } as any,
+      { is_user: true, mes: 'u3' } as any,
+      { is_user: false, mes: 'ai4（第一批落盘目标）' } as any,
+      { is_user: true, mes: 'u5' } as any,
+      {
+        is_user: false,
+        mes: 'ai6（后续楼层引入场景表）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1,
+                createdAt: 600,
+                operations: [{
+                  kind: 'sheet_replace',
+                  sheetKey: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+                  sheet: structuredClone(headSnapshot.sheet_quan_ju_yu_dang_qian_chang_jing_biao),
+                }],
+              }],
+            },
+          },
+        },
+      } as any,
+    );
+
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: 'mock-prompt' });
+    mockCallCustomOpenAI.mockResolvedValueOnce("<tableEdit>INSERT INTO scene_state (scene) VALUES ('城门');</tableEdit>");
+    mockPersistTablesToChatMessage.mockResolvedValueOnce({ saved: true, messageIndex: 6 });
+    const committedBuckets: Array<{ saveTargetIndex: number; sheetKeys: string[] }> = [];
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU([{
+        key: '0|3|3|0|-1|0,2,4,6|3|normal',
+        groupId: 0,
+        indices: [0, 2, 4, 6],
+        batchSize: 3,
+        sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        requestOptions: null,
+      }], mode, {
+        manualCatchUpRun: mode === 'manual_independent',
+        syncAfterCommit: false,
+        onBucketCommitted: bucket => {
+          committedBuckets.push({ saveTargetIndex: bucket.saveTargetIndex, sheetKeys: [...bucket.sheetKeys] });
+        },
+      });
+
+      expect(result.success, result.error).toBe(true);
+      expect(result.error).toBeFalsy();
+      expect(result.failedGroups).toEqual([]);
+      // 第一批整批跳过，只调用第二批（target=6）
+      expect(mockPrepareAIInput).toHaveBeenCalledTimes(1);
+      expect(mockPrepareAIInput.mock.calls[0][2]).toEqual(['sheet_quan_ju_yu_dang_qian_chang_jing_biao']);
+      expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
+      expect(mockPersistTablesToChatMessage.mock.calls[0][0].targetMessageIndex).toBe(6);
+      expect(committedBuckets).toEqual([
+        { saveTargetIndex: 6, sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao'] },
+      ]);
+      expect(vi.mocked(logWarn_ACU).mock.calls.some(args =>
+        args.some(arg =>
+          typeof arg === 'string'
+          && arg.includes('Batch 1')
+          && arg.includes('target=4')
+          && arg.includes('缺少本组全部目标表'),
+        ),
+      )).toBe(true);
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    }
+  });
+
+  it('SQLite 非历史基底缺表以及手动重填路径（会话提交）在历史基底缺表时仍 fail closed', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const invDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);';
+    const sceneDdl = 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);';
+    const historicalSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: invDdl },
+        content: [['row_id', 'item']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+    const headSnapshot = {
+      mate: { type: 'acu', version: 1 },
+      sheet_bei_bao_wu_pin_biao: structuredClone(historicalSnapshot.sheet_bei_bao_wu_pin_biao),
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: sceneDdl },
+        content: [['row_id', 'scene']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 1,
+      },
+    };
+
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(headSnapshot as any);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(headSnapshot as any);
+    mockCurrentJsonTableData = structuredClone(headSnapshot);
+
+    try {
+      // 1. 手动重填（携带会话）即使在历史基底缺表也必须保持原有 fail closed
+      mockChatArrayForSeedStage.length = 0;
+      mockChatArrayForSeedStage.push(
+        {
+          is_user: false,
+          mes: '开场白锚点（尚无场景表）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: structuredClone(historicalSnapshot) },
+                logEntries: [],
+              },
+            },
+          },
+        } as any,
+        { is_user: true, mes: 'u1' } as any,
+        { is_user: false, mes: 'ai2' } as any,
+        {
+          is_user: false,
+          mes: 'ai3（后续楼层存在 V2 变更帧）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                logEntries: [{
+                  seq: 1,
+                  createdAt: 300,
+                  operations: [{
+                    kind: 'sheet_replace',
+                    sheetKey: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+                    sheet: structuredClone(headSnapshot.sheet_quan_ju_yu_dang_qian_chang_jing_biao),
+                  }],
+                }],
+              },
+            },
+          },
+        } as any,
+      );
+      const manualRefillRes = await processGroupedRuntimeChunk_ACU([{
+        key: 'manual-refill-group',
+        groupId: 0,
+        indices: [2],
+        batchSize: 3,
+        sheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        requestOptions: null,
+      }], 'manual_independent', {
+        buildManualRefillSession: () => { throw new Error('缺表不允许提交会话'); },
+        syncAfterCommit: false,
+      });
+      expect(manualRefillRes.success).toBe(false);
+      expect(manualRefillRes.failedGroups).toEqual(['manual-refill-group']);
+      expect(manualRefillRes.error).toContain('该楼层还没有表「全局与当前场景表」');
+
+      // 2. 非历史基底（目标楼层之后无后续 V2 变更帧，且基底缺少目标表）仍 fail closed
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+      mockChatArrayForSeedStage.length = 0;
+      mockChatArrayForSeedStage.push(
+        {
+          is_user: false,
+          mes: '开场白锚点（尚无场景表）',
+          TavernDB_ACU_IsolatedData: {
+            '': {
+              _acu_storage_version: 2,
+              storageFrame: {
+                version: 2,
+                checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: structuredClone(historicalSnapshot) },
+                logEntries: [],
+              },
+            },
+          },
+        } as any,
+        { is_user: true, mes: 'u1' } as any,
+        { is_user: false, mes: 'ai2（最新楼层，无后续 V2 帧）' } as any,
+      );
+      // 模拟 live provider 返回仅含历史表的快照，确保 isHistoricalBoundedSqlBucket=false 且基底缺表
+      mockEnsureStorageProviderReady.mockResolvedValueOnce({
+        mode: 'sqlite',
+        isReady: () => true,
+        getCurrentData: () => structuredClone(headSnapshot),
+      } as any);
+      mockEnsureStorageProviderReady.mockResolvedValueOnce({
+        mode: 'sqlite',
+        isReady: () => true,
+        getCurrentData: () => structuredClone(historicalSnapshot),
+      } as any);
+      const nonHistoricalRes = await processGroupedRuntimeChunk_ACU([{
+        key: 'non-historical-group',
+        groupId: 0,
+        indices: [2],
+        batchSize: 3,
+        sheetKeys: ['sheet_bei_bao_wu_pin_biao', 'sheet_quan_ju_yu_dang_qian_chang_jing_biao'],
+        requestOptions: null,
+      }], 'auto_standard', {
+        syncAfterCommit: false,
+      });
+      expect(nonHistoricalRes.success).toBe(false);
+      expect(nonHistoricalRes.failedGroups).toEqual(['non-historical-group']);
+      expect(nonHistoricalRes.error).toContain('当前表格数据里找不到表「全局与当前场景表」');
+      expect(mockPrepareAIInput).not.toHaveBeenCalled();
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    }
+  });
+
+  it('原生自动填表：模板声明了新表，但当前聊天数据中没有时不调 AI', async () => {
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { getChatSheetGuideDataForIsolationKey_ACU } = await import('../../../src/service/template/chat-scope');
+    const current = {
+      mate: { type: 'acu', version: 1 },
+      sheet_old: { uid: 'sheet_old', name: '人物表', content: [['row_id', '姓名']], sourceData: {} },
+    };
+    const template = {
+      ...current,
+      sheet_new: { uid: 'sheet_new', name: '场景表', content: [['row_id', '场景']], sourceData: {} },
+    };
+    mockCurrentJsonTableData = structuredClone(current);
+    mockChatArrayForSeedStage.push({
+      is_user: false, mes: '开场', TavernDB_ACU_IsolatedData: {
+        '': { _acu_storage_version: 2, storageFrame: {
+          version: 2, checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: current }, logEntries: [],
+        } },
+      },
+    }, { is_user: false, mes: '最新回复' });
+    vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(template as any);
+    mockResolveTemplateScope.mockReturnValueOnce({ sheetKeys: new Set(['sheet_old', 'sheet_new']), sheets: template });
+    const result = await processGroupedRuntimeChunk_ACU([{
+      key: 'missing', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_new'], requestOptions: null,
+    }], 'auto_standard');
+    expect(result.success).toBe(false);
+    expect(result.failedGroups).toEqual(['missing']);
+    expect(mockPrepareAIInput).not.toHaveBeenCalled();
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    expect(result.error).toContain('当前表格数据里找不到表「场景表」');
+    expect(result.error).not.toMatch(/冲突|损坏|sheet_new/);
+  });
+
+  it('grouped 模板范围未知时，运行时存在但模板未声明的表仍 fail closed', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    mockCurrentJsonTableData = {
+      mate: { type: 'acu' },
+      sheet_quan_ju_yu_dang_qian_chang_jing_biao: {
+        uid: 'sheet_quan_ju_yu_dang_qian_chang_jing_biao',
+        name: '全局与当前场景表',
+        sourceData: { ddl: 'CREATE TABLE scene_state (row_id INTEGER PRIMARY KEY, scene TEXT);' },
+        content: [['row_id', 'scene'], ['1', '历史场景数据']],
+      },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    };
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+      mate: { type: 'acu' },
+      sheet_bei_bao_wu_pin_biao: {
+        uid: 'sheet_bei_bao_wu_pin_biao',
+        name: '背包物品表',
+        sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+        content: [['row_id', 'item']],
+      },
+    } as any);
+    // 模板范围显式保持未知（null）
+    mockResolveTemplateScope.mockReturnValue(null as any);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户' },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+
+    const result = await processGroupedRuntimeChunk_ACU([
+      {
+        key: 'unknown-scope-group',
+        groupId: 0,
+        indices: [1],
+        batchSize: 3,
+        sheetKeys: ['sheet_quan_ju_yu_dang_qian_chang_jing_biao', 'sheet_bei_bao_wu_pin_biao'],
+        requestOptions: null,
+      },
+    ], 'auto_standard');
+
+    expect(result.success).toBe(false);
+    expect(result.failedGroups).toEqual(['unknown-scope-group']);
+    expect(result.error).toContain('当前模板里找不到表「全局与当前场景表」');
+    expect(mockPrepareAIInput).not.toHaveBeenCalled();
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+  });
+
+  it('候选列表超出 800 字时，截断后的开头仍有表名和无法区分的原因', async () => {
+    mockChatArrayForSeedStage.push({ is_user: false, mes: '最新回复' });
+    mockCurrentJsonTableData = { sheet_old: { name: '背包表', content: [['row_id', '物品']] } };
+    const sheets = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [
+      `sheet_${index}`,
+      {
+        name: `物品${index}${'明细'.repeat(10)}`,
+        sourceData: { tableAliases: ['背包表'] }, content: [['row_id', '物品']],
+      },
+    ]));
+    mockResolveTemplateScope.mockReturnValueOnce({ sheetKeys: new Set(Object.keys(sheets)), sheets });
+    const result = await processGroupedRuntimeChunk_ACU([{
+      key: 'long', groupId: 0, indices: [0], batchSize: 1, sheetKeys: ['sheet_old'], requestOptions: null,
+    }], 'auto_standard');
+    expect(result.success).toBe(false);
+    expect(result.committedBucketCount).toBe(0);
+    expect(mockPrepareAIInput).not.toHaveBeenCalled();
+    expect(result.error).toHaveLength(800);
+    expect(result.error?.slice(0, 500)).toMatch(/^无法区分「背包表」.*物品0/);
+  });
+
+  it.each(['native', 'sqlite'])('grouped %s 模板范围已知时，一对多歧义、多对一冲突、多候选与源别名无法解析仍 fail closed', async mode => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    vi.mocked(isSqliteMode).mockReturnValue(mode === 'sqlite');
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户' },
+      { is_user: false, mes: 'AI回复' },
+    ]);
+
+    try {
+      // 1. 一对多歧义
+      mockCurrentJsonTableData = {
+        sheet_in05z9vz: {
+          uid: 'sheet_in05z9vz',
+          name: '背包物品表',
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+          content: [['row_id', 'item']],
+        },
+      };
+      const ambiguousTpl = {
+        mate: { type: 'acu' },
+        sheet_inventory_a: {
+          uid: 'sheet_inventory_a',
+          name: '旧背包',
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+          content: [['row_id', 'item']],
+        },
+        sheet_inventory_b: {
+          uid: 'sheet_inventory_b',
+          name: '新背包',
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item TEXT);' },
+          content: [['row_id', 'item']],
+        },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(ambiguousTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_inventory_a', 'sheet_inventory_b']),
+        sheets: { sheet_inventory_a: ambiguousTpl.sheet_inventory_a, sheet_inventory_b: ambiguousTpl.sheet_inventory_b },
+      } as any);
+      const ambiguousRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-ambiguous', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_in05z9vz'], requestOptions: null },
+      ], 'auto_standard');
+      expect(ambiguousRes.success).toBe(false);
+      expect(ambiguousRes.failedGroups).toEqual(['known-scope-ambiguous']);
+      expect(ambiguousRes.error).toMatch(/无法区分.*背包物品表.*inventory.*旧背包.*新背包/);
+
+      // 2. 多对一冲突
+      mockCurrentJsonTableData = {
+        sheet_old_a: { uid: 'old_a', name: '旧表甲', sourceData: { ddl: 'CREATE TABLE shared_a (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+        sheet_old_b: { uid: 'old_b', name: '旧表乙', sourceData: { ddl: 'CREATE TABLE shared_b (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      };
+      const manyToOneTpl = {
+        mate: { type: 'acu' },
+        sheet_stable: { uid: 'old_b', name: '新表', sourceData: { ddl: 'CREATE TABLE shared_a (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(manyToOneTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_stable']),
+        sheets: { sheet_stable: manyToOneTpl.sheet_stable },
+      } as any);
+      const manyToOneRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-many-to-one', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_old_a', 'sheet_old_b'], requestOptions: null },
+      ], 'auto_standard');
+      expect(manyToOneRes.success).toBe(false);
+      expect(manyToOneRes.failedGroups).toEqual(['known-scope-many-to-one']);
+      expect(manyToOneRes.error).toMatch(/无法区分.*新表.*旧表甲.*旧表乙/);
+
+      // 3. 多候选
+      mockCurrentJsonTableData = {
+        sheet_old: { uid: 'old', name: '旧表名', sourceData: { ddl: 'CREATE TABLE old_ddl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      };
+      const multiCandidateTpl = {
+        mate: { type: 'acu' },
+        sheet_by_name: { uid: 't1', name: '旧表名', sourceData: { ddl: 'CREATE TABLE tbl_one (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+        sheet_by_ddl: { uid: 't2', name: '新表名', sourceData: { ddl: 'CREATE TABLE old_ddl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(multiCandidateTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_by_name', 'sheet_by_ddl']),
+        sheets: { sheet_by_name: multiCandidateTpl.sheet_by_name, sheet_by_ddl: multiCandidateTpl.sheet_by_ddl },
+      } as any);
+      const multiCandidateRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-multi-candidate', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_old'], requestOptions: null },
+      ], 'auto_standard');
+      expect(multiCandidateRes.success).toBe(false);
+      expect(multiCandidateRes.failedGroups).toEqual(['known-scope-multi-candidate']);
+      expect(multiCandidateRes.error).toMatch(/无法区分.*旧表名.*新表名/);
+
+      // 4. 源别名无法解析
+      mockCurrentJsonTableData = {
+        sheet_valid: { uid: 'sheet_valid', name: '有效表', sourceData: { ddl: 'CREATE TABLE valid_tbl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      };
+      const validOnlyTpl = {
+        mate: { type: 'acu' },
+        sheet_valid: { uid: 'sheet_valid', name: '有效表', sourceData: { ddl: 'CREATE TABLE valid_tbl (row_id INTEGER PRIMARY KEY);' }, content: [['row_id']] },
+      } as any;
+      vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(validOnlyTpl);
+      mockResolveTemplateScope.mockReturnValue({
+        sheetKeys: new Set(['sheet_valid']),
+        sheets: { sheet_valid: validOnlyTpl.sheet_valid },
+      } as any);
+      const unresolvedRes = await processGroupedRuntimeChunk_ACU([
+        { key: 'known-scope-unresolved', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_ghost_unknown', 'sheet_valid'], requestOptions: null },
+      ], 'auto_standard');
+      expect(unresolvedRes.success).toBe(false);
+      expect(unresolvedRes.failedGroups).toEqual(['known-scope-unresolved']);
+      expect(unresolvedRes.error).toContain('找不到表「sheet_ghost_unknown」');
+
+      expect(mockPrepareAIInput).not.toHaveBeenCalled();
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(isSqliteMode).mockReturnValue(false);
+      mockResolveTemplateScope.mockReturnValue(null as any);
+    }
   });
 
   it('外部插件推进 runtime revision 后提交不中断，且不触发 RuntimeRevision 专用重放', async () => {
@@ -7797,11 +9130,11 @@ describe('processGroupedRuntimeChunk_ACU', () => {
       return { saved: true, messageIndex: options.targetMessageIndex };
     });
 
-    // 与 orchestrateManualUpdate_ACU 重填路径的真实调用形态一致：重填专用豁免同时声明
-    // 基底边界保持「bucket 首楼 - 1」（目标楼层上的旧增量已被预清理/待重建，不得纳入基底）。
+    // 入口已清除 27～30 楼目标旧日志；让普通批次直接读取实际清理结果。
+    for (const index of [27, 28, 29, 30]) chat[index].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
     const result = await processGroupedRuntimeChunk_ACU([
       { key: 'manual_refill', groupId: 0, indices: [27, 28, 29, 30], batchSize: 2, sheetKeys: ['sheet_0'], requestOptions: null, mergeBaseMaxMessageIndex: 26 },
-    ], 'manual_independent', { skipWriteTargetAdmission: true });
+    ], 'manual_independent');
 
     expect(result.success).toBe(true);
     expect(promptBaseRows).toHaveLength(2);
@@ -8152,7 +9485,7 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     }
   });
 
-  it('写目标早于 V2 回放根时在 AI 调用前失败（Task 4 准入，零 token 消耗）', async () => {
+  it('grouped 早于存档写入更正并冷读', async () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     // full checkpoint 位于 #2（晚于本 bucket 的写目标 #1）：写目标早于回放根。
@@ -8169,16 +9502,15 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     } as any);
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
 
+    const disk = await useRealFillPersistence(getChatArray_ACU());
     const result = await processGroupedRuntimeChunk_ACU([
       { key: 'group_a', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_0'], requestOptions: null },
     ], 'manual_independent');
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('写目标早于 V2 回放根');
-    // 准入在 AI 调用之前拦截：零 token 消耗路径成立。
-    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
-    expect(mockPrepareAIInput).not.toHaveBeenCalled();
-    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    expect(result.success, result.error).toBe(true);
+    expect(mockCallCustomOpenAI).toHaveBeenCalledOnce();
+    expect(disk.entries(2)).toMatchObject([{ targetMessageIndex: 2, ownerMessageIndex: 1 }]);
+    expect((await disk.read()).sheet_0.content).toEqual([['row_id', '值'], ['1', '新增']]);
   });
 
   it('写目标等于 V2 回放根时放行（Task 4 准入不误伤根自身）', async () => {
@@ -8265,12 +9597,7 @@ describe('orchestrateManualCatchUp_ACU', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    // staging boundary commit 默认成功；跨边界用例在各自 it 内用 mockResolvedValueOnce 覆写。
-    // 必须显式 reset（clearAllMocks 不清 implementation），防止前序用例的常驻失败实现污染本用例。
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockReset().mockResolvedValue({
-      ok: true,
-      boundaryCommitSummary: { selectedSheetKeys: ['sheet_a', 'sheet_b'], originalFullCheckpointIndex: 2 },
-    });
+    mockCreateStagingRun.mockReset();
     // anchor 预检 mock 默认 ready；跨边界用例在各自 it 内用 mockResolvedValueOnce 覆写。
     // 必须 mockReset（clearAllMocks 不清 Once 队列），防止前序用例未消费完的 Once 残留
     // 到本用例（残留的 checkpointMessageIndex 会污染 staging originalFullIndex）。
@@ -8398,29 +9725,34 @@ describe('orchestrateManualCatchUp_ACU', () => {
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
   });
 
-  it('锚点预检等待期间 runtime 变化：在 AI 调用前第二次复检阻断并返回 blocked', async () => {
-    mockGetChatArray_ACU.mockReturnValue(createCatchUpChat(1, 2) as any);
-    // 第一次复检通过后、锚点预检异步等待期间收紧 runtime：删除 sheet_b
-    mockEnsureManualCatchUpAnchor.mockImplementationOnce(async () => {
-      mockCurrentJsonTableData = {
-        mate: { type: 'acu' },
-        sheet_a: { name: '表A', updateConfig: { groupId: 0 }, content: [['row_id', '值']] },
-      };
-      return { status: 'ready', checkpointMessageIndex: 0 };
+  it.each(['运行时与聊天', '隔离标识', '聊天文件'])('追平请求返回时切换%s，两个聊天都无写入', async kind => {
+    const { getCurrentIsolationKey_ACU } = await import('../../../src/service/runtime/state-manager');
+    const original = createCatchUpChat(1, 2);
+    const other = createCatchUpChat(0, 0);
+    const before = structuredClone([original, other]);
+    mockGetChatArray_ACU.mockReturnValue(original);
+    mockCallCustomOpenAI.mockReset().mockImplementation(async () => {
+      if (kind === '隔离标识') vi.mocked(getCurrentIsolationKey_ACU).mockReturnValue('other');
+      else {
+        mockGetChatArray_ACU.mockReturnValue(other);
+        mockCurrentChatFileIdentifier = 'other-chat';
+        if (kind === '运行时与聊天') delete mockCurrentJsonTableData.sheet_b;
+      }
+      return '<tableEdit>sheet_a</tableEdit>';
     });
-
-    const refreshData = vi.fn().mockResolvedValue({ degraded: false });
-    const result = await orchestrateManualCatchUp_ACU(
-      ['sheet_a', 'sheet_b'],
-      refreshData,
-      { executionSnapshot: { sheetKeys: ['sheet_a', 'sheet_b'] } },
-    );
-
-    expect(result.success).toBe(false);
-    expect(result.outcome).toBe('blocked');
-    expect(result.diagnosticCode).toBe('catch_up_runtime_changed_after_confirmation');
-    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
-    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    try {
+      const result = await orchestrateManualCatchUp_ACU(['sheet_a', 'sheet_b'], vi.fn(), {
+        executionSnapshot: { sheetKeys: ['sheet_a', 'sheet_b'] },
+      });
+      expect(mockCallCustomOpenAI).toHaveBeenCalledOnce();
+      expect(result.success, result.error).toBe(false);
+      expect(result.dataCommitted).toBe(false);
+      expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+      expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+      expect([original, other]).toEqual(before);
+    } finally {
+      vi.mocked(getCurrentIsolationKey_ACU).mockReturnValue('');
+    }
   });
 
   it('staging scope 冻结期间 runtime 变化：二检阻断并丢弃 run 级 staging（零持久化改写）', async () => {
@@ -8449,12 +9781,12 @@ describe('orchestrateManualCatchUp_ACU', () => {
     expect(result.outcome).toBe('blocked');
     expect(result.diagnosticCode).toBe('catch_up_runtime_changed_after_confirmation');
     // staging 只是内存状态：二检阻断直接丢弃，不触发 boundary commit、不写任何聊天帧。
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
   });
 
-  it('跨根 staging 汇合失败时返回 integrity_failed 诊断（不写误导性 failed 终态）', async () => {
+  it('追平普通提交失败保留更正，冷读续跑只补未提交批次', async () => {
     // 跨边界布局：AI 楼层 index=2/4/6，原 full checkpoint 位于 index=4（含真实数据，不可前移）。
     // sheet_a.lastFilledAiFloor=1 → 计划从 floor 2 开始：wave0 messageIndices=[2,4]，
     // pre 段（index 2 < 4）走 stage_only，post 段（index 4）前 settle 汇合。
@@ -8473,7 +9805,7 @@ describe('orchestrateManualCatchUp_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
               },
               logEntries: [],
@@ -8484,39 +9816,27 @@ describe('orchestrateManualCatchUp_ACU', () => {
       { is_user: true, mes: '用户5' },
       { is_user: false, mes: 'AI 6' },
     ];
-    mockGetChatArray_ACU.mockReturnValue(chat);
-    mockEnsureManualCatchUpAnchor.mockResolvedValueOnce({ status: 'provisional_bridge_required', checkpointMessageIndex: 4 });
-    mockHasActiveProvisionalBridgeAnywhere.mockReturnValue(false);
-    // 边界前段（index 2）走 stage_only：AI 结果只进 run 级 staging。
-    // 边界汇合（commitStagedSheetsAtFullBoundaryAtomic_ACU）返回失败 → integrity_failed。
-    mockPersistTablesToChatMessage.mockResolvedValue({ saved: true, messageIndex: 0 });
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockResolvedValueOnce({
-      ok: false,
-      error: 'boundary commit 事务冲突',
-      diagnosticCode: 'boundary_commit_failed',
-    });
-
-    const refreshData = vi.fn().mockResolvedValue({ degraded: false });
-    const result = await orchestrateManualCatchUp_ACU(
-      ['sheet_a', 'sheet_b'],
-      refreshData,
-      { executionSnapshot: { sheetKeys: ['sheet_a', 'sheet_b'] } },
-    );
-
+    mockSettings.manualUpdateBatchSize = 1;
+    const disk = await useRealFillPersistence(chat, 'sheet_a');
+    const persist = mockPersistTablesToChatMessage.getMockImplementation()!;
+    mockPersistTablesToChatMessage.mockImplementationOnce(persist)
+      .mockResolvedValueOnce({ saved: false, error: '普通提交失败' });
+    const refresh = vi.fn().mockResolvedValue({ degraded: false });
+    const result = await orchestrateManualCatchUp_ACU(['sheet_a'], refresh);
     expect(result.success).toBe(false);
-    expect(result).toEqual(expect.objectContaining({
-      success: false,
-      outcome: 'integrity_failed',
-      diagnosticCode: 'boundary_commit_failed',
-      catchUpPlan: expect.objectContaining({ waves: expect.any(Array) }),
-      committedBucketCount: 1,
-      dataCommitted: true,
-      replayVerified: false,
-      // settle 失败后仍写 failed 终态（记录失败事实），所以 terminal progress 已保存。
-      terminalProgressSaved: true,
-    }));
-    expect(result.error).toContain('跨根 staging 汇合失败');
-    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
+    expect(result.error).toContain('普通提交失败');
+    expect(result.committedBucketCount).toBe(1);
+    expect(disk.saves).toHaveLength(2); // 更正和独立终态，不含失败的第二批
+    expect(disk.entries(4)).toEqual(disk.entries(4, 0));
+    expect(disk.entries(4)).toMatchObject([{ targetMessageIndex: 4, ownerMessageIndex: 2 }]);
+    expect((await disk.read()).sheet_a.content).toEqual([['row_id', '值'], ['1', '新增']]);
+    mockCurrentJsonTableData = await disk.read();
+    mockGetChatArray_ACU.mockReturnValue(structuredClone(disk.saves.at(-1)!));
+    mockCallCustomOpenAI.mockClear();
+    const resumed = await orchestrateManualCatchUp_ACU(['sheet_a'], refresh);
+    expect(resumed.success, resumed.error).toBe(true);
+    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
+    expect((await disk.read()).sheet_a.content).toEqual([['row_id', '值'], ['1', '新增'], ['2', '新增'], ['3', '新增']]);
   });
 
   it('显式传空 executionSnapshot 时追平 fail-closed 阻断（不静默降级）', async () => {
@@ -8625,23 +9945,20 @@ describe('orchestrateManualCatchUp_ACU', () => {
     expect(refreshData).not.toHaveBeenCalled();
   });
 
-  it('锚点预检无法安全修复时，在调用 AI 前返回 blocked 且不写入 bucket', async () => {
-    mockGetChatArray_ACU.mockReturnValue(createCatchUpChat(2, 3) as any);
-    mockEnsureManualCatchUpAnchor.mockResolvedValueOnce({
-      status: 'blocked',
-      error: '手动追平目标早于包含真实数据或未知历史的 V2 checkpoint；请先执行 V2 恢复诊断。',
-    });
-
+  it('预检发现旧桥恢复失败，在调用 AI 前阻断且不写入 bucket', async () => {
+    const chat = createCatchUpChat(2, 3);
+    mockGetChatArray_ACU.mockReturnValue(chat);
+    const before = structuredClone(chat);
+    mockHasActiveProvisionalBridgeAnywhere.mockReturnValue(true);
+    mockRecoverProvisionalBridgeSession.mockResolvedValueOnce({ ok: false, error: '无法安全恢复 V2 checkpoint' });
     const result = await orchestrateManualCatchUp_ACU(['sheet_a'], vi.fn());
-
-    expect(result).toEqual(expect.objectContaining({
-      success: false,
-      outcome: 'blocked',
-      committedBucketCount: 0,
-      error: expect.stringContaining('V2 checkpoint'),
-    }));
+    expect(result).toMatchObject({
+      success: false, outcome: 'blocked', committedBucketCount: 0,
+      diagnosticCode: 'provisional_recovery_required', error: expect.stringContaining('V2 checkpoint'),
+    });
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
+    expect(chat).toEqual(before);
   });
 
   it('run-scoped catch-up 忽略其他任务的全局停止标志且不清零该标志', async () => {
@@ -8855,9 +10172,9 @@ describe('orchestrateManualCatchUp_ACU', () => {
   });
 
 // ═══════════════════════════════════════════════════════════════
-// executeAutoFillStagingGroups_ACU（提交 5：自动填表跨 full checkpoint staging 编排）
+// 自动填表跨存档的普通批次提交
 // ═══════════════════════════════════════════════════════════════
-describe('executeAutoFillStagingGroups_ACU', () => {
+describe('自动分组普通提交与独立入口兼容', () => {
   beforeEach(async () => {
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
     const { disposeStorageProvider } = await import('../../../src/service/table/table-storage-strategy');
@@ -8895,8 +10212,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
       }
       return { success: false, modifiedKeys: [], appliedEdits: 0 };
     });
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockReset();
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockResolvedValue({ ok: true, boundaryCommitSummary: { selectedSheetKeys: ['sheet_0'], originalFullCheckpointIndex: 3 } });
+    mockCreateStagingRun.mockReset();
   });
 
   const stagingGroup = (indices: number[]) => ({
@@ -8909,63 +10225,78 @@ describe('executeAutoFillStagingGroups_ACU', () => {
   });
 
   it('无 full checkpoint 时退化为普通分组执行，不冻结 scope 也不汇合', async () => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    const result = await executeAutoFillStagingGroups_ACU([stagingGroup([1])], 'auto_independent', {
-      boundary: { fullCheckpointIndices: [], requiresBoundaryStaging: true },
+    const result = await processGroupedRuntimeChunk_ACU([stagingGroup([1])], 'auto_independent', {
+      replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false,
     });
     expect(result.success).toBe(true);
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     // 普通持久化路径：persist 被调用
     expect(mockPersistTablesToChatMessage).toHaveBeenCalled();
   });
 
-  it('纯 pre-boundary 组：stage_only 提交不写聊天帧，收尾原子汇合回原根', async () => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    const result = await executeAutoFillStagingGroups_ACU([stagingGroup([1])], 'auto_independent', {
-      boundary: { fullCheckpointIndices: [3], requiresBoundaryStaging: true },
-    });
-    expect(result.success).toBe(true);
-    // stage_only 不调用 persist（不写聊天 V2 frame）
-    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
-    // 收尾汇合：staging 累计快照折叠回原根
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledTimes(1);
-    const commitCall = mockCommitStagedSheetsAtFullBoundaryAtomic.mock.calls[0];
-    expect(commitCall[1]).toEqual(expect.objectContaining({
-      originalFullIndex: 3,
-      targetSheetKeys: ['sheet_0'],
+  async function ordinaryAuto(base: any) {
+    const chat: any[] = Array.from({ length: 6 }, (_, i) => ({ is_user: false, mes: `AI ${i}` }));
+    chat[3].TavernDB_ACU_IsolatedData = { '': { _acu_storage_version: 2, storageFrame: {
+      version: 2, logEntries: [], checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: structuredClone(base) },
+    } } };
+    const disk = await useRealFillPersistence(chat);
+    const requests: string[] = [];
+    mockPrepareAIInput.mockImplementation(async (messages: any[]) => ({
+      range: [messages[0].mes, messages[messages.length - 1].mes], tableDataText: '模拟数据',
     }));
-    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(1);
+    mockCallCustomOpenAI.mockReset().mockImplementation(async ({ range }, _, { targetSheetKeys }) => {
+      const key = targetSheetKeys[0];
+      requests.push(`${key}:${range.join('-')}`);
+      return `<tableEdit>${key}:${range.join('-')}</tableEdit>`;
+    });
+    mockParseAndApplyTableEditsToData.mockImplementation((response: string, data: any) => {
+      const [, key, start, end] = response.match(/(sheet_[01]):AI (\d+)-AI (\d+)/)!;
+      const content = data[key].content;
+      for (const phase of [...(+start < 3 ? ['pre'] : []), ...(+end >= 3 ? ['post'] : [])]) {
+        content.push([String(content.length), `${key}-${phase}`]);
+      }
+      return { success: true, modifiedKeys: [key], appliedEdits: 1 };
+    });
+    return { ...disk, requests, chat };
+  }
+
+  it.each([[1], [1, 5]].map(indices => ({ indices })))('自动普通分组不切存档：$indices', async ({ indices }) => {
+    const disk = await ordinaryAuto({ mate: { type: 'acu' }, ...mockCurrentJsonTableData });
+    const result = await processGroupedRuntimeChunk_ACU([stagingGroup(indices)], 'auto_independent');
+    expect(result.success, result.error).toBe(true);
+    const last = indices[indices.length - 1];
+    expect(disk.requests).toEqual([`sheet_0:AI 1-AI ${last}`]);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(disk.saves).toHaveLength(1);
+    if (last < 3) expect(disk.entries(3)).toMatchObject([{ targetMessageIndex: 3, ownerMessageIndex: 1 }]);
+    else expect(disk.entries(5)).toMatchObject([{ targetMessageIndex: 5 }]);
+    expect((await disk.read()).sheet_0.content).toEqual([
+      ['row_id', '值'], ['1', 'base-a'], ['2', 'sheet_0-pre'], ...(last === 5 ? [['3', 'sheet_0-post']] : []),
+    ]);
   });
 
-  it('pre + post 跨边界组：pre 段 stage_only、首个 post 段前汇合、post 段普通持久化', async () => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    const result = await executeAutoFillStagingGroups_ACU([stagingGroup([1, 5])], 'auto_independent', {
-      boundary: { fullCheckpointIndices: [3], requiresBoundaryStaging: true },
-    });
-    expect(result.success).toBe(true);
-    // pre 段 stage_only 不写聊天帧；post 段普通持久化
-    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
-    // 边界汇合恰在 post 段前执行一次
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledTimes(1);
-    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
-  });
-
-  it('边界汇合失败时返回失败并保留 staging 组为失败组', async () => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockResolvedValue({
-      ok: false,
-      error: 'boundary commit 拒绝执行：full checkpoint 不唯一',
-      diagnosticCode: 'multiple_full_checkpoints',
-    });
-    const result = await executeAutoFillStagingGroups_ACU([stagingGroup([1, 5])], 'auto_independent', {
-      boundary: { fullCheckpointIndices: [3], requiresBoundaryStaging: true },
-    });
+  it('自动普通提交失败不写失败批次，保留首批更正并接着填', async () => {
+    const disk = await ordinaryAuto({ mate: { type: 'acu' }, ...mockCurrentJsonTableData });
+    const persist = mockPersistTablesToChatMessage.getMockImplementation()!;
+    mockPersistTablesToChatMessage.mockImplementationOnce(persist).mockResolvedValueOnce({ saved: false, error: '普通提交失败' });
+    const result = await processGroupedRuntimeChunk_ACU([{ ...stagingGroup([1, 5]), batchSize: 1 }], 'auto_independent');
     expect(result.success).toBe(false);
     expect(result.failedGroups).toContain('staging-group');
-    expect(result.error).toContain('full checkpoint 不唯一');
+    expect(result.error).toContain('普通提交失败');
+    expect(result.committedBucketCount).toBe(1);
+    expect(disk.saves).toHaveLength(1);
+    expect(disk.chat).toEqual(disk.saves[0]);
+    const partial = await disk.read();
+    expect(partial.sheet_0.content).toEqual([['row_id', '值'], ['1', 'base-a'], ['2', 'sheet_0-pre']]);
+    mockCurrentJsonTableData = partial;
+    mockGetChatArray_ACU.mockReturnValue(structuredClone(disk.saves[0]));
+    const resumed = await processGroupedRuntimeChunk_ACU([stagingGroup([5])], 'auto_independent');
+    expect(resumed.success, resumed.error).toBe(true);
+    expect(disk.requests).toEqual(['sheet_0:AI 1-AI 1', 'sheet_0:AI 5-AI 5', 'sheet_0:AI 5-AI 5']);
+    expect((await disk.read()).sheet_0.content).toEqual([['row_id', '值'], ['1', 'base-a'], ['2', 'sheet_0-pre'], ['3', 'sheet_0-post']]);
   });
 
-  async function prepareMultiGroupStaging(indicesA = [1, 5], indicesB = [1, 5], reversed = false) {
+  async function prepareMultiGroup(indicesA = [1, 5], indicesB = [1, 5], reversed = false) {
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     const base = {
       mate: { type: 'acu' },
@@ -8979,25 +10310,6 @@ describe('executeAutoFillStagingGroups_ACU', () => {
       { ...stagingGroup(indicesB), key: 'group-b', groupId: 2, sheetKeys: ['sheet_1'] },
     ];
     if (reversed) groups.reverse();
-    mockCallCustomOpenAI.mockReset();
-    for (const phase of ['pre', 'post']) {
-      for (const group of groups) {
-        if (!group.indices.some(index => phase === 'pre' ? index < 3 : index >= 3)) continue;
-        mockCallCustomOpenAI.mockResolvedValueOnce(`<tableEdit>${group.sheetKeys[0]}:${phase}</tableEdit>`);
-      }
-    }
-    mockParseAndApplyTableEditsToData.mockImplementation((response: string, data: any) => {
-      const match = response.match(/(sheet_[01]):(pre|post)/);
-      if (!match) return { success: false, modifiedKeys: [], appliedEdits: 0 };
-      const [, key, phase] = match;
-      data[key].content.push([String(data[key].content.length), `${key}-${phase}`]);
-      return { success: true, modifiedKeys: [key], appliedEdits: 1 };
-    });
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockImplementation(async (_runId: string, options: any) => ({
-      ok: true,
-      boundaryCommitSummary: { selectedSheetKeys: options.targetSheetKeys, originalFullCheckpointIndex: 3 },
-      verifiedHeadSnapshot: structuredClone({ ...base, ...options.stagedSnapshot }),
-    }));
     return { base, groups };
   }
 
@@ -9006,45 +10318,41 @@ describe('executeAutoFillStagingGroups_ACU', () => {
     { label: '反向组序', a: [1, 5], b: [1, 5], reversed: true },
     { label: '不同 pre 范围', a: [0, 5], b: [2, 5], reversed: false },
     { label: '仅 pre', a: [1], b: [2], reversed: false },
-  ])('$label：所有 pre 的实际新增行进入唯一根快照，post 不提前混入', async ({ a, b, reversed }) => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    const { groups } = await prepareMultiGroupStaging(a, b, reversed);
-    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', {
-      boundary: { fullCheckpointIndices: [3], requiresBoundaryStaging: true },
-    });
-    expect(result.success).toBe(true);
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledOnce();
-    const snapshot = mockCommitStagedSheetsAtFullBoundaryAtomic.mock.calls[0][1].stagedSnapshot;
-    expect(snapshot.sheet_0.content).toEqual([['row_id', '值'], ['1', 'base-a'], ['2', 'sheet_0-pre']]);
-    expect(snapshot.sheet_1.content).toEqual([['row_id', '值'], ['1', 'base-b'], ['2', 'sheet_1-pre']]);
-    const postCount = groups.filter(group => group.indices.some(index => index >= 3)).length;
-    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2 + postCount);
-    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(postCount);
-    expect(result.committedBucketCount).toBe(2 + postCount);
-    const boundaryOrder = mockCommitStagedSheetsAtFullBoundaryAtomic.mock.invocationCallOrder[0];
-    expect(boundaryOrder).toBeGreaterThan(mockCallCustomOpenAI.mock.invocationCallOrder[1]);
-    if (postCount) expect(boundaryOrder).toBeLessThan(mockCallCustomOpenAI.mock.invocationCallOrder[2]);
+  ])('$label：普通分组按各自范围写入，旁表不被覆盖', async ({ a, b, reversed }) => {
+    const { base, groups } = await prepareMultiGroup(a, b, reversed);
+    const disk = await ordinaryAuto(base);
+    const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent');
+    expect(result.success, result.error).toBe(true);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(disk.requests.sort()).toEqual(groups.map(({ sheetKeys, indices }) =>
+      `${sheetKeys[0]}:AI ${indices[0]}-AI ${indices[indices.length - 1]}`).sort());
+    const saved = await disk.read();
+    for (const [i, indices] of [a, b].entries()) {
+      const key = `sheet_${i}`;
+      expect(saved[key].content).toEqual([['row_id', '值'], ['1', i ? 'base-b' : 'base-a'], ['2', `${key}-pre`],
+        ...(indices.includes(5) ? [['3', `${key}-post`]] : [])]);
+    }
+    expect(result.committedBucketCount).toBe(new Set([a.at(-1), b.at(-1)]).size);
+    expect(disk.saves).toHaveLength(result.committedBucketCount);
   });
 
   it('第二组 pre 失败：第一组暂存也不汇合，不调用任何 post', async () => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    const { base, groups } = await prepareMultiGroupStaging();
+    const { base, groups } = await prepareMultiGroup();
     mockCallCustomOpenAI.mockReset()
       .mockResolvedValueOnce('<tableEdit>sheet_0:pre</tableEdit>')
       .mockRejectedValue(new Error('B pre 失败'));
-    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', {
-      boundary: { fullCheckpointIndices: [3], requiresBoundaryStaging: true },
+    const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', {
+      replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false,
     });
     expect(result).toMatchObject({ success: false, failedGroups: ['group-a', 'group-b'], committedBucketCount: 0 });
     expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
     expect(mockCurrentJsonTableData).toEqual(base);
   });
 
   it('第二组 pre 期间取消：丢弃所有暂存且不汇合', async () => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
-    const { base, groups } = await prepareMultiGroupStaging();
+    const { base, groups } = await prepareMultiGroup();
     const controller = new AbortController();
     mockCallCustomOpenAI.mockReset()
       .mockResolvedValueOnce('<tableEdit>sheet_0:pre</tableEdit>')
@@ -9052,20 +10360,18 @@ describe('executeAutoFillStagingGroups_ACU', () => {
         controller.abort();
         throw controller.signal.reason;
       });
-    const result = await executeAutoFillStagingGroups_ACU(groups, 'auto_independent', {
-      abortController: controller, boundary: { fullCheckpointIndices: [3], requiresBoundaryStaging: true },
+    const result = await processGroupedRuntimeChunk_ACU(groups, 'auto_independent', {
+      abortController: controller, replaceExistingIncremental: true, preserveReadableExistingIncremental: true, syncAfterCommit: false,
     });
     expect(result).toMatchObject({ success: false, aborted: true, committedBucketCount: 0 });
     expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
     expect(mockCurrentJsonTableData).toEqual(base);
   });
 
   it('stage_only 缺少 session：在模型请求、解析及 runtime 发布之前拒绝', async () => {
     const before = structuredClone(mockCurrentJsonTableData);
-    const chunk = await processGroupedRuntimeChunk_ACU([stagingGroup([1])], 'auto_independent', { commitMode: 'stage_only' });
-    expect(chunk).toMatchObject({ success: false, committedBucketCount: 0, error: expect.stringContaining('staging session') });
     const response = { success: true, aiResponse: '<tableEdit>sheet_0</tableEdit>', job: {
       groupKey: 'staging-group', groupId: 1, batchNumber: 1, saveTargetIndex: 1, targetSheetKeys: ['sheet_0'],
       updateMode: 'auto_independent', requestOptions: null, messagesForContext: [], baseSnapshot: before, isImportMode: false,
@@ -9081,50 +10387,31 @@ describe('executeAutoFillStagingGroups_ACU', () => {
     expect(mockCurrentJsonTableData).toEqual(before);
   });
 
-  it.each([1, 2])('调度器每块 %i 组：各块独立汇合且包含全部目标表的 pre 新行', async (maxConcurrentGroups) => {
-    const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');
+  it.each([1, 2])('调度器每块 %i 组：普通 grouped 入口写入每张目标表', async maxConcurrentGroups => {
     const { executeAutoUpdatePlan_ACU } = await import('../../../src/service/table/update-scheduler');
-    const { groups } = await prepareMultiGroupStaging();
-    mockCallCustomOpenAI.mockReset();
-    for (let start = 0; start < groups.length; start += maxConcurrentGroups) {
-      for (const phase of ['pre', 'post']) {
-        for (const group of groups.slice(start, start + maxConcurrentGroups)) {
-          mockCallCustomOpenAI.mockResolvedValueOnce(`<tableEdit>${group.sheetKeys[0]}:${phase}</tableEdit>`);
-        }
-      }
-    }
-    const boundary = { fullCheckpointIndices: [3], requiresBoundaryStaging: true };
+    const { base, groups } = await prepareMultiGroup();
+    const disk = await ordinaryAuto(base);
     const plan = {
-      tablesToUpdate: [], boundary,
-      updateGroups: Object.fromEntries(groups.map(group => [group.key, {
-        ...group, sheetNames: group.sheetKeys, requiresBoundaryStaging: true,
-      }])),
+      tablesToUpdate: [],
+      updateGroups: Object.fromEntries(groups.map(group => [group.key, { ...group, sheetNames: group.sheetKeys }])),
     };
-    const runner = vi.fn((chunk, mode, options) => executeAutoFillStagingGroups_ACU(chunk, mode, { ...options, boundary }));
+    const runner = vi.fn(processGroupedRuntimeChunk_ACU);
     const updating = vi.fn();
     const result = await executeAutoUpdatePlan_ACU(plan, { maxConcurrentGroups }, updating, {
-      processUpdates: vi.fn(), processStagingGroupedUpdates: runner,
+      processUpdates: vi.fn(), processGroupedUpdates: runner,
       refreshData: vi.fn().mockResolvedValue({}), loadAllChatMessages: vi.fn(), purgeOldLayerData: vi.fn(),
     });
     expect(result).toMatchObject({ success: true, failedGroups: 0, totalGroups: 2 });
     expect(runner).toHaveBeenCalledTimes(2 / maxConcurrentGroups);
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledTimes(2 / maxConcurrentGroups);
-    for (const [index, call] of mockCommitStagedSheetsAtFullBoundaryAtomic.mock.calls.entries()) {
-      const keys = groups.slice(index * maxConcurrentGroups, (index + 1) * maxConcurrentGroups).flatMap(group => group.sheetKeys);
-      expect(call[1].targetSheetKeys).toEqual(keys);
-      expect(Object.keys(call[1].stagedSnapshot).sort()).toEqual(keys);
-      for (const key of keys) expect(call[1].stagedSnapshot[key].content).toContainEqual(['2', `${key}-pre`]);
-      const boundaryOrder = mockCommitStagedSheetsAtFullBoundaryAtomic.mock.invocationCallOrder[index];
-      const firstCall = index * maxConcurrentGroups * 2;
-      expect(boundaryOrder).toBeGreaterThan(mockCallCustomOpenAI.mock.invocationCallOrder[firstCall + maxConcurrentGroups - 1]);
-      expect(boundaryOrder).toBeLessThan(mockCallCustomOpenAI.mock.invocationCallOrder[firstCall + maxConcurrentGroups]);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(disk.requests.sort()).toEqual(['sheet_0:AI 1-AI 5', 'sheet_1:AI 1-AI 5']);
+    expect(disk.saves).toHaveLength(2 / maxConcurrentGroups);
+    const saved = await disk.read();
+    for (const [i, key] of ['sheet_0', 'sheet_1'].entries()) {
+      expect(saved[key].content).toEqual([['row_id', '值'], ['1', i ? 'base-b' : 'base-a'], ['2', `${key}-pre`], ['3', `${key}-post`]]);
     }
-    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(4);
-    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(2);
     expect(updating).toHaveBeenLastCalledWith(false);
   });
-
-
 });
 
 
@@ -9154,7 +10441,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
     expect(mockIsAutoUpdating).toBe(false);
   });
 
-  it('跨原 full 边界的 wave：边界前段走 stage_only 不写聊天帧，边界后段前原子汇合，边界后段普通 persist', async () => {
+  it('跨原 full 边界的 wave：逐批保存更正、合并、普通行记录', async () => {
     // AI 楼层：0/2/4。原 full checkpoint 位于 messageIndex=2（含真实行数据，不可前移）。
     // 追平目标楼层 4 > 原 full 边界 2：wave 同时覆盖边界前（0）与边界后（2,4）。
     const chat: any[] = [
@@ -9170,7 +10457,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
      },
               logEntries: [],
@@ -9181,38 +10468,17 @@ describe('executeAutoFillStagingGroups_ACU', () => {
       { is_user: true, mes: '用户3' },
       { is_user: false, mes: 'AI 4' },
     ];
-    mockGetChatArray_ACU.mockReturnValue(chat);
-    mockEnsureManualCatchUpAnchor.mockResolvedValueOnce({ status: 'provisional_bridge_required', checkpointMessageIndex: 2 });
-    mockHasActiveProvisionalBridgeAnywhere.mockReturnValue(false);
-    // 边界后 bucket（target=2,4）走普通 persist；边界前 bucket（target=0）走 stage_only，
-    // 不触发 persistTablesToChatMessage_ACU。
-    mockPersistTablesToChatMessage
-      .mockResolvedValueOnce({ saved: true, messageIndex: 2 })
-      .mockResolvedValueOnce({ saved: true, messageIndex: 4 })
-      .mockResolvedValue({ saved: true, messageIndex: 4 });
-    // boundary commit 默认成功（beforeEach 已设）。断言其调用参数。
-    mockCommitStagedSheetsAtFullBoundaryAtomic.mockClear();
-    const refreshData = vi.fn().mockResolvedValue({ degraded: false });
-
-    const result = await orchestrateManualCatchUp_ACU(['sheet_a'], refreshData);
-
-    expect(result).toEqual(expect.objectContaining({ success: true, outcome: 'complete', committedBucketCount: 3 }));
-    // 边界前段（target=0）走 stage_only：不调用 persistTablesToChatMessage_ACU。
-    const preBoundaryCall = mockPersistTablesToChatMessage.mock.calls.find(call => call[0]?.targetMessageIndex === 0);
-    expect(preBoundaryCall).toBeUndefined();
-    // 边界后首个 bucket（target=2）提交前必须触发 boundary commit：staging 原子汇合到原根。
-    const commitCall = mockCommitStagedSheetsAtFullBoundaryAtomic.mock.calls[0];
-    expect(commitCall).toBeDefined();
-    expect(commitCall[1]).toEqual(expect.objectContaining({
-      originalFullIndex: 2,
-      targetSheetKeys: ['sheet_a'],
-    }));
-    expect(commitCall[0]).toEqual(expect.any(String)); // runId
-    // boundary commit 后边界后 bucket 走普通 persist（无 manualCatchUpRunId / 无 stage_only）。
-    const postBoundaryCall = mockPersistTablesToChatMessage.mock.calls.find(call => call[0]?.targetMessageIndex === 2);
-    expect(postBoundaryCall?.[0]).toEqual(expect.objectContaining({ targetMessageIndex: 2 }));
-    // 收尾：boundary commit 只触发一次，不重复。
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).toHaveBeenCalledTimes(1);
+    mockSettings.manualUpdateBatchSize = 1;
+    const disk = await useRealFillPersistence(chat, 'sheet_a');
+    const result = await orchestrateManualCatchUp_ACU(['sheet_a'], vi.fn().mockResolvedValue({ degraded: false }));
+    expect(result, result.error).toMatchObject({ success: true, outcome: 'complete', committedBucketCount: 3 });
+    expect(disk.entries(2, 0)).toMatchObject([{ targetMessageIndex: 2, ownerMessageIndex: 0 }]);
+    expect(disk.entries(2, 1).some((e: any) => e.ownerMessageIndex !== undefined)).toBe(false);
+    expect(disk.entries(4, 2)).toMatchObject([{ targetMessageIndex: 4 }]);
+    expect(mockPersistTablesToChatMessage.mock.calls.slice(0, 3).map(([o]) => o.targetMessageIndex)).toEqual([0, 2, 4]);
+    const rows = [['row_id', '值'], ['1', '新增'], ['2', '新增'], ['3', '新增']];
+    for (const i of [0, 1, 2]) expect((await disk.read(i)).sheet_a.content).toEqual(rows.slice(0, i + 2));
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     expect(mockIsAutoUpdating).toBe(false);
   });
 
@@ -9230,7 +10496,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
               version: 2,
               checkpoint: {
                 kind: 'full', reason: 'init', createdAt: 1,
-                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值'], ['1', '真实']] } },
+                data: { mate: { type: 'acu' }, sheet_a: { name: '表A', content: [['row_id', '值']] } },
                 event: { filledSheetKeys: [], changedSheetKeys: [], groupKeys: [] },
               },
               logEntries: [],
@@ -9254,7 +10520,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
     expect(result).toEqual(expect.objectContaining({ success: false }));
     expect(result.committedBucketCount).toBe(0);
     // 零 staging：丢弃而非 rebase，boundary commit 不得被调用。
-    expect(mockCommitStagedSheetsAtFullBoundaryAtomic).not.toHaveBeenCalled();
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
     // 丢弃 staging 后仍写 failed 终态（普通 persist 放行）。
     const failedCall = mockPersistTablesToChatMessage.mock.calls.find(call => (
       call[0]?.manualRefillProgress?.status === 'failed'
@@ -9881,16 +11147,1461 @@ describe('SQLite 历史楼层边界追平与 schema 隔离（根因 1 回归）'
       expect(capturedPromptTableData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
       expect(capturedSqlApplyScope?.templateData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
       expect(capturedSqlApplyScope?.runtimeData?.sheet_0?.sourceData?.ddl).toBe(oldDdl);
-      // 落盘的 sql_sheet_batch 基于历史 schema 生成，并在落盘后同步重载 live SQLite
+      // 落盘行使用历史 schema 宽度。
       const persistArgs = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
       expect(persistArgs?.targetMessageIndex).toBe(3);
-      expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).toContain("INSERT INTO zhujuexinxibiao (row_id, character_name) VALUES (1, '林默')");
-      expect((persistArgs?.operations?.[0] as any)?.statements?.[0]).not.toContain('location_name');
+      expect(persistArgs.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', '林默'] }]);
       expect(mockReloadStorageProvider).toHaveBeenCalledTimes(1);
     } finally {
       vi.mocked(isSqliteMode).mockReturnValue(false);
       vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
     }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// 步骤 2B：手动重填向量索引清理、降级重建与失败恢复
+// ═══════════════════════════════════════════════════════════════
+describe('步骤 2B：手动重填向量索引清理、降级重建与失败恢复', () => {
+  const mockRefreshData = vi.fn().mockResolvedValue(undefined);
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockWasStopped = false;
+    mockIsAutoUpdating = false;
+    mockCoreApisReady = true;
+    mockCurrentChatFileIdentifier = 'test-chat-2b';
+    mockSettings = {
+      ...mockSettings,
+      apiMode: 'custom',
+      apiConfig: { useMainApi: true, url: '', model: '' },
+      skipUpdateFloors: 0,
+      maxConcurrentGroups: 1,
+      manualUpdateContextDepth: 1,
+      manualUpdateBatchSize: 1,
+    };
+    const { isSummaryOrOutlineTable_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { isVectorPipelineEnabledForCurrentChat_ACU } = await import('../../../src/service/fill-mode/fill-mode-gate');
+    const { getCurrentWorldbookConfig_ACU } = await import('../../../src/service/settings/settings-readers');
+    const { loadAllChatMessages_ACU } = await import('../../../src/service/worldbook/pipeline');
+    vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation((name: any) => name === '纪要表');
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
+      mate: { type: 'acu' },
+      sheet_0: { name: '纪要表', updateConfig: { groupId: 0 }, content: [['row_id', '编码索引', '事件']] },
+    });
+    vi.mocked(isVectorPipelineEnabledForCurrentChat_ACU).mockReturnValue(true);
+    vi.mocked(getCurrentWorldbookConfig_ACU).mockReturnValue({ summaryVectorIndexModeEnabled: true, summaryVectorMirrorEnabled: true } as any);
+    vi.mocked(loadAllChatMessages_ACU).mockResolvedValue(undefined as any);
+    mockCurrentJsonTableData = {
+      sheet_0: {
+        name: '纪要表',
+        updateConfig: { groupId: 0 },
+        content: [
+          ['row_id', '编码索引', '事件'],
+          ['1', 'AM0001', '旧事件1'],
+          ['2', 'AM0002', '旧事件2'],
+        ],
+      },
+    };
+    mockCallCustomOpenAI.mockReset().mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
+    mockPrepareAIInput.mockReset().mockResolvedValue({ tableDataText: '模拟数据' });
+    mockUpdateReadableLorebookEntry.mockReset().mockResolvedValue(undefined);
+    mockParseAndApplyTableEdits.mockReset().mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
+    const nextRowId = (content: any[][]) => String(Math.max(0, ...content.slice(1).map((row) => Number(row?.[0]) || 0)) + 1);
+    mockParseAndApplyTableEditsToData.mockReset().mockImplementation((aiResponse: string, tableData: any) => {
+      if (aiResponse.includes('sheet_0') && tableData.sheet_0) {
+        const id = nextRowId(tableData.sheet_0.content);
+        tableData.sheet_0.content.push([id, `AM00${id}`, `重填新事件${id}`]);
+        return { success: true, modifiedKeys: ['sheet_0'], appliedEdits: 1 };
+      }
+      return { success: false, modifiedKeys: [], appliedEdits: 0 };
+    });
+    mockPersistTablesToChatMessage.mockReset().mockResolvedValue({ saved: true, messageIndex: 1 });
+    mockSaveIndependentTable.mockReset().mockResolvedValue({ saved: true });
+    mockCommitManualRefillSheetSnapshot.mockReset().mockResolvedValue({ success: true, changed: true, clearedCount: 1, checkpointCount: 1, targetMessageIndex: 1 });
+    mockClearManualRefillSheetDataInRange.mockReset().mockResolvedValue(0);
+    mockReloadStorageProvider.mockReset().mockResolvedValue({ ok: true, degraded: false, source: 'merged' });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockReset().mockResolvedValue({ kind: 'none' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockReset().mockResolvedValue({
+      success: true,
+      skipped: false,
+      indexedRowCount: 0,
+      skippedRowCount: 0,
+      chunkCount: 0,
+      errors: [],
+    });
+    mockRebuildCurrentSummaryVectorIndexNow.mockReset().mockResolvedValue({
+      success: true,
+      skipped: false,
+      indexedRowCount: 0,
+      skippedRowCount: 0,
+      chunkCount: 0,
+      errors: [],
+    });
+  });
+
+  it('规则1：向量功能关闭且纪要含按编码更新的 SQL 时，不收集行号也不报错，重填成功', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isVectorPipelineEnabledForCurrentChat_ACU } = await import('../../../src/service/fill-mode/fill-mode-gate');
+    vi.mocked(isVectorPipelineEnabledForCurrentChat_ACU).mockReturnValue(false);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              logEntries: [{
+                seq: 1,
+                entryId: 'sql-by-code-index',
+                createdAt: 1,
+                source: 'auto_fill',
+                targetMessageIndex: 1,
+                aiFloor: 1,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations: [{
+                  kind: 'sql_sheet_batch',
+                  sheetKey: 'sheet_0',
+                  tableName: 'chronicle',
+                  reason: 'system',
+                  statements: ["UPDATE chronicle SET summary = '修正' WHERE code_index = 'AM0001'"],
+                }],
+              }],
+            },
+          },
+        },
+      },
+    ]);
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success, result.error).toBe(true);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledWith([1], ['sheet_0'], {}, null, expect.objectContaining({ targetSheetKeys: ['sheet_0'], rangeIndices: [1] }));
+    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).not.toHaveBeenCalled();
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).not.toHaveBeenCalled();
+    expect(mockRebuildCurrentSummaryVectorIndexNow).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'UPDATE 按业务列定位',
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_0',
+        tableName: 'chronicle',
+        reason: 'system',
+        statements: ["UPDATE chronicle SET summary = '改写' WHERE code_index = 'AM0001'"],
+      }],
+    },
+    {
+      label: 'DELETE 含 AND 条件',
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_0',
+        tableName: 'chronicle',
+        reason: 'system',
+        statements: ["DELETE FROM chronicle WHERE row_id = 1 AND code_index = 'AM0001'"],
+      }],
+    },
+    {
+      label: 'DELETE 含 OR 条件',
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_0',
+        tableName: 'chronicle',
+        reason: 'system',
+        statements: ["DELETE FROM chronicle WHERE row_id = 1 OR row_id = 2"],
+      }],
+    },
+    {
+      label: 'INSERT 未列出 row_id',
+      operations: [{
+        kind: 'sql_sheet_batch',
+        sheetKey: 'sheet_0',
+        tableName: 'chronicle',
+        reason: 'system',
+        statements: ["INSERT INTO chronicle (code_index, summary) VALUES ('AM0003', '新事件')"],
+      }],
+    },
+    {
+      label: '范围内含 sql_batch',
+      operations: [{ kind: 'sql_batch', reason: 'system', statements: ["UPDATE other SET a = 1"] }],
+    },
+    {
+      label: '范围内含 table_edit_dsl',
+      operations: [{ kind: 'table_edit_dsl', reason: 'system', content: 'insertRow(0, {})' }],
+    },
+  ])('规则2/3/4：向量开启且 $label 无法精确提取行号时，降级整表失效旧索引、不中止重填并整表重建', async ({ operations }) => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（含旧向量镜像帧）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 0,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: {
+                    name: '纪要表',
+                    sourceData: { ddl: 'CREATE TABLE chronicle (row_id INTEGER PRIMARY KEY, code_index TEXT, summary TEXT);' },
+                    content: [['row_id', 'code_index', 'summary']],
+                  },
+                  sheet_1: {
+                    name: '其他表',
+                    sourceData: { ddl: 'CREATE TABLE other (row_id INTEGER PRIMARY KEY, a INTEGER);' },
+                    content: [['row_id', 'a'], ['1', '0']],
+                  },
+                },
+              },
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
+              logEntries: [{
+                seq: 1,
+                entryId: 'unextractable-op',
+                createdAt: 1,
+                source: 'auto_fill',
+                targetMessageIndex: 1,
+                aiFloor: 1,
+                filledSheetKeys: ['sheet_0'],
+                changedSheetKeys: ['sheet_0'],
+                groupKeys: [],
+                operations,
+              }],
+            },
+          },
+        },
+      },
+    ]);
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success, result.error).toBe(true);
+    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith(expect.objectContaining({
+      sourceTableKey: 'sheet_0',
+      excludeAllCurrentRows: true,
+    }));
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    }));
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mock.invocationCallOrder[0])
+      .toBeLessThan(mockCallCustomOpenAI.mock.invocationCallOrder[0]);
+    expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledTimes(1);
+    expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledWith({ reason: 'rebuild_repair' });
+  });
+
+  it('规则2/3：已有 V2 向量索引但重填范围内没有纪要行变更时，降级失效旧索引并整表重建', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（范围外，带 V2 向量镜像）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: mockCurrentJsonTableData },
+              logEntries: [],
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      {
+        is_user: false,
+        mes: 'AI回复3（范围内无纪要表日志）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: { version: 2, logEntries: [] },
+          },
+        },
+      },
+    ]);
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success, result.error).toBe(true);
+    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).toHaveBeenCalledWith(expect.objectContaining({
+      sourceTableKey: 'sheet_0',
+      excludeAllCurrentRows: true,
+    }));
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    }));
+    expect(mockRebuildCurrentSummaryVectorIndexNow).toHaveBeenCalledWith({ reason: 'rebuild_repair' });
+  });
+
+  it('规则5/7：首批提交前失败时，同时恢复范围内数据与范围外索引并严格保存，文案说明已恢复而非不可恢复', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0', vectorRevision: 'rev-keep' },
+      logEntries: [],
+    };
+    const inRangeIsolatedBefore = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1,
+            entryId: 'row-2-log',
+            createdAt: 2,
+            source: 'auto_fill',
+            targetMessageIndex: 3,
+            aiFloor: 2,
+            filledSheetKeys: ['sheet_0'],
+            changedSheetKeys: ['sheet_0'],
+            groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '旧事件2'] }],
+          }],
+        },
+      },
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（范围外，带索引帧与原表数据）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+              logEntries: [],
+              summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      {
+        is_user: false,
+        mes: 'AI回复3（重填范围内）',
+        TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(inRangeIsolatedBefore)),
+      },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    // 模拟清表改写范围内楼层 #3
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    // 模拟发布索引删改范围外楼层 #1 的 summaryVectorIndexFrame
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    // 模拟首批 AI 调用前 runtime 变化触发失败（此时 committedBucketCount === 0）
+    mockReloadStorageProvider.mockImplementationOnce(async () => {
+      mockCurrentJsonTableData = {};
+      return { ok: true, degraded: false, source: 'merged' };
+    });
+
+    const result = await orchestrateManualUpdate_ACU(
+      ['sheet_0'],
+      vi.fn().mockResolvedValue({ success: true }),
+      mockRefreshData,
+      { clearBeforeUpdate: true, executionSnapshot: { sheetKeys: ['sheet_0'] } },
+    );
+
+    expect(result.success).toBe(false);
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
+    // 范围内数据恢复
+    expect(chat[3].TavernDB_ACU_IsolatedData).toEqual(inRangeIsolatedBefore);
+    // 范围外索引帧恢复
+    expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    // 文案按实际恢复结果：已恢复，不得写不可恢复
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('规则5/7：首批提交前失败但恢复保存首次失败、有限次重试成功时，直接确认落盘并报告已恢复', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0' },
+      logEntries: [],
+    };
+    const floor3Before = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1, entryId: 'e3', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '旧事件2'] }],
+          }],
+        },
+      },
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（范围外）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+              logEntries: [],
+              summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      { is_user: false, mes: 'AI回复3（范围内）', TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(floor3Before)) },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    mockPersistTablesToChatMessage.mockResolvedValueOnce({ saved: false, error: '首写失败' });
+    mockSaveChatToHostStrict
+      .mockRejectedValueOnce(new Error('host transient busy'))
+      .mockResolvedValueOnce(undefined);
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(2);
+    expect(chat[3].TavernDB_ACU_IsolatedData).toEqual(floor3Before);
+    expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('已恢复清理前的表格数据与索引');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('规则5/7：恢复保存后重载回读与恢复备份不一致时，重新保留内存原数据与原索引并提示重新保存', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { loadAllChatMessages_ACU } = await import('../../../src/service/worldbook/pipeline');
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0' },
+      logEntries: [],
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（范围外）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+              logEntries: [],
+              summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      {
+        is_user: false,
+        mes: 'AI回复3（范围内）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1, entryId: 'e3', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '旧事件2'] }],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    mockPersistTablesToChatMessage.mockResolvedValueOnce({ saved: false, error: '首写失败' });
+    // 模拟 saveChatToHostStrict 表面成功，但随后 loadAllChatMessages 从宿主读回的仍是未恢复索引帧的旧存储
+    let saveDone = false;
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      saveDone = true;
+    });
+    vi.mocked(loadAllChatMessages_ACU).mockImplementation(async () => {
+      if (saveDone) {
+        delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      }
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    // 内存中重新保留已还原的范围外原索引，避免丢失最后一份副本
+    expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('原数据已在当前页面还原，但保存失败');
+    expect(result.error).toContain('请先不要刷新或切换聊天，重新保存成功后才算恢复');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('规则7：部分批次已提交后失败时，不回滚已清理旧数据，文案如实说明保留已完成批次且旧数据不可恢复', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    mockSettings.manualUpdateContextDepth = 2;
+    mockSettings.manualUpdateBatchSize = 1;
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
+              logEntries: [{
+                seq: 1, entryId: 'sql-unextractable', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{
+                  kind: 'sql_sheet_batch', sheetKey: 'sheet_0', tableName: 'chronicle', reason: 'system',
+                  statements: ["UPDATE chronicle SET summary = '旧' WHERE code_index = 'AM0001'"],
+                }],
+              }],
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      { is_user: false, mes: 'AI回复3' },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    // 第 1 批成功提交，第 2 批失败
+    mockPersistTablesToChatMessage
+      .mockResolvedValueOnce({ saved: true, messageIndex: 1 })
+      .mockResolvedValueOnce({ saved: false, error: '第二批落盘失败' });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(2);
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    // 旧索引保持失效状态，不会召回已清理的旧行
+    expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toBeUndefined();
+    expect(result.error).toContain('第二批落盘失败');
+    expect(result.error).toContain('不可恢复');
+    expect(result.error).not.toContain('已恢复清理前的');
+  });
+
+  it('规则6：重填完成后索引重建失败只返回独立警告，不把表格重填报成失败', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户0' },
+      { is_user: false, mes: 'AI回复1' },
+    ]);
+    mockRebuildCurrentSummaryVectorIndexNow.mockResolvedValueOnce({
+      success: false,
+      skipped: false,
+      indexedRowCount: 0,
+      skippedRowCount: 0,
+      chunkCount: 0,
+      reason: 'embedding_failed',
+      errors: ['embedding 服务超时'],
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success, result.error).toBe(true);
+    expect(result.postCommitWarnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        code: 'summary_vector_index_failed',
+        message: expect.stringContaining('embedding 服务超时'),
+      }),
+    ]));
+  });
+
+  it('规则6：按行发布旧索引失败但降级失效成功时，表格重填成功并附独立警告', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
+              logEntries: [{
+                seq: 1, entryId: 'row-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001', '旧事件1'] }],
+              }],
+            },
+          },
+        },
+      },
+    ]);
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({
+      kind: 'ready',
+      sourceTableKey: 'sheet_0',
+      embedding: { endpointFingerprint: 'ep', model: 'm', dimension: 2, sourceTextVersion: 2 },
+      rows: [],
+      packRefs: [],
+    });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow
+      .mockResolvedValueOnce({ success: false, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, reason: 'rebuild_commit_failed', errors: ['manifest 上传失败'] })
+      .mockResolvedValueOnce({ success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, reason: 'invalidated_for_full_rebuild', errors: [] });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success, result.error).toBe(true);
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledTimes(2);
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    }));
+    expect(result.postCommitWarnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        code: 'summary_vector_index_failed',
+        message: expect.stringContaining('manifest 上传失败'),
+      }),
+    ]));
+  });
+
+  it('规则6：旧索引无法失效且聊天仍保留旧索引帧时，中止并恢复清理前数据，不留下可召回已清理旧行的状态', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const originalFloor1 = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+          summaryVectorIndexFrame: {
+            version: 3,
+            sourceTableKey: 'sheet_0',
+            checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+            logEntries: [],
+          },
+          logEntries: [{
+            seq: 1, entryId: 'row-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_0', tableName: 'chronicle', reason: 'system', statements: ["UPDATE chronicle SET summary = 'x' WHERE code_index = 'AM0001'"] }],
+          }],
+        },
+      },
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      { is_user: false, mes: 'AI回复1', TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(originalFloor1)) },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockResolvedValueOnce({
+      success: false,
+      skipped: false,
+      indexedRowCount: 0,
+      skippedRowCount: 0,
+      chunkCount: 0,
+      reason: 'invalidate_commit_failed',
+      errors: ['旧索引帧无法写回清除'],
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    // 清理前数据已恢复，不存在“旧行已清但旧索引仍在召回”的状态
+    expect(chat[1].TavernDB_ACU_IsolatedData).toEqual(originalFloor1);
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('规则9：首批提交前失败期间切换聊天，绝不把恢复内容写进其他聊天', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const chatA: any[] = [
+      { is_user: true, mes: '聊天A用户0' },
+      {
+        is_user: false,
+        mes: '聊天A回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              logEntries: [{
+                seq: 1, entryId: 'a-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001', '聊天A旧数据'] }],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    const chatBOriginal = [
+      { is_user: true, mes: '聊天B用户0' },
+      {
+        is_user: false,
+        mes: '聊天B回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1, entryId: 'b-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '99', cells: ['99', 'B0001', '聊天B真实数据'] }],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    const chatB: any[] = JSON.parse(JSON.stringify(chatBOriginal));
+    let activeChat = chatA;
+    vi.mocked(getChatArray_ACU).mockImplementation(() => activeChat);
+    // 清理后、AI 执行前模拟用户切换到聊天 B
+    mockReloadStorageProvider.mockImplementationOnce(async () => {
+      mockCurrentChatFileIdentifier = 'other-chat-B';
+      activeChat = chatB;
+      return { ok: false, degraded: true, failureCode: 'chat_switched', error: '聊天已切换' };
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    // 聊天 B 不得被写入任何聊天 A 的恢复内容，也不得触发保存
+    expect(chatB).toEqual(chatBOriginal);
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    expect(result.error).toContain('聊天已切换');
+  });
+
+  // ── 审查补充用例（1–5）───────────────────────────────────────
+
+  function makeCrossRootStagingFixture(includePostFloor = false) {
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0', vectorRevision: 'rev-stage' },
+      logEntries: [],
+    };
+    const floor0Before = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1, entryId: 'pre-0', createdAt: 1, source: 'auto_fill', targetMessageIndex: 0, aiFloor: 1,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001', '原0楼事件'] }],
+          }],
+        },
+      },
+    };
+    const floor2Before = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1, entryId: 'pre-2', createdAt: 2, source: 'auto_fill', targetMessageIndex: 2, aiFloor: 2,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '原2楼事件'] }],
+          }],
+        },
+      },
+    };
+    const chat: any[] = [
+      { is_user: false, mes: 'AI回复1', TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(floor0Before)) },
+      { is_user: true, mes: '用户2' },
+      { is_user: false, mes: 'AI回复3', TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(floor2Before)) },
+      { is_user: true, mes: '用户4' },
+      {
+        is_user: false,
+        mes: 'AI回复5（原 full 根，含其他表 sheet_1，不因 sheet_0 清理而删除）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [],
+              summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+              checkpoint: {
+                kind: 'full',
+                reason: 'import',
+                createdAt: 3,
+                data: {
+                  mate: { type: 'acu' },
+                  sheet_0: { name: '纪要表', content: [['row_id', '编码索引', '事件'], ['1', 'AM0001', '原0楼事件']] },
+                  sheet_1: { name: '角色表', content: [['row_id', '姓名'], ['1', '主角']] },
+                },
+                event: { filledSheetKeys: [], changedSheetKeys: ['sheet_0', 'sheet_1'], groupKeys: [] },
+              },
+            },
+          },
+        },
+      },
+    ];
+    if (includePostFloor) {
+      chat.push({ is_user: true, mes: '用户6' });
+      chat.push({ is_user: false, mes: 'AI回复7（边界后楼层）' });
+    }
+    return { chat, floor0Before, floor2Before, outOfRangeMirror };
+  }
+
+  it('审查1a：首次请求失败，按零提交恢复原数据与范围外索引', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { chat, floor0Before, floor2Before, outOfRangeMirror } = makeCrossRootStagingFixture(false);
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockSettings.skipUpdateFloors = 1;
+    mockSettings.manualUpdateContextDepth = 0;
+    mockSettings.manualUpdateBatchSize = 1;
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 2;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    mockCallCustomOpenAI.mockRejectedValue(new Error('首批请求失败'));
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
+    expect(chat[0].TavernDB_ACU_IsolatedData).toEqual(floor0Before);
+    expect(chat[2].TavernDB_ACU_IsolatedData).toEqual(floor2Before);
+    expect(chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('审查1b：首批普通提交失败，按零提交恢复原数据与范围外索引', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { chat, floor0Before, floor2Before, outOfRangeMirror } = makeCrossRootStagingFixture(false);
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockSettings.skipUpdateFloors = 1;
+    mockSettings.manualUpdateContextDepth = 0;
+    mockSettings.manualUpdateBatchSize = 1;
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 2;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    mockPersistTablesToChatMessage.mockResolvedValueOnce({ saved: false, error: '首批写盘失败' });
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
+    expect(chat[0].TavernDB_ACU_IsolatedData).toEqual(floor0Before);
+    expect(chat[2].TavernDB_ACU_IsolatedData).toEqual(floor2Before);
+    expect(chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('审查1c：首批提交前终止，按零提交恢复原数据与范围外索引', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { chat, floor0Before, floor2Before, outOfRangeMirror } = makeCrossRootStagingFixture(false);
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockSettings.skipUpdateFloors = 1;
+    mockSettings.manualUpdateContextDepth = 0;
+    mockSettings.manualUpdateBatchSize = 1;
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 2;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    mockCallCustomOpenAI.mockImplementationOnce(async () => {
+      mockWasStopped = true;
+      return '<tableEdit>sheet_0</tableEdit>';
+    });
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
+    expect(chat[0].TavernDB_ACU_IsolatedData).toEqual(floor0Before);
+    expect(chat[2].TavernDB_ACU_IsolatedData).toEqual(floor2Before);
+    expect(chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('不可恢复');
+  });
+
+  it('审查1d：首批更正成功后第二批提交失败，不回滚已提交成果', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { chat } = makeCrossRootStagingFixture(true);
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockSettings.skipUpdateFloors = 0;
+    mockSettings.manualUpdateContextDepth = 0;
+    mockSettings.manualUpdateBatchSize = 2;
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 2;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    mockPersistTablesToChatMessage.mockResolvedValueOnce({ saved: true, messageIndex: 4 })
+      .mockResolvedValueOnce({ saved: false, error: '边界后写入失败' });
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockCreateStagingRun).not.toHaveBeenCalled();
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries).toEqual([]);
+    expect(chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toBeUndefined();
+    expect(result.error).toContain('边界后写入失败');
+    expect(result.error).toContain('不可恢复');
+    expect(result.error).not.toContain('已恢复清理前的');
+  });
+
+  it('审查2：恢复保存失败后保留内存中已还原的原数据与原索引，不重载覆盖，且后续保存成功即可落盘', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { loadAllChatMessages_ACU } = await import('../../../src/service/worldbook/pipeline');
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0', vectorRevision: 'rev-last-copy' },
+      logEntries: [],
+    };
+    const floor3Before = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1, entryId: 'e3-keep', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '最后一份原数据'] }],
+          }],
+        },
+      },
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（范围外）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+              logEntries: [],
+              summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      { is_user: false, mes: 'AI回复3（范围内）', TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(floor3Before)) },
+    ];
+    let hostPersistedSnapshot = JSON.parse(JSON.stringify(chat));
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      hostPersistedSnapshot = JSON.parse(JSON.stringify(chat));
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      hostPersistedSnapshot = JSON.parse(JSON.stringify(chat));
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    // 如果恢复失败分支误调用 loadAllChatMessages_ACU，会把已清理的宿主快照倒灌进内存
+    vi.mocked(loadAllChatMessages_ACU).mockImplementation(async () => {
+      if (mockClearManualRefillSheetDataInRange.mock.calls.length > 0 && mockSaveChatToHostStrict.mock.calls.length > 0) {
+        chat.splice(0, chat.length, ...JSON.parse(JSON.stringify(hostPersistedSnapshot)));
+      }
+    });
+    mockPersistTablesToChatMessage.mockResolvedValueOnce({ saved: false, error: '首写失败' });
+    // 有限次恢复保存尝试均失败（例如重试 1 次共 2 次），之后第 3 次（外部再次保存）成功落盘
+    let saveAttempts = 0;
+    mockSaveChatToHostStrict.mockImplementation(async () => {
+      saveAttempts += 1;
+      if (saveAttempts <= 2) {
+        throw new Error('host save busy');
+      }
+      hostPersistedSnapshot = JSON.parse(JSON.stringify(chat));
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    // 有限次重试（不得无限重试）
+    expect(mockSaveChatToHostStrict.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(mockSaveChatToHostStrict.mock.calls.length).toBeLessThanOrEqual(2);
+    // 内存中必须保留已还原的原数据与原索引，不能被退回清理后状态
+    expect(chat[3].TavernDB_ACU_IsolatedData).toEqual(floor3Before);
+    expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('原数据已在当前页面还原，但保存失败');
+    expect(result.error).toContain('请先不要刷新或切换聊天，重新保存成功后才算恢复');
+    expect(result.error).not.toContain('不可恢复');
+
+    // 之后任意一次聊天保存成功即可把内存里的原数据与原索引落盘
+    await mockSaveChatToHostStrict();
+    expect(hostPersistedSnapshot[3].TavernDB_ACU_IsolatedData).toEqual(floor3Before);
+    expect(hostPersistedSnapshot[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+  });
+
+  it('审查3a：同一聊天内仅编辑正文或切换 swipe 时，不误判为切换聊天并正常恢复', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+      logEntries: [],
+    };
+    const floor3Before = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1, entryId: 'e3-edit', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '原事件'] }],
+          }],
+        },
+      },
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0', send_date: '2026-01-01' },
+      {
+        is_user: false,
+        mes: 'AI回复1原正文',
+        send_date: '2026-01-02',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+              logEntries: [],
+              summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      { is_user: false, mes: 'AI回复3原正文', TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(floor3Before)) },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    // AI 调用期间用户编辑正文与切换 swipe（同一聊天）
+    mockCallCustomOpenAI.mockImplementationOnce(async () => {
+      chat[1].mes = 'AI回复1用户编辑后的正文';
+      chat[3].mes = 'AI回复3切换swipe后的正文';
+      chat[3].send_date = '2026-01-03';
+      throw new Error('AI 调用失败');
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
+    expect(chat[3].TavernDB_ACU_IsolatedData).toEqual(floor3Before);
+    expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('聊天已切换');
+  });
+
+  it('审查3b：同一聊天内楼层插入导致下标错位时，按消息对象引用恢复到原楼层，不覆盖错误楼层', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const outOfRangeMirror = {
+      version: 3,
+      sourceTableKey: 'sheet_0',
+      checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+      logEntries: [],
+    };
+    const floor3Before = {
+      '': {
+        _acu_storage_version: 2,
+        storageFrame: {
+          version: 2,
+          logEntries: [{
+            seq: 1, entryId: 'e3-shift', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+            filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+            operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '原3楼'] }],
+          }],
+        },
+      },
+    };
+    const insertedFloor: any = { is_user: true, mes: '前部新插入的楼层' };
+    const origFloor1: any = {
+      is_user: false,
+      mes: 'AI回复1',
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(mockCurrentJsonTableData)) },
+            logEntries: [],
+            summaryVectorIndexFrame: JSON.parse(JSON.stringify(outOfRangeMirror)),
+          },
+        },
+      },
+    };
+    const origFloor3: any = {
+      is_user: false,
+      mes: 'AI回复3',
+      TavernDB_ACU_IsolatedData: JSON.parse(JSON.stringify(floor3Before)),
+    };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      origFloor1,
+      { is_user: true, mes: '用户2' },
+      origFloor3,
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      origFloor3.TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({ kind: 'invalidate', sourceTableKey: 'sheet_0' });
+    mockPublishSummaryVectorMirrorRowRemovalSnapshotNow.mockImplementationOnce(async () => {
+      delete origFloor1.TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame;
+      return { success: true, skipped: false, indexedRowCount: 0, skippedRowCount: 0, chunkCount: 0, errors: [] };
+    });
+    // AI 调用期间聊天前部插入一条楼层，所有原楼层下标 +1
+    mockCallCustomOpenAI.mockImplementationOnce(async () => {
+      chat.unshift(insertedFloor);
+      throw new Error('AI 调用失败');
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
+    // 原楼层（现分别在 index 2 和 index 4）精确恢复，错位后的 index 3（原用户2）和 index 0（新插楼层）未被误写
+    expect(chat[4]).toBe(origFloor3);
+    expect(chat[4].TavernDB_ACU_IsolatedData).toEqual(floor3Before);
+    expect(chat[2]).toBe(origFloor1);
+    expect(chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.summaryVectorIndexFrame).toEqual(outOfRangeMirror);
+    expect(chat[3].TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(chat[0].TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(result.error).toContain('已恢复');
+    expect(result.error).not.toContain('聊天已切换');
+  });
+
+  it('审查3c：同一聊天内原目标楼层被删除无法对应时，停止写回、不写错楼层，且不误报为切换聊天', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const unrelatedFloorAt3: any = { is_user: false, mes: '替换进来的无关楼层', TavernDB_ACU_IsolatedData: { '': { marker: 'keep-me' } } };
+    const chat: any[] = [
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      {
+        is_user: false,
+        mes: 'AI回复3',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1, entryId: 'e3-del', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', 'AM0002', '原3楼'] }],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
+      chat[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      return 1;
+    });
+    // AI 调用期间原楼层 3 被删除并换成了无关楼层对象（同一聊天）
+    mockCallCustomOpenAI.mockImplementationOnce(async () => {
+      chat.splice(3, 1, unrelatedFloorAt3);
+      throw new Error('AI 调用失败');
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    expect(unrelatedFloorAt3.TavernDB_ACU_IsolatedData).toEqual({ '': { marker: 'keep-me' } });
+    expect(result.error).toContain('楼层');
+    expect(result.error).not.toContain('聊天已切换');
+  });
+
+  it('审查4：向量关闭时重填但聊天留有旧向量索引帧，跳过行号收集且使遗留旧索引失效，避免重新开启向量后召回旧行', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { isVectorPipelineEnabledForCurrentChat_ACU } = await import('../../../src/service/fill-mode/fill-mode-gate');
+    vi.mocked(isVectorPipelineEnabledForCurrentChat_ACU).mockReturnValue(false);
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: '用户0' },
+      {
+        is_user: false,
+        mes: 'AI回复1（范围外，带历史开启向量时遗留的索引帧）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                reason: 'init',
+                createdAt: 1,
+                data: {
+                  mate: { type: 'chatSheets', version: 1 },
+                  sheet_0: {
+                    name: '纪要表',
+                    sourceData: { ddl: 'CREATE TABLE chronicle (row_id INTEGER PRIMARY KEY, code_index TEXT, summary TEXT);' },
+                    content: [['row_id', 'code_index', 'summary'], ['1', 'AM0001', '旧']],
+                  },
+                },
+              },
+              logEntries: [],
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 2, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户2' },
+      {
+        is_user: false,
+        mes: 'AI回复3（含按编码更新 SQL）',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [{
+                seq: 1, entryId: 'sql-code', createdAt: 2, source: 'auto_fill', targetMessageIndex: 3, aiFloor: 2,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{
+                  kind: 'sql_sheet_batch', sheetKey: 'sheet_0', tableName: 'chronicle', reason: 'system',
+                  statements: ["UPDATE chronicle SET summary = '新' WHERE code_index = 'AM0001'"],
+                }],
+              }],
+            },
+          },
+        },
+      },
+    ]);
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success, result.error).toBe(true);
+    // 向量关闭时不收集历史行号、不拍 head、不触发重建
+    expect(mockSnapshotSummaryVectorMirrorExcludingRowsNow).not.toHaveBeenCalled();
+    expect(mockRebuildCurrentSummaryVectorIndexNow).not.toHaveBeenCalled();
+    // 但必须使遗留旧索引帧失效，避免重新开启向量后召回重填前的旧行
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    }));
+  });
+
+  it('审查5：清理后、发布索引前的异步窗口内切换聊天时，不发布索引也不改动新聊天', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const chatA: any[] = [
+      { is_user: true, mes: '聊天A用户0' },
+      {
+        is_user: false,
+        mes: '聊天A回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 0, data: { mate: { type: 'chatSheets', version: 1 }, sheet_0: { name: '纪要表', content: [['row_id', 'code_index', 'summary']] } } },
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 1, sourceTableKey: 'sheet_0' },
+                logEntries: [],
+              },
+              logEntries: [{
+                seq: 1, entryId: 'a-1', createdAt: 1, source: 'auto_fill', targetMessageIndex: 1, aiFloor: 1,
+                filledSheetKeys: ['sheet_0'], changedSheetKeys: ['sheet_0'], groupKeys: [],
+                operations: [{ kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '1', cells: ['1', 'AM0001', '聊天A'] }],
+              }],
+            },
+          },
+        },
+      },
+    ];
+    const chatBOriginal = [
+      { is_user: true, mes: '聊天B用户0' },
+      {
+        is_user: false,
+        mes: '聊天B回复1',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              summaryVectorIndexFrame: {
+                version: 3,
+                sourceTableKey: 'sheet_0',
+                checkpoint: { kind: 'vector_full', rowCount: 5, sourceTableKey: 'sheet_0', vectorRevision: 'chat-B-rev' },
+                logEntries: [],
+              },
+              logEntries: [],
+            },
+          },
+        },
+      },
+    ];
+    const chatB: any[] = JSON.parse(JSON.stringify(chatBOriginal));
+    let activeChat = chatA;
+    vi.mocked(getChatArray_ACU).mockImplementation(() => activeChat);
+    mockSnapshotSummaryVectorMirrorExcludingRowsNow.mockResolvedValueOnce({
+      kind: 'invalidate',
+      sourceTableKey: 'sheet_0',
+    });
+    // reloadStorageProvider 成功返回，但期间用户切换到了聊天 B
+    mockReloadStorageProvider.mockImplementationOnce(async () => {
+      mockCurrentChatFileIdentifier = 'other-chat-B';
+      activeChat = chatB;
+      return { ok: true, degraded: false, source: 'merged' };
+    });
+
+    const result = await orchestrateManualUpdate_ACU(['sheet_0'], vi.fn().mockResolvedValue({ success: true }), mockRefreshData, { clearBeforeUpdate: true });
+
+    expect(result.success).toBe(false);
+    expect(mockPublishSummaryVectorMirrorRowRemovalSnapshotNow).not.toHaveBeenCalled();
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    expect(chatB).toEqual(chatBOriginal);
+    expect(result.error).toContain('聊天已切换');
   });
 });
 

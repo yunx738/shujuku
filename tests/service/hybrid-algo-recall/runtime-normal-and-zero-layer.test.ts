@@ -219,6 +219,19 @@ vi.mock('../../../src/service/fill-mode/fill-mode-gate', () => ({
   isVectorPipelineEnabledForCurrentChat_ACU: () =>
     mocks.fillMode === 'vector' || mocks.fillMode === 'crossfire',
   getVectorPipelinePlanForCurrentChat_ACU: () => null,
+  evaluatePlotPermissionForCurrentChat_ACU: () => ({
+    allowed: false,
+    reason: 'plot_disabled' as const,
+    behavior: {
+      mode: mocks.fillMode,
+      source: 'chat' as const,
+      recordStatus: 'recorded' as const,
+      plotAllowed: true,
+      plotDefaultEnabled: mocks.fillMode === 'llm' || mocks.fillMode === 'crossfire',
+      vectorPipeline: mocks.fillMode === 'vector' || mocks.fillMode === 'crossfire' ? mocks.fillMode : null,
+      localAlgoRecall: mocks.fillMode === 'hybrid_algo',
+    },
+  }),
 }));
 
 vi.mock('../../../src/service/worldbook/worldbook-service', () => ({
@@ -273,6 +286,7 @@ import {
   getLastHybridAlgoRecallDiagnostic_ACU,
   runHybridAlgoNormalModeRecall_ACU,
 } from '../../../src/service/hybrid-algo-recall/runtime';
+import { settings_ACU } from '../../../src/service/runtime/state-manager';
 import { clearConfidencePoolCache_ACU, clearScorerCorpusCache_ACU } from '../../../src/service/hybrid-algo-recall';
 import {
   ZERO_LAYER_CARRIER_FIELD_ACU,
@@ -538,24 +552,53 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
   });
 
   describe('extractRecentTurnsForHybridAlgoRecall_ACU', () => {
-    it('filters system messages, strips trailing duplicate currentInput, and keeps latest 2 turns', () => {
-      const chat = [
-        { is_user: false, is_system: true, mes: '系统提示不应纳入' },
-        { is_user: true, is_system: false, mes: '第一轮问题' },
-        { is_user: false, is_system: false, mes: '第一轮回复：提到了老林和旧诊所' },
-        { is_user: true, is_system: false, mes: '老林那边的药品情况如何？' },
-        { is_user: false, is_system: false, mes: '他正忙着盘点药箱。' },
-        { is_user: true, is_system: false, mes: '那件失窃的事后来查清楚了吗？' },
-      ];
+    const history = [
+      { mes: '超出范围' },
+      { is_user: false, is_system: true, mes: '序言<story>较早的隐藏楼层</story>' },
+      { is_user: true, mes: '上一轮问题' },
+      { mes: '前言<story>中段<hide>旁注</hide></story>' },
+      { role: 'user', content: '旧问题' },
+      { role: 'assistant', content: '<story>早稿</story><story><b>尾声</b><br>甲&amp;乙</story>' },
+      { role: 'system', content: '系统提示' },
+      { mes: '规划', _qrf_from_planning: true },
+      { is_user: true, mes: '当前问题' },
+      { mes: '占位', _qrf_plot_pending_placeholder: true },
+    ];
 
-      const turns = extractRecentTurnsForHybridAlgoRecall_ACU(
-        chat,
-        '那件失窃的事后来查清楚了吗？',
-      );
-      expect(turns).toEqual([
-        { role: 'user', text: '老林那边的药品情况如何？' },
-        { role: 'assistant', text: '他正忙着盘点药箱。' },
-      ]);
+    it('按 $7 取三条 AI 历史，兼容隐藏楼层，应用提取标签、排除规则和 HTML 清理', () => {
+      const original = settings_ACU.plotSettings;
+      try {
+        settings_ACU.plotSettings = {
+          contextTurnCount: 3,
+          contextExtractTags: 'story',
+          contextExcludeRules: [{ start: '<hide>', end: '</hide>' }],
+        };
+        expect(extractRecentTurnsForHybridAlgoRecall_ACU(history)).toEqual([
+          { role: 'assistant', text: '较早的隐藏楼层' },
+          { role: 'assistant', text: '中段' },
+          { role: 'assistant', text: '尾声\n甲&乙' },
+        ]);
+      } finally {
+        settings_ACU.plotSettings = original;
+      }
+    });
+
+    it('未指定条数回退一条，零条禁用，提取规则优先于旧标签', () => {
+      const original = settings_ACU.plotSettings;
+      try {
+        settings_ACU.plotSettings = {
+          contextExtractTags: 'b',
+          contextExtractRules: [{ start: '<story>', end: '</story>' }],
+          contextExcludeTags: 'b',
+        };
+        expect(extractRecentTurnsForHybridAlgoRecall_ACU(history)).toEqual([
+          { role: 'assistant', text: '甲&乙' },
+        ]);
+        settings_ACU.plotSettings.contextTurnCount = 0;
+        expect(extractRecentTurnsForHybridAlgoRecall_ACU(history)).toEqual([]);
+      } finally {
+        settings_ACU.plotSettings = original;
+      }
     });
   });
 
@@ -689,6 +732,25 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
   });
 
   describe('buildZeroLayerHybridAlgoRecallInjection_ACU (zero-layer pure sync)', () => {
+    it('applies secondary-only history depth and hard entities without leaking them through caches', () => {
+      const input = { tableData: buildChronicleTableData({}), currentInput: '检查',
+        history: ['开场', '守卫', '诊所'].map(mes => ({ mes, is_user: false })) };
+      const before = buildZeroLayerHybridAlgoRecallInjection_ACU(input).recallResult;
+      const secondary = buildZeroLayerHybridAlgoRecallInjection_ACU({ ...input,
+        secondary: { contextTurnCount: 2, entities: ['落霞山脉', '落霞山脉', '白河商会'] } }).recallResult;
+      expect(secondary.query.entityWeights.get('ent:落霞山脉')).toBe(1);
+      expect(secondary.query.entityWeights.get('ent:白河商会')).toBe(1);
+      expect(secondary.query.recentTurns.map(turn => turn.text)).toEqual(['守卫', '诊所']);
+      const isolated = buildZeroLayerHybridAlgoRecallInjection_ACU({ ...input,
+        secondary: { contextTurnCount: 0, entities: ['北门哨兵'] } }).recallResult;
+      expect(isolated.query.recentTurns).toEqual([]);
+      expect(isolated.query.entityWeights.has('ent:落霞山脉')).toBe(false);
+      const after = buildZeroLayerHybridAlgoRecallInjection_ACU(input).recallResult;
+      expect(after.query.entityWeights).toEqual(before.query.entityWeights);
+      expect(after.selectedIndexCodes).toEqual(before.selectedIndexCodes);
+      expect(after.query.recentTurns).toEqual(before.query.recentTurns);
+    });
+
     it('hides recall_tags and row_id columns, applies default/custom template & placement, outputs filterTexts, and NEVER touches host worldbook API', () => {
       const tableData = buildChronicleTableData({
         entryPlacement: { position: 'before_character_definition', depth: 4, order: 10000 },
@@ -915,6 +977,9 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       mocks.chat = [{ is_user: false, is_system: false, mes: '开场：风雪中的营地。' }];
       mocks.textareaInput = '老林在旧诊所查到的失窃吗啡和药箱怎么样了？';
 
+      const { markUserSendIntent_ACU } = await import('../../../src/service/runtime/state-manager');
+      markUserSendIntent_ACU();
+      await mocks.eventSource.emit('generation_started', 'normal', {}, false);
       await mocks.eventSource.emit('generation_after_commands', 'normal', {}, false);
 
       // 模拟宿主入楼并派发 USER_MESSAGE_RENDERED
@@ -935,6 +1000,7 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
       };
       await mocks.eventSource.emit('worldinfo_entries_loaded', lores);
       await mocks.eventSource.emit('generate_after_data', {}, false);
+      await mocks.eventSource.emit('generation_ended', mocks.chat.length);
 
       // 验证跳过剧情推进与外部向量请求
       expect(mocks.processSummaryVectorBeforeGen).not.toHaveBeenCalled();

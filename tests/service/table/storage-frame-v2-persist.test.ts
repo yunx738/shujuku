@@ -8,12 +8,15 @@ const mocks = vi.hoisted(() => ({
   collectSummary: vi.fn(() => ({ sheet_a: { lastFilledAiFloor: 7, lastChangedAiFloor: 6 } })),
   loadReplayState: vi.fn(),
   loadReplayDetailed: vi.fn(),
+  actualLoadReplayDetailed: null as any,
   scopeContainer: null as any,
   guideContainer: null as any,
   setGuide: vi.fn(() => true),
   runTransaction: vi.fn(),
   runCommit: vi.fn(),
   chatIdentity: 'chat-a',
+  chatKey: '',
+  isolationKey: '',
   templateObj: null as any,
   logWarn_ACU: vi.fn(),
 }));
@@ -55,7 +58,8 @@ vi.mock('../../../src/shared/utils', async importOriginal => ({
   hashUserInput_ACU: vi.fn((text: string) => text ? 'mock-ddl-digest' : ''),
 }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({
-  getCurrentIsolationKey_ACU: vi.fn(() => ''),
+  get currentChatFileIdentifier_ACU() { return mocks.chatKey; },
+  getCurrentIsolationKey_ACU: vi.fn(() => mocks.isolationKey),
   settings_ACU: mocks.settings,
 }));
 vi.mock('../../../src/service/table/storage-strategy-resolver', () => ({
@@ -88,12 +92,27 @@ vi.mock('../../../src/service/table/storage-strategy-resolver', () => ({
         .some(field => Array.isArray(message[field]) && message[field].some((key: unknown) => typeof key === 'string' && key.startsWith('sheet_')));
   }),
 }));
-vi.mock('../../../src/service/table/storage-frame-v2-replay', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>()),
-  collectScheduleSummaryFromFramesV2_ACU: mocks.collectSummary,
-  loadTableStateFromFramesV2_ACU: mocks.loadReplayState,
-  loadTableStateFromFramesV2Detailed_ACU: mocks.loadReplayDetailed,
-}));
+vi.mock('../../../src/service/table/storage-frame-v2-replay', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>();
+  mocks.actualLoadReplayDetailed = actual.loadTableStateFromFramesV2Detailed_ACU;
+  return {
+    ...actual,
+    collectScheduleSummaryFromFramesV2_ACU: mocks.collectSummary,
+    loadTableStateFromFramesV2_ACU: mocks.loadReplayState,
+    loadTableStateFromFramesV2Detailed_ACU: (...args: any[]) => {
+      if (args[2]?.skipSnapshotCache === true && typeof mocks.actualLoadReplayDetailed === 'function') {
+        try {
+          const mockResult = mocks.loadReplayDetailed(...args);
+          if (mockResult && typeof mockResult.catch === 'function') mockResult.catch(() => undefined);
+        } catch {
+          // 忽略旧单测默认 mock 异常，候选回放委托真实回放实现。
+        }
+        return mocks.actualLoadReplayDetailed(...args);
+      }
+      return mocks.loadReplayDetailed(...args);
+    },
+  };
+});
 vi.mock('../../../src/data/storage/chat-history', () => ({
   getActiveChatStorageIdentity_ACU: vi.fn(() => mocks.chatIdentity),
   peekChatScopedConfigContainer_ACU: vi.fn(() => mocks.scopeContainer),
@@ -128,6 +147,7 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
 import {
   commitCurrentFloorTemplateChanges_ACU,
   commitCurrentFloorTemplateScopeOnly_ACU,
+  demoteTemplateOnlyRootToScopeOnly_ACU,
   frameHasSuffixReplayArtifact_ACU,
   persistNullRowCleanupShards_ACU,
   persistTableMutationLogBatchV2_ACU,
@@ -280,7 +300,7 @@ describe('manualRefillProgress V2 validation', () => {
     expect(mocks.saveChat).not.toHaveBeenCalled();
   });
 
-  it('拒绝写入位于最新 full checkpoint 之前的填表 artifact，且不产生副作用', async () => {
+  it('早于最新 full checkpoint 的手动填表与进度只写入存档层', async () => {
     mocks.saveChat.mockClear();
     mocks.saveChatStrict.mockClear();
     const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
@@ -309,12 +329,12 @@ describe('manualRefillProgress V2 validation', () => {
       transactionContext: makeTransaction(), assumeCommitLock: true,
     });
 
-    expect(result).toEqual({
-      saved: false,
-      error: 'V2 write target precedes the latest full checkpoint and would never replay: targetMessageIndex=0, latestFullCheckpointIndex=1.',
-    });
+    expect(result).toMatchObject({ saved: true, messageIndex: 1, entry: { ownerMessageIndex: 0, aiFloor: 1 } });
+    const frame = checkpointMessage.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.logEntries).toEqual([result.entry]);
+    expect(frame.manualRefillProgress.completedSheetMessageIndexByKey).toEqual({ sheet_a: 0 });
     expect(earlierMessage).toEqual(beforeEarlierMessage);
-    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
     expect(mocks.saveChat).not.toHaveBeenCalled();
   });
 
@@ -1842,7 +1862,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });
 
-  it('拒绝写入更晚 full checkpoint 之前的填表数据，避免产生不可回放增量', async () => {
+  it('更晚 full checkpoint 之前的分组填表写成可回放更正，不写早期消息', async () => {
     const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
     const earlyMessage = { is_user: false } as any;
     const laterCheckpointMessage = {
@@ -1870,12 +1890,10 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
       transactionContext: makeTransaction(), assumeCommitLock: true,
     });
 
-    expect(result).toEqual({
-      saved: false,
-      error: 'V2 write target precedes the latest full checkpoint and would never replay: targetMessageIndex=0, latestFullCheckpointIndex=1.',
-    });
+    expect(result).toMatchObject({ saved: true, messageIndex: 1, entry: { ownerMessageIndex: 0, targetMessageIndex: 1 } });
+    expect(laterCheckpointMessage.TavernDB_ACU_IsolatedData[''].storageFrame.logEntries).toEqual([result.entry]);
     expect(earlyMessage.TavernDB_ACU_IsolatedData).toBeUndefined();
-    expect(mocks.saveChat).not.toHaveBeenCalled();
+    expect(mocks.saveChat).toHaveBeenCalledTimes(1);
   });
 
   it('group_fill 写到新的后续楼层时 parentRevision 继承全局 head，而不是新帧的 null', async () => {
@@ -2615,7 +2633,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
     expect(result).toEqual({
       saved: false,
-      error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Please run V2 recovery diagnostics first.',
+      error: 'V2 storage contains frames but no full checkpoint anchor; refusing to create an implicit migration checkpoint at the current write target. Retry from manual catch-up or template switch to run in-place recovery, or export raw data frames backup first.',
     });
     expect(message).toEqual(before);
     expect(mocks.saveChat).not.toHaveBeenCalled();
@@ -3070,11 +3088,17 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   });
 
   it('模板结构提交在同一严格提交中收敛 provisional replay 基线并保留原 frame backup', async () => {
-    const message = seedFrame({ logEntries: [] });
+    const headerOnlySheetA = { ...sheetA, content: [['row_id', 'value']] };
+    const sheetBWithRow = { ...sheetB, content: [['row_id', 'value'], ['1', 'b-row']] };
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: headerOnlySheetA, sheet_b: sheetBWithRow } },
+      perSheetCheckpoints: undefined,
+    });
     const preCommitData = {
       mate: { type: 'acu' },
-      sheet_a: { ...sheetA, content: [['row_id', 'value'], ['1', '收敛前值']] },
-      sheet_b: sheetB,
+      sheet_a: headerOnlySheetA,
+      sheet_b: sheetBWithRow,
     } as any;
     // 收敛必须能解析模板锚点；指纹与 repair 一致。
     mocks.templateObj = { mate: { type: 'acu' }, sheet_a: { ...sheetA, content: [['row_id', 'value']] } } as any;
@@ -3201,8 +3225,10 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
       name: '收敛期间隐藏表',
       content: [['row_id', 'value'], ['1', '不可丢失的数据']],
     };
+    const headerOnlySheetA = { ...sheetA, content: [['row_id', 'value']] };
     const message = seedFrame({
       logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: headerOnlySheetA, sheet_b: sheetB } },
       perSheetCheckpoints: {
         sheet_hidden_convergence: {
           kind: 'sheet_full', createdAt: 10, reason: 'schema_change', sheetKey: 'sheet_hidden_convergence',
@@ -3352,8 +3378,8 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   it.each([
     ['省略摘要', undefined],
     ['空摘要', {}],
-    ['填表楼层', { lastFilledAiFloor: 7.5 }],
-    ['变化楼层', { lastChangedAiFloor: 6.5 }],
+    ['填表楼层', { lastFilledAiFloor: 7 }],
+    ['变化楼层', { lastChangedAiFloor: 6 }],
     ['导入基线', { lastImportBaselineAiFloor: 4 }],
     ['完整摘要', { lastFilledAiFloor: 7, lastChangedAiFloor: 6, lastImportBaselineAiFloor: 4 }],
   ])('单表摘要契约：真实 writer 的%s经历史扫描恢复为 reveal', async (_label, summary) => {
@@ -3393,43 +3419,46 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     ['错误的 map 形状', { lastFilledAiFloor: { lastChangedAiFloor: 1 } }],
     ['数组形状', []],
     ['null 形状', null],
-  ])('单表摘要契约：目标历史%s仍拒绝且零写入', async (_label, summary) => {
+  ])('单表摘要契约：目标历史%s仅记诊断，表数据有效时恢复旧表而非误报拦截', async (_label, summary) => {
+    mocks.logWarn_ACU.mockClear();
+    const historicalSheet = { ...sheetB, uid: 'sheet_new', name: '摘要恢复表', content: [['row_id', 'value'], ['1', '历史数据']] };
     const message = seedFrame({
       logEntries: [], perSheetCheckpoints: {
-        sheet_new: { kind: 'sheet_full', createdAt: 10, reason: 'manual', sheetKey: 'sheet_new', data: sheetB, scheduleSummary: summary },
+        sheet_new: { kind: 'sheet_full', createdAt: 10, reason: 'manual', sheetKey: 'sheet_new', data: historicalSheet, scheduleSummary: summary },
       },
     });
-    const before = message.TavernDB_ACU_IsolatedData;
     const result = await commitCurrentFloorTemplateChanges_ACU({
       isolationKey: '', createdAt: 30,
-      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: sheetB }],
-      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: 'B' } },
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...historicalSheet, content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '摘要恢复表' } },
     });
-    expect(result).toMatchObject({ saved: false, error: expect.stringContaining('history_indeterminate') });
-    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
-    expect(mocks.setGuide).not.toHaveBeenCalled();
-    expect(message.TavernDB_ACU_IsolatedData).toBe(before);
+    expect(result.saved).toBe(true);
+    expect(mocks.logWarn_ACU).toHaveBeenCalled();
+    expect(latestTimelineCheckpoint(message.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new')).toMatchObject({
+      timeline: { kind: 'sheet_reveal' },
+      data: { content: historicalSheet.content },
+    });
   });
 
   it.each([
-    ['合法整库 map', { sheet_a: { lastFilledAiFloor: 7, lastChangedAiFloor: 6, lastImportBaselineAiFloor: 4 } }, true],
-    ['非法整库扁平摘要', { lastFilledAiFloor: 7 }, false],
-    ['非法整库 map 字段', { sheet_a: { lastChangedAiFloor: -1 } }, false],
-  ])('整库摘要契约：%s维持原有历史分类', async (_label, summary, valid) => {
+    ['合法整库 map', { sheet_a: { lastFilledAiFloor: 7, lastChangedAiFloor: 6, lastImportBaselineAiFloor: 4 } }, false],
+    ['非法整库扁平摘要', { lastFilledAiFloor: 7 }, true],
+    ['非法整库 map 字段', { sheet_a: { lastChangedAiFloor: -1 } }, true],
+  ])('整库摘要契约：%s仅在损坏时记诊断，不拦截新表 introduction', async (_label, summary, shouldWarn) => {
+    mocks.logWarn_ACU.mockClear();
     const message = seedFrame({ logEntries: [], perSheetCheckpoints: {} });
     message.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.scheduleSummary = summary;
-    const before = message.TavernDB_ACU_IsolatedData;
     const result = await commitCurrentFloorTemplateChanges_ACU({
       isolationKey: '', createdAt: 30,
       sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, name: '新表' } }],
       guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新表' } },
     });
-    expect(result.saved).toBe(valid);
-    if (!valid) {
-      expect(result.error).toContain('history_indeterminate');
-      expect(mocks.saveChatStrict).not.toHaveBeenCalled();
-      expect(mocks.setGuide).not.toHaveBeenCalled();
-      expect(message.TavernDB_ACU_IsolatedData).toBe(before);
+    expect(result.saved).toBe(true);
+    expect(latestTimelineCheckpoint(message.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new')).toMatchObject({
+      timeline: { kind: 'sheet_introduction' },
+    });
+    if (shouldWarn) {
+      expect(mocks.logWarn_ACU).toHaveBeenCalled();
     }
   });
 
@@ -3703,13 +3732,50 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   it.each([
     ['logEntries 非数组', { logEntries: null }],
     ['perSheetCheckpoints 非对象', { logEntries: [], perSheetCheckpoints: [] }],
-  ])('带 V2 标记的畸形历史 frame：%s 时拒绝 introduction 且零写入', async (_label, frameOverrides) => {
+  ])('根前带 V2 标记的无法归属畸形历史 frame：%s 时仅记诊断，不拦截 introduction 且原记录不变', async (_label, frameOverrides) => {
+    mocks.logWarn_ACU.mockClear();
     const historicalMessage = seedFrame(frameOverrides);
+    const beforeHistorical = JSON.parse(JSON.stringify(historicalMessage));
     const targetMessage = seedFrame({ logEntries: [], perSheetCheckpoints: {} });
     mocks.chat.splice(0, mocks.chat.length, historicalMessage, targetMessage);
     mocks.loadReplayState.mockResolvedValue(targetMessage.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data);
-    const originalIsolatedData = targetMessage.TavernDB_ACU_IsolatedData;
     const introducedSheet = { ...sheetB, uid: `malformed-history-${_label}`, name: '新增表' };
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: introducedSheet }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+      createdAt: 30,
+    });
+
+    expect(result).toMatchObject({ saved: true });
+    expect(historicalMessage).toEqual(beforeHistorical);
+    expect(mocks.logWarn_ACU).toHaveBeenCalled();
+    expect(latestTimelineCheckpoint(targetMessage.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new')).toMatchObject({
+      timeline: { kind: 'sheet_introduction' },
+    });
+  });
+
+  it.each([
+    ['根后 logEntries 非数组', { version: 2, logEntries: null }],
+    ['根后 perSheetCheckpoints 非对象', { version: 2, logEntries: [], perSheetCheckpoints: [] }],
+    ['根后 V2 marker 与 frame version 不一致', { version: 1, logEntries: [] }],
+    ['根后畸形 sql_sheet_batch', { version: 2, logEntries: [makeEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_other', statements: [123] }] })] }],
+    ['根后未知 legacy patch', { version: 2, logEntries: [makeEntry({ patches: [{ kind: 'future_unknown_patch', sheetKey: 'sheet_other' }] })] }],
+  ])('当前回放根之后的结构损坏（%s）仍拒绝 introduction 且零写入', async (_label, postRootFrame) => {
+    const rootMessage = seedFrame({ logEntries: [], perSheetCheckpoints: {} });
+    const postRootBadMessage = {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: postRootFrame } },
+    };
+    const targetMessage = {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [], perSheetCheckpoints: {} } } },
+    };
+    mocks.chat.splice(0, mocks.chat.length, rootMessage, postRootBadMessage, targetMessage);
+    mocks.loadReplayState.mockResolvedValue(rootMessage.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data);
+    const originalIsolatedData = targetMessage.TavernDB_ACU_IsolatedData;
+    const introducedSheet = { ...sheetB, uid: `post-root-${_label}`, name: '新增表' };
 
     const result = await commitCurrentFloorTemplateChanges_ACU({
       isolationKey: '',
@@ -3722,25 +3788,26 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
     expect(mocks.setGuide).not.toHaveBeenCalled();
     expect(targetMessage.TavernDB_ACU_IsolatedData).toBe(originalIsolatedData);
-    expect(targetMessage.TavernDB_ACU_IsolatedData[''].storageFrame.perSheetCheckpoints.sheet_new).toBeUndefined();
   });
 
   it.each([
-    ['缺少 createdAt 的 full checkpoint', { checkpoint: { kind: 'full', reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } } }, false],
+    // 以下全部位于当前回放根（targetMessage）之前，且不指向目标表 sheet_new：
+    // 按步骤 2A 规则，根前无关或无法归属的坏记录只记诊断，不再误拦新表引入。
+    ['缺少 createdAt 的 full checkpoint', { checkpoint: { kind: 'full', reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } } }, true],
     ['缺少 reason 的无关 sheet checkpoint', { perSheetCheckpoints: { sheet_other: { kind: 'sheet_full', sheetKey: 'sheet_other', createdAt: 1, data: sheetB } } }, true],
-    ['V2 marker 与 frame version 不一致', { version: 1, logEntries: [] }, false],
-    // entry envelope 字段（seq/entryId/createdAt/source/revision）与"目标表是否存在过"无因果关系：
-    // 这里 operations 可遍历且唯一 operation 归属 sheet_other，足以证伪目标表 sheet_new 存在过。
-    // 用无关字段畸形去否定目标表判定会让一条坏 entry 永久污染同 isolationKey 下所有表的 evidence。
+    ['V2 marker 与 frame version 不一致', { version: 1, logEntries: [] }, true],
     ['缺少 entry 必填字段但容器可遍历且 operation 归属无关表', { logEntries: [{ operations: [{ kind: 'row_delete', sheetKey: 'sheet_other', rowId: '1' }] }] }, true],
     ['空的无关 sheet_replace sheet', { logEntries: [makeEntry({ operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_other', sheet: {}, reason: 'system' }] })] }, true],
     ['空的无关 schema migration descriptor', { logEntries: [makeEntry({ operations: [{ kind: 'sheet_schema_migrate', sheetKey: 'sheet_other', contractVersion: 1, beforeSchemaDigest: 'before', targetSchemaDigest: 'after', beforeSchema: {}, targetSchema: {}, columnChanges: [], migrationPolicy: { destructiveChangeConfirmed: false } }] })] }, true],
-    ['畸形全局 sql_sheet_batch', { logEntries: [makeEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_other', statements: [123] }] })] }, false],
+    ['畸形无关表 sql_sheet_batch', { logEntries: [makeEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_other', statements: [123] }] })] }, true],
     ['畸形的无关 schema migration', { logEntries: [makeEntry({ operations: [{ kind: 'sheet_schema_migrate', sheetKey: 'sheet_other', contractVersion: 999 }] })] }, true],
     ['畸形的无关 row_upsert cells', { logEntries: [makeEntry({ operations: [{ kind: 'row_upsert', sheetKey: 'sheet_other', rowId: '1', cells: [1] }] })] }, true],
-    ['未知 legacy patch', { logEntries: [makeEntry({ patches: [{ kind: 'future_unknown_patch', sheetKey: 'sheet_other' }] })] }, false],
-  ])('不完整的历史 persisted contract：%s 时按目标相关性分类 introduction', async (_label, frameOverrides, shouldIntroduce) => {
+    ['未知无关表 legacy patch', { logEntries: [makeEntry({ patches: [{ kind: 'future_unknown_patch', sheetKey: 'sheet_other' }] })] }, true],
+    ['指向目标表的畸形 sql_sheet_batch', { logEntries: [makeEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_new', statements: [123] }] })] }, false],
+    ['指向目标表的未知 legacy patch', { logEntries: [makeEntry({ patches: [{ kind: 'future_unknown_patch', sheetKey: 'sheet_new' }] })] }, false],
+  ])('根前不完整的历史 persisted contract：%s 时按目标相关性分类 introduction', async (_label, frameOverrides, shouldIntroduce) => {
     const historicalMessage = seedFrame(frameOverrides);
+    const beforeHistorical = JSON.parse(JSON.stringify(historicalMessage));
     const targetMessage = seedFrame({ logEntries: [], perSheetCheckpoints: {} });
     mocks.chat.splice(0, mocks.chat.length, historicalMessage, targetMessage);
     mocks.loadReplayState.mockResolvedValue(targetMessage.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data);
@@ -3756,6 +3823,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
     if (shouldIntroduce) {
       expect(result).toMatchObject({ saved: true });
+      expect(historicalMessage).toEqual(beforeHistorical);
       expect(latestTimelineCheckpoint(targetMessage.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new')).toMatchObject({
         timeline: { kind: 'sheet_introduction' },
       });
@@ -3793,7 +3861,15 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
   it('别表合法 sql_sheet_batch 归属明确时可证伪目标表，不阻碍 introduction', async () => {
     // 阶段 1 修复：sql_sheet_batch 的 sheetKey 是完整影响面，别表合法写入
     // 不得把同 isolationKey 下目标表的 evidence 永久变成 indeterminate。
+    const sheetOther = {
+      ...sheetB,
+      uid: 'sheet_other',
+      name: 'other_table',
+      sourceData: { ddl: 'CREATE TABLE other_table (row_id INTEGER PRIMARY KEY, value TEXT);' },
+      content: [['row_id', 'value']],
+    };
     const message = seedFrame({
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB, sheet_other: sheetOther } },
       logEntries: [makeEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_other', statements: ['UPDATE other_table SET value = ?'], params: [['v']] }] })],
     });
     const introducedSheet = { ...sheetB, uid: 'introduced-after-other-batch', name: '新增表' };
@@ -4161,13 +4237,21 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     const revived = latestTimelineCheckpoint(message.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_hidden');
     expect(revived?.timeline?.kind).toBe('sheet_reveal');
     expect(revived?.data?.content).toEqual([['row_id', 'value'], ['1', '隐藏前的数据']]);
-    // 只有 activeReplay 一次 detailed replay；reveal 数据来自 hide checkpoint，不触发逐边界回退。
-    expect(mocks.loadReplayDetailed).toHaveBeenCalledTimes(1);
+    // 只有 activeReplay 一次不带 skipSnapshotCache 的 detailed replay 与 1 次带 skipSnapshotCache 的保存前候选回放；
+    // reveal 数据来自 hide checkpoint，不触发逐边界回退。
+    const nonCandidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => !call[2]?.skipSnapshotCache);
+    const candidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => call[2]?.skipSnapshotCache === true);
+    expect(nonCandidateCalls).toHaveLength(1);
+    expect(candidateCalls).toHaveLength(1);
   });
 
   it('[阶段7] hide 直接取 active replay state 的当前数据，不触发逐边界 bounded replay', async () => {
     const sheetToHide = { ...sheetA, uid: 'sheet_a', name: '表A', content: [['row_id', 'value'], ['1', 'active-data']] };
-    const message = seedFrame({ logEntries: [] });
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sheetToHide } },
+      perSheetCheckpoints: undefined,
+    });
     // activeReplayState 含该表（hide 的目标是当前可见表）。
     mocks.loadReplayDetailed.mockResolvedValue({
       baseKind: 'full_checkpoint',
@@ -4185,8 +4269,12 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
     const hidden = latestTimelineCheckpoint(message.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_a');
     expect(hidden?.timeline?.kind).toBe('sheet_hide');
     expect(hidden?.data?.content).toEqual([['row_id', 'value'], ['1', 'active-data']]);
-    // hide 数据来自 activeReplayState（已加载），不再为 hide 单独逐边界回退。
-    expect(mocks.loadReplayDetailed).toHaveBeenCalledTimes(1);
+    // hide 数据来自 activeReplayState（已加载），不再为 hide 单独逐边界回退；
+    // 不带 skipSnapshotCache 的回放恰好 1 次，带 skipSnapshotCache 的保存前候选回放恰好 1 次。
+    const nonCandidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => !call[2]?.skipSnapshotCache);
+    const candidateCalls = mocks.loadReplayDetailed.mock.calls.filter(call => call[2]?.skipSnapshotCache === true);
+    expect(nonCandidateCalls).toHaveLength(1);
+    expect(candidateCalls).toHaveLength(1);
   });
   it('同名表以新模板 key 引入时恢复休眠旧 key，guide、templateSource 与返回结果同步改挂到旧 key', async () => {
     const hiddenData = { ...sheetB, uid: 'sheet_old', name: '主角装备表', content: [['row_id', 'value'], ['1', '旧 key 数据']] };
@@ -4229,7 +4317,11 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
   it('[S3-4] hide checkpoint 前向记录 hideSourcePresetName（休眠溯源）', async () => {
     const sheetToHide = { ...sheetA, uid: 'sheet_a', name: '表A', content: [['row_id', 'value'], ['1', 'active-data']] };
-    const message = seedFrame({ logEntries: [] });
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sheetToHide } },
+      perSheetCheckpoints: undefined,
+    });
     mocks.loadReplayDetailed.mockResolvedValue({
       baseKind: 'full_checkpoint',
       data: { sheet_a: sheetToHide, mate: { type: 'acu', version: 1 } },
@@ -4251,7 +4343,11 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
 
   it('[S3-4] 未提供 hideSourcePresetName（或空白）时 hide checkpoint 不写该字段', async () => {
     const sheetToHide = { ...sheetA, uid: 'sheet_a', name: '表A', content: [['row_id', 'value'], ['1', 'active-data']] };
-    const message = seedFrame({ logEntries: [] });
+    const message = seedFrame({
+      logEntries: [],
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu', version: 1 }, sheet_a: sheetToHide } },
+      perSheetCheckpoints: undefined,
+    });
     mocks.loadReplayDetailed.mockResolvedValue({
       baseKind: 'full_checkpoint',
       data: { sheet_a: sheetToHide, mate: { type: 'acu', version: 1 } },
@@ -5981,4 +6077,854 @@ describe('填表请求 V2 最终写入边界', () => {
     expect(message.TavernDB_ACU_IsolatedData[''].manualRefillSessionV1).toEqual(validSession);
   });
 
+});
+
+describe('步骤 2A：换模板与填表补建的历史证据规则', () => {
+  let commitCurrentFloorTemplateChanges_ACU: typeof import('../../../src/service/table/storage-frame-v2-persist')['commitCurrentFloorTemplateChanges_ACU'];
+  let persistTableMutationLogV2_ACU: typeof import('../../../src/service/table/storage-frame-v2-persist')['persistTableMutationLogV2_ACU'];
+  beforeAll(async () => {
+    ({ commitCurrentFloorTemplateChanges_ACU, persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist'));
+  });
+  beforeEach(() => {
+    mocks.chat.length = 0;
+    mocks.saveChat.mockReset().mockResolvedValue(undefined);
+    mocks.saveChatStrict.mockReset().mockResolvedValue(undefined);
+    mocks.setGuide.mockReset().mockReturnValue(true);
+    mocks.loadReplayState.mockReset();
+    mocks.loadReplayDetailed.mockReset();
+    mocks.collectSummary.mockReset().mockReturnValue({ sheet_a: { lastFilledAiFloor: 7, lastChangedAiFloor: 6 } });
+    mocks.runTransaction.mockReset().mockImplementation(async (_options: any, task: any) => task(makeTransaction()));
+    mocks.logWarn_ACU.mockReset();
+    mocks.settings.dataIsolationEnabled = false;
+    mocks.settings.dataIsolationCode = '';
+    mocks.scopeContainer = { version: 1, template: { '': { mode: 'chat_override' } } };
+    mocks.guideContainer = { version: 1, tags: { '': { data: {} } } };
+    mocks.templateObj = null;
+  });
+
+  function makeRootMessage(overrides: Record<string, any> = {}): any {
+    const data = { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB };
+    const message: any = {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 10, reason: 'init', data },
+            logEntries: [],
+            perSheetCheckpoints: {},
+            ...overrides,
+          },
+        },
+      },
+    };
+    return message;
+  }
+
+  function makePreRootMessage(frame: Record<string, any>): any {
+    return {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: frame,
+        },
+      },
+    };
+  }
+
+  function makeBasicEntry(overrides: Record<string, any> = {}): any {
+    return {
+      seq: 1,
+      entryId: 'e1',
+      createdAt: 1,
+      source: 'system',
+      targetMessageIndex: 0,
+      aiFloor: 1,
+      filledSheetKeys: [],
+      changedSheetKeys: [],
+      groupKeys: [],
+      operations: [],
+      ...overrides,
+    };
+  }
+
+  it.each([
+    ['根前 logEntries 非数组', { version: 2, logEntries: null }],
+    ['根前 perSheetCheckpoints 非对象', { version: 2, logEntries: [], perSheetCheckpoints: [] }],
+    ['根前 frame version 不一致', { version: 1, logEntries: [] }],
+    ['根前无法归属的损坏 data_replace', { version: 2, logEntries: [makeBasicEntry({ operations: [{ kind: 'data_replace', data: null }] })] }],
+    ['根前无关表畸形 sql_sheet_batch', { version: 2, logEntries: [makeBasicEntry({ operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_other', statements: [123] }] })] }],
+    ['根前无关表未知 patch', { version: 2, logEntries: [makeBasicEntry({ patches: [{ kind: 'future_unknown_patch', sheetKey: 'sheet_other' }] })] }],
+  ])('根前无关或无法归属坏记录（%s）不拦截换模板引入，且原记录保持不变', async (_label, preRootFrame) => {
+    const preRoot = makePreRootMessage(preRootFrame);
+    const root = makeRootMessage();
+    const beforePreRoot = JSON.parse(JSON.stringify(preRoot));
+    mocks.chat.splice(0, mocks.chat.length, preRoot, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+
+    expect(result).toMatchObject({ saved: true });
+    expect(preRoot).toEqual(beforePreRoot);
+    expect(mocks.logWarn_ACU).toHaveBeenCalled();
+    expect(latestTimelineCheckpoint(root.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new')).toMatchObject({
+      timeline: { kind: 'sheet_introduction' },
+    });
+  });
+
+  it.each([
+    ['根前指向目标表的坏 operation', { version: 2, logEntries: [makeBasicEntry({ operations: [{ kind: 'row_delete', sheetKey: 'sheet_new' }] })] }],
+    ['根前指向目标表的坏 perSheetCheckpoint', { version: 2, logEntries: [], perSheetCheckpoints: { sheet_new: { kind: 'sheet_full', sheetKey: 'sheet_new', data: null } } }],
+  ])('根前坏记录明确指向目标表且无可信来源时（%s）拦截、零写入并携带表名/楼层/原因', async (_label, preRootFrame) => {
+    const preRoot = makePreRootMessage(preRootFrame);
+    const root = makeRootMessage();
+    const beforeRootIsolated = root.TavernDB_ACU_IsolatedData;
+    mocks.chat.splice(0, mocks.chat.length, preRoot, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '任务追踪表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '任务追踪表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('history_indeterminate');
+    expect(result.error).toContain('任务追踪表');
+    expect((result as any).historyBlock).toMatchObject({
+      code: 'history_indeterminate',
+      sheetKey: 'sheet_new',
+      sheetName: '任务追踪表',
+      messageIndex: 0,
+      aiFloor: 1,
+      reason: expect.any(String),
+    });
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(root.TavernDB_ACU_IsolatedData).toBe(beforeRootIsolated);
+  });
+
+  it('根前坏记录指向目标表但存在可信隐藏快照时，恢复旧表及其进度', async () => {
+    const hiddenSheet = { ...sheetB, uid: 'sheet_new', name: '任务追踪表', content: [['row_id', 'value'], ['1', '历史任务']] };
+    const preRootBad = makePreRootMessage({
+      version: 2,
+      logEntries: [makeBasicEntry({ operations: [{ kind: 'row_delete', sheetKey: 'sheet_new' }] })],
+    });
+    const preRootHide = makePreRootMessage({
+      version: 2,
+      logEntries: [],
+      perSheetCheckpoints: {
+        sheet_new: {
+          kind: 'sheet_full',
+          createdAt: 5,
+          reason: 'schema_change',
+          sheetKey: 'sheet_new',
+          data: hiddenSheet,
+          scheduleSummary: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 },
+          timeline: { kind: 'sheet_hide', activateAtMessageIndex: 1, afterSeq: 0 },
+        },
+      },
+    });
+    const root = makeRootMessage();
+    mocks.chat.splice(0, mocks.chat.length, preRootBad, preRootHide, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+    mocks.collectSummary.mockReturnValue({ sheet_a: { lastFilledAiFloor: 7, lastChangedAiFloor: 6 } });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...hiddenSheet, content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '任务追踪表' } },
+    });
+
+    expect(result.saved).toBe(true);
+    const revived = latestTimelineCheckpoint(root.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new');
+    expect(revived?.timeline?.kind).toBe('sheet_reveal');
+    expect(revived?.data?.content).toEqual([['row_id', 'value'], ['1', '历史任务']]);
+    expect(revived?.scheduleSummary).toEqual({ lastFilledAiFloor: 2, lastChangedAiFloor: 2 });
+  });
+
+  it('当前回放根之后存在结构损坏帧时仍拦截、零写入，并携带表名、楼层与原因', async () => {
+    const root = makeRootMessage();
+    const postRootBad = makePreRootMessage({ version: 2, logEntries: null });
+    const latestTarget = {
+      is_user: false,
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: { version: 2, logEntries: [], perSheetCheckpoints: {} },
+        },
+      },
+    };
+    mocks.chat.splice(0, mocks.chat.length, root, postRootBad, latestTarget);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+    const beforeTarget = latestTarget.TavernDB_ACU_IsolatedData;
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '物品背包表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '物品背包表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('history_indeterminate');
+    expect(result.error).toContain('物品背包表');
+    expect((result as any).historyBlock).toMatchObject({
+      code: 'history_indeterminate',
+      sheetKey: 'sheet_new',
+      sheetName: '物品背包表',
+      messageIndex: 1,
+      aiFloor: 2,
+      reason: expect.any(String),
+    });
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(latestTarget.TavernDB_ACU_IsolatedData).toBe(beforeTarget);
+  });
+
+  it('完好记录证明目标表曾存在但无可信数据时拦截、零写入并携带结构化表名/楼层/原因', async () => {
+    const root = makeRootMessage({
+      logEntries: [makeBasicEntry({
+        operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_new', statements: ['INSERT INTO t (row_id) VALUES (1)'] }],
+      })],
+    });
+    mocks.chat.splice(0, mocks.chat.length, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+    const beforeIsolated = root.TavernDB_ACU_IsolatedData;
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '线索表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '线索表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('reveal_source_missing');
+    expect((result as any).historyBlock).toMatchObject({
+      code: 'reveal_source_missing',
+      sheetKey: 'sheet_new',
+      sheetName: '线索表',
+      messageIndex: 0,
+      aiFloor: 1,
+      reason: expect.any(String),
+    });
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(root.TavernDB_ACU_IsolatedData).toBe(beforeIsolated);
+  });
+
+  it('当前回放根上的附属字段（scheduleSummary / event / manualRefillProgress）损坏只记诊断，不拦截引入', async () => {
+    const root = makeRootMessage();
+    root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.scheduleSummary = { lastFilledAiFloor: -1 };
+    root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.event = { filledSheetKeys: 'not-array' };
+    root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.manualRefillProgress = { kind: 'broken' };
+    mocks.chat.splice(0, mocks.chat.length, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+
+    expect(result.saved).toBe(true);
+    expect(mocks.logWarn_ACU).toHaveBeenCalled();
+    expect(latestTimelineCheckpoint(root.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_new')).toMatchObject({
+      timeline: { kind: 'sheet_introduction' },
+    });
+  });
+
+  it('填表写入补建表：根前无关坏记录不拦截且原记录不变；不恢复旧表数据', async () => {
+    const preRootBad = makePreRootMessage({ version: 2, logEntries: null });
+    const root = makeRootMessage();
+    const beforePreRoot = JSON.parse(JSON.stringify(preRootBad));
+    mocks.chat.splice(0, mocks.chat.length, preRootBad, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+
+    const newSheet = { ...sheetB, uid: 'sheet_fill_new', name: '填表补建表', content: [['row_id', 'value'], ['1', '本次新填']] };
+    const result = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 1,
+      source: 'group_fill',
+      afterData: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB, sheet_fill_new: newSheet } as any,
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_fill_new', rowId: '1', cells: ['1', '本次新填'] }],
+      filledSheetKeys: ['sheet_fill_new'],
+      candidateChangedSheetKeys: ['sheet_fill_new'],
+      transactionContext: makeTransaction(),
+      assumeCommitLock: true,
+    });
+
+    expect(result.saved).toBe(true);
+    expect(preRootBad).toEqual(beforePreRoot);
+    const anchor = latestTimelineCheckpoint(root.TavernDB_ACU_IsolatedData[''].storageFrame, 'sheet_fill_new');
+    expect(anchor?.timeline?.kind).toBe('sheet_introduction');
+    expect(anchor?.data?.content).toEqual([['row_id', 'value']]);
+  });
+
+  it('填表写入补建表：根前指向目标表的坏记录仍拦截并携带结构化信息', async () => {
+    const preRootTargetBad = makePreRootMessage({
+      version: 2,
+      logEntries: [makeBasicEntry({ operations: [{ kind: 'row_delete', sheetKey: 'sheet_fill_new' }] })],
+    });
+    const root = makeRootMessage();
+    const beforeRoot = JSON.parse(JSON.stringify(root));
+    mocks.chat.splice(0, mocks.chat.length, preRootTargetBad, root);
+    const activeData = root.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
+    mocks.loadReplayDetailed.mockResolvedValue({ baseKind: 'full_checkpoint', data: activeData });
+
+    const newSheet = { ...sheetB, uid: 'sheet_fill_new', name: '填表补建表', content: [['row_id', 'value'], ['1', '本次新填']] };
+    const result = await persistTableMutationLogV2_ACU({
+      targetMessageIndex: 1,
+      source: 'group_fill',
+      afterData: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB, sheet_fill_new: newSheet } as any,
+      operations: [{ kind: 'row_upsert', sheetKey: 'sheet_fill_new', rowId: '1', cells: ['1', '本次新填'] }],
+      filledSheetKeys: ['sheet_fill_new'],
+      candidateChangedSheetKeys: ['sheet_fill_new'],
+      transactionContext: makeTransaction(),
+      assumeCommitLock: true,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('history is indeterminate');
+    expect((result as any).historyBlock).toMatchObject({
+      code: 'history_indeterminate',
+      sheetKey: 'sheet_fill_new',
+      sheetName: '填表补建表',
+      messageIndex: 0,
+      aiFloor: 1,
+      reason: expect.any(String),
+    });
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(root).toEqual(beforeRoot);
+  });
+});
+
+describe('步骤 4D 跨聊天回滚与禁止对新聊天补偿保存', () => {
+  beforeEach(() => {
+    mocks.chat.length = 0;
+    mocks.saveChat.mockReset().mockResolvedValue(undefined);
+    mocks.saveChatStrict.mockReset().mockResolvedValue(undefined);
+    mocks.setGuide.mockReset().mockReturnValue(true);
+    mocks.scopeContainer = { version: 1, tag: 'old-chat-scope' };
+    mocks.guideContainer = { version: 2, tag: 'old-chat-guide' };
+    mocks.chatIdentity = 'chat-old';
+    mocks.chatKey = 'persist-shared-chat-key';
+    mocks.isolationKey = '';
+    mocks.settings.dataIsolationEnabled = false;
+    mocks.settings.dataIsolationCode = '';
+    mocks.runCommit.mockReset().mockImplementation(async (task: () => any) => task());
+    mocks.runTransaction.mockReset().mockImplementation(async (_options: any, task: any) => task({
+      baseRevision: 'runtime-v1:test',
+      assertFresh: vi.fn(),
+      runCommit: mocks.runCommit,
+    }));
+  });
+
+  it('persistNullRowCleanupShards：保存等待期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变）并失败时，不改新聊天（含真实 swipe 补丁）且不做补偿保存', async () => {
+    const oldSwipeState = { '': { version: 2, slot: 0, bodyFingerprint: 'fnv1a:old-swipe', head: '3:existing' } };
+    const newSwipeState = { '': { version: 2, slot: 1, bodyFingerprint: 'fnv1a:new-swipe', head: 'new-rev' } };
+    const oldMessage = seedFrame({ logEntries: [] });
+    oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] = structuredClone(oldSwipeState);
+    const newChatMessage: any = {
+      is_user: false,
+      name: '鲍勃',
+      mes: '新聊天首楼',
+      [NATIVE_SWIPE_TABLE_FIELD_ACU]: structuredClone(newSwipeState),
+    };
+    const newChatSnapshot = [structuredClone(newChatMessage)];
+    let swipePatchAppliedBeforeSave = false;
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      // 断言写入前确实生成并应用了 swipe 失效补丁，而不是空补丁
+      swipePatchAppliedBeforeSave = oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] === undefined;
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, structuredClone(newChatMessage));
+      throw new Error('null-row save broken');
+    });
+
+    const result = await persistNullRowCleanupShards_ACU({
+      sheetDataByKey: { sheet_a: sheetA },
+      createdAt: 30,
+    });
+
+    expect(swipePatchAppliedBeforeSave).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('null-row save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+    expect(mocks.chat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(newSwipeState);
+  });
+
+  it('persistNullRowCleanupShards：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚（含真实 swipe）并执行补偿保存', async () => {
+    const oldSwipeState = { '': { version: 2, slot: 0, bodyFingerprint: 'fnv1a:old-swipe', head: '3:existing' } };
+    const oldMessage = seedFrame({ logEntries: [] });
+    oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] = structuredClone(oldSwipeState);
+    const beforeIsolated = structuredClone(oldMessage.TavernDB_ACU_IsolatedData);
+    let swipePatchAppliedBeforeSave = false;
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      swipePatchAppliedBeforeSave = oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] === undefined;
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('null-row disk full');
+    });
+
+    const result = await persistNullRowCleanupShards_ACU({
+      sheetDataByKey: { sheet_a: sheetA },
+      createdAt: 30,
+    });
+
+    expect(swipePatchAppliedBeforeSave).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('null-row disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(oldMessage.TavernDB_ACU_IsolatedData).toEqual(beforeIsolated);
+    expect(oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(oldSwipeState);
+  });
+
+  it('commitCurrentFloorTemplateScopeOnly：保存等待期间原地复用数组切到新聊天并失败时，不覆盖新聊天 guide/scope 且不做补偿保存', async () => {
+    const scopeOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheetA, sheet_b: sheetB } as any;
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天首楼' });
+    const newChatScope = { version: 1, tag: 'new-chat-scope' };
+    const newChatGuide = { version: 2, tag: 'new-chat-guide' };
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      mocks.scopeContainer = newChatScope;
+      mocks.guideContainer = newChatGuide;
+      throw new Error('scope-only save broken');
+    });
+
+    const result = await commitCurrentFloorTemplateScopeOnly_ACU({
+      baselineData: scopeOnlyData,
+      candidateData: structuredClone(scopeOnlyData),
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' } },
+      templateSource: scopeOnlyData,
+      createdAt: 30,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('scope-only save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.scopeContainer).toBe(newChatScope);
+    expect(mocks.guideContainer).toBe(newChatGuide);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('commitCurrentFloorTemplateScopeOnly：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚 guide/scope 并执行补偿保存', async () => {
+    const scopeOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheetA, sheet_b: sheetB } as any;
+    const prevScope = structuredClone(mocks.scopeContainer);
+    const prevGuide = structuredClone(mocks.guideContainer);
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天首楼' });
+    mocks.setGuide.mockImplementationOnce(() => {
+      mocks.scopeContainer = { version: 1, tag: 'mutated-scope' };
+      mocks.guideContainer = { version: 2, tag: 'mutated-guide' };
+      return true;
+    });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('scope-only disk full');
+    });
+
+    const result = await commitCurrentFloorTemplateScopeOnly_ACU({
+      baselineData: scopeOnlyData,
+      candidateData: structuredClone(scopeOnlyData),
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' } },
+      templateSource: scopeOnlyData,
+      createdAt: 30,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('scope-only disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(mocks.scopeContainer).toEqual(prevScope);
+    expect(mocks.guideContainer).toEqual(prevGuide);
+  });
+
+  it('commitCurrentFloorTemplateChanges（主分支）：保存等待期间原地复用数组切到新聊天并失败时，不污染新聊天且不做补偿保存', async () => {
+    seedFrame({ logEntries: [] });
+    const newChatScope = { version: 1, tag: 'new-chat-scope' };
+    const newChatGuide = { version: 2, tag: 'new-chat-guide' };
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      mocks.scopeContainer = newChatScope;
+      mocks.guideContainer = newChatGuide;
+      throw new Error('template-main save broken');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-main save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.scopeContainer).toBe(newChatScope);
+    expect(mocks.guideContainer).toBe(newChatGuide);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('commitCurrentFloorTemplateChanges（主分支）：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚并执行补偿保存', async () => {
+    const oldMessage = seedFrame({ logEntries: [] });
+    const beforeIsolated = structuredClone(oldMessage.TavernDB_ACU_IsolatedData);
+    const prevScope = structuredClone(mocks.scopeContainer);
+    const prevGuide = structuredClone(mocks.guideContainer);
+    mocks.setGuide.mockImplementationOnce(() => {
+      mocks.scopeContainer = { version: 1, tag: 'mutated-scope' };
+      mocks.guideContainer = { version: 2, tag: 'mutated-guide' };
+      return true;
+    });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('template-main disk full');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] } }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-main disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(oldMessage.TavernDB_ACU_IsolatedData).toEqual(beforeIsolated);
+    expect(mocks.scopeContainer).toEqual(prevScope);
+    expect(mocks.guideContainer).toEqual(prevGuide);
+  });
+
+  it('commitCurrentFloorTemplateChanges（pristine_without_checkpoint 分支）：保存等待期间切到新聊天并失败时，不污染新聊天且不做补偿保存', async () => {
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天空壳首楼' });
+    const newSheet = { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] };
+    const templateSnapshot = { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet };
+    const newChatScope = { version: 1, tag: 'new-chat-scope' };
+    const newChatGuide = { version: 2, tag: 'new-chat-guide' };
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      mocks.scopeContainer = newChatScope;
+      mocks.guideContainer = newChatGuide;
+      throw new Error('template-pristine save broken');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet },
+      templateSource: templateSnapshot,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-pristine save broken');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.scopeContainer).toBe(newChatScope);
+    expect(mocks.guideContainer).toBe(newChatGuide);
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('commitCurrentFloorTemplateChanges（pristine_without_checkpoint 分支）：仍在原聊天（含仅切换隔离标识）保存失败时，照常回滚并执行补偿保存', async () => {
+    const oldMessage: any = { is_user: false, name: '艾莉丝', mes: '原聊天空壳首楼' };
+    mocks.chat.push(oldMessage);
+    const prevScope = structuredClone(mocks.scopeContainer);
+    const prevGuide = structuredClone(mocks.guideContainer);
+    const newSheet = { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] };
+    const templateSnapshot = { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet };
+    mocks.setGuide.mockImplementationOnce(() => {
+      mocks.scopeContainer = { version: 1, tag: 'mutated-scope' };
+      mocks.guideContainer = { version: 2, tag: 'mutated-guide' };
+      return true;
+    });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      mocks.isolationKey = 'iso-switched';
+      throw new Error('template-pristine disk full');
+    });
+
+    const result = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { mate: { type: 'chatSheets', version: 1 }, sheet_new: newSheet },
+      templateSource: templateSnapshot,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('template-pristine disk full');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(2);
+    expect(oldMessage.TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(mocks.scopeContainer).toEqual(prevScope);
+    expect(mocks.guideContainer).toEqual(prevGuide);
+  });
+
+  it('B4：persistNullRowCleanupShards 等锁期间原地复用数组切到新聊天时，零写入且不保存新聊天', async () => {
+    seedFrame({ logEntries: [] });
+    const newChatFrame = {
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA } },
+      headRevision: 'new-chat-rev',
+      logEntries: [],
+    };
+    const newChatSnapshot = [{
+      is_user: false,
+      name: '鲍勃',
+      mes: '新聊天首楼',
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: newChatFrame } },
+    }];
+    mocks.runTransaction.mockImplementationOnce(async (_options: any, task: any) => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return task({
+        baseRevision: 'runtime-v1:test',
+        assertFresh: vi.fn(),
+        runCommit: mocks.runCommit,
+      });
+    });
+
+    const result = await persistNullRowCleanupShards_ACU({
+      sheetDataByKey: { sheet_a: sheetA },
+      createdAt: 30,
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('B4：commitCurrentFloorTemplateScopeOnly 等锁期间切到新聊天（未传 expectedChatIdentity）时，拒绝写入且不覆盖新聊天', async () => {
+    const scopeOnlyData = { mate: { type: 'chatSheets', version: 1 }, sheet_a: sheetA, sheet_b: sheetB } as any;
+    mocks.chat.push({ is_user: false, name: '艾莉丝', mes: '原聊天首楼' });
+    const newChatSnapshot = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼' }];
+    mocks.runTransaction.mockImplementationOnce(async (_options: any, task: any) => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return task({
+        baseRevision: 'runtime-v1:test',
+        assertFresh: vi.fn(),
+        runCommit: mocks.runCommit,
+      });
+    });
+
+    const result = await commitCurrentFloorTemplateScopeOnly_ACU({
+      baselineData: scopeOnlyData,
+      candidateData: structuredClone(scopeOnlyData),
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' } },
+      templateSource: scopeOnlyData,
+      createdAt: 30,
+    });
+
+    expect(result.saved).toBe(false);
+    expect(result.error).toContain('目标聊天已切换');
+    expect(mocks.setGuide).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('B4：commitCurrentFloorTemplateChanges 等锁期间与异步准备（replay await）期间切到新聊天（未传 expectedChatIdentity）时，均在写入前拦截', async () => {
+    const newSheet = { ...sheetB, uid: 'sheet_new', name: '新增表', content: [['row_id', 'value']] };
+    const newChatFrame = {
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } },
+      headRevision: 'new-chat-rev',
+      logEntries: [],
+    };
+    const newChatSnapshot = [{
+      is_user: false,
+      name: '鲍勃',
+      mes: '新聊天首楼',
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: newChatFrame } },
+    }];
+
+    // (1) 等锁期间切换聊天
+    seedFrame({ logEntries: [] });
+    mocks.runTransaction.mockImplementationOnce(async (_options: any, task: any) => {
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return task({
+        baseRevision: 'runtime-v1:test',
+        assertFresh: vi.fn(),
+        runCommit: mocks.runCommit,
+      });
+    });
+    const r1 = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+    expect(r1.saved).toBe(false);
+    expect(r1.error).toContain('目标聊天已切换');
+    expect(mocks.setGuide).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+
+    // (2) 异步准备（loadReplayDetailed await）期间切换聊天
+    mocks.chatIdentity = 'chat-old';
+    seedFrame({ logEntries: [] });
+    mocks.loadReplayDetailed.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new-after-replay';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChatSnapshot));
+      return { baseKind: 'full_checkpoint', data: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } };
+    });
+    const r2 = await commitCurrentFloorTemplateChanges_ACU({
+      isolationKey: '',
+      createdAt: 30,
+      sheetChanges: [{ kind: 'introduction', sheetKey: 'sheet_new', sheetData: newSheet }],
+      guideData: { sheet_a: { name: 'A' }, sheet_b: { name: 'B' }, sheet_new: { name: '新增表' } },
+    });
+    expect(r2.saved).toBe(false);
+    expect(r2.error).toContain('目标聊天已切换');
+    expect(mocks.setGuide).not.toHaveBeenCalled();
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChatSnapshot);
+  });
+
+  it('补充项：demoteTemplateOnlyRootToScopeOnly 写前切聊天拒绝写入，保存期间切聊天失败不回滚污染新聊天真实 swipe', async () => {
+    const headerSheet = { ...sheetB, uid: 'b', name: 'B', content: [['row_id', 'value']] };
+    const headerOnlyData = { mate: { type: 'acu' }, sheet_b: headerSheet };
+    const oldSwipeState = { '': { version: 2, slot: 0, bodyFingerprint: 'fnv1a:old-demote', head: 'h-demote' } };
+    const newSwipeState = { '': { version: 2, slot: 1, bodyFingerprint: 'fnv1a:new-demote', head: 'h-new' } };
+
+    // (1) replay 异步准备期间切聊天 -> 写入前拦下，零保存
+    const root1 = seedFrame({
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: headerOnlyData },
+      headRevision: 'h-demote',
+      logEntries: [],
+      perSheetCheckpoints: undefined,
+      manualRefillProgress: undefined,
+    });
+    const newChat1 = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼', [NATIVE_SWIPE_TABLE_FIELD_ACU]: structuredClone(newSwipeState) }];
+    mocks.loadReplayDetailed.mockImplementationOnce(async () => {
+      mocks.chatIdentity = 'chat-new-1';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChat1));
+      return { baseKind: 'full_checkpoint', data: headerOnlyData };
+    });
+    const res1 = await demoteTemplateOnlyRootToScopeOnly_ACU({ isolationKey: '' });
+    expect(res1.ok).toBe(false);
+    expect(res1.reason).toContain('聊天已切换');
+    expect(mocks.saveChatStrict).not.toHaveBeenCalled();
+    expect(mocks.chat).toEqual(newChat1);
+    expect(root1.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeDefined();
+
+    // (2) 保存等待期间原地复用数组切到新聊天并失败 -> 不回滚覆盖新聊天真实 swipe
+    mocks.chatIdentity = 'chat-old';
+    const root2 = seedFrame({
+      checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: headerOnlyData },
+      headRevision: 'h-demote',
+      logEntries: [],
+      perSheetCheckpoints: undefined,
+      manualRefillProgress: undefined,
+    });
+    root2[NATIVE_SWIPE_TABLE_FIELD_ACU] = structuredClone(oldSwipeState);
+    const newChat2 = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼', [NATIVE_SWIPE_TABLE_FIELD_ACU]: structuredClone(newSwipeState) }];
+    let swipePatchApplied = false;
+    mocks.loadReplayDetailed.mockResolvedValueOnce({ baseKind: 'full_checkpoint', data: headerOnlyData });
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      swipePatchApplied = root2[NATIVE_SWIPE_TABLE_FIELD_ACU] === undefined;
+      mocks.chatIdentity = 'chat-new-2';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChat2));
+      throw new Error('demote save broken');
+    });
+
+    const res2 = await demoteTemplateOnlyRootToScopeOnly_ACU({ isolationKey: '' });
+    expect(swipePatchApplied).toBe(true);
+    expect(res2.ok).toBe(false);
+    expect(res2.reason).toContain('demote save broken');
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.chat).toEqual(newChat2);
+    expect(mocks.chat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(newSwipeState);
+  });
+
+  it('补充项：persistTableMutationLogBatchV2 保存等待期间切到新聊天并失败时，不回滚污染新聊天真实 swipe', async () => {
+    const oldSwipeState = { '': { version: 2, slot: 0, bodyFingerprint: 'fnv1a:old-batch', head: '3:existing' } };
+    const newSwipeState = { '': { version: 2, slot: 1, bodyFingerprint: 'fnv1a:new-batch', head: 'h-new' } };
+    const oldMessage = seedFrame({ logEntries: [] });
+    oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] = structuredClone(oldSwipeState);
+    const newChat = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼', [NATIVE_SWIPE_TABLE_FIELD_ACU]: structuredClone(newSwipeState) }];
+    let swipePatchApplied = false;
+
+    mocks.saveChatStrict.mockImplementationOnce(async () => {
+      swipePatchApplied = oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] === undefined;
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChat));
+      throw new Error('batch save broken');
+    });
+
+    await expect(persistTableMutationLogBatchV2_ACU({
+      source: 'system',
+      targets: [{
+        targetMessageIndex: 0,
+        afterData: { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } as any,
+        operations: [{ kind: 'sheet_replace', sheetKey: 'sheet_a', sheet: sheetA, reason: 'system' }],
+        filledSheetKeys: ['sheet_a'],
+        changedSheetKeys: ['sheet_a'],
+      }],
+      transactionContext: makeTransaction(),
+      assumeCommitLock: true,
+    })).rejects.toThrow('batch save broken');
+
+    expect(swipePatchApplied).toBe(true);
+    expect(mocks.saveChatStrict).toHaveBeenCalledTimes(1);
+    expect(mocks.chat).toEqual(newChat);
+    expect(mocks.chat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(newSwipeState);
+  });
+
+  it('补充项：persistTableSheetCheckpointV2 保存等待期间切到新聊天并失败时，不回滚污染新聊天真实 swipe', async () => {
+    const oldSwipeState = { '': { version: 2, slot: 0, bodyFingerprint: 'fnv1a:old-sheet-cp', head: '3:existing' } };
+    const newSwipeState = { '': { version: 2, slot: 1, bodyFingerprint: 'fnv1a:new-sheet-cp', head: 'h-new' } };
+    const oldMessage = seedFrame({ logEntries: [] });
+    oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] = structuredClone(oldSwipeState);
+    const newChat = [{ is_user: false, name: '鲍勃', mes: '新聊天首楼', [NATIVE_SWIPE_TABLE_FIELD_ACU]: structuredClone(newSwipeState) }];
+    let swipePatchApplied = false;
+
+    mocks.saveChat.mockImplementationOnce(async () => {
+      swipePatchApplied = oldMessage[NATIVE_SWIPE_TABLE_FIELD_ACU] === undefined;
+      mocks.chatIdentity = 'chat-new';
+      mocks.chat.splice(0, mocks.chat.length, ...structuredClone(newChat));
+      throw new Error('sheet checkpoint save broken');
+    });
+
+    await expect(persistTableSheetCheckpointV2_ACU({
+      targetMessageIndex: 0,
+      sheetKey: 'sheet_a',
+      sheetData: sheetA,
+      reason: 'manual',
+      createdAt: 30,
+      transactionContext: makeTransaction(),
+      assumeCommitLock: true,
+    })).rejects.toThrow('sheet checkpoint save broken');
+
+    expect(swipePatchApplied).toBe(true);
+    expect(mocks.saveChat).toHaveBeenCalledTimes(1);
+    expect(mocks.chat).toEqual(newChat);
+    expect(mocks.chat[0][NATIVE_SWIPE_TABLE_FIELD_ACU]).toEqual(newSwipeState);
+  });
 });

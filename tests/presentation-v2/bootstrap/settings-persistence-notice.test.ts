@@ -6,9 +6,12 @@ const harness = vi.hoisted(() => ({
   exportBackup: vi.fn(() => true),
   rescueChecked: false,
   refreshRescue: vi.fn(async () => undefined),
+  flushLocalCacheNotice: vi.fn(() => false),
 }));
 
 vi.mock('../../../src/service/settings/settings-persistence-status', () => ({
+  subscribeLocalConfigRepair_ACU: () => vi.fn(),
+  flushPendingLocalConfigCacheUnavailableNotice_ACU: () => harness.flushLocalCacheNotice(),
   getSettingsPersistenceState_ACU: () => harness.state,
   subscribeSettingsPersistence_ACU: (listener: (state: string) => void) => {
     harness.listeners.add(listener);
@@ -31,7 +34,6 @@ vi.mock('../../../src/presentation-v2/composables/useSettingsRescue', async () =
 
 import { __resetNoticeHubForTests_ACU, getNoticeHubSnapshot_ACU, notifyNoticeSettingsChanged_ACU, runNoticeTaskAction_ACU } from '../../../src/shared/notice-hub';
 import { settingsRescueCandidate_ACU } from '../../../src/presentation-v2/composables/useSettingsRescue';
-import { _resetProfileRecoveryState_ACU, setProfileRecoveryCodes_ACU } from '../../../src/service/settings/profile-recovery-state';
 import {
   installSettingsPersistenceNotice_ACU,
   _resetSettingsPersistenceNotice_ACU,
@@ -48,11 +50,11 @@ beforeEach(() => {
   harness.exportBackup.mockClear();
   harness.rescueChecked = false;
   harness.refreshRescue.mockClear();
+  harness.flushLocalCacheNotice.mockClear();
 });
 
 afterEach(() => {
   _resetSettingsPersistenceNotice_ACU();
-  _resetProfileRecoveryState_ACU();
   harness.listeners.clear();
   (settingsRescueCandidate_ACU as any).value = null;
 });
@@ -129,23 +131,8 @@ describe('settings-persistence-notice', () => {
     expect(harness.refreshRescue).toHaveBeenCalledTimes(2);
   });
 
-  it('配置档待选择时登记不可关闭的 error 提示并带结构化码，查看按钮导航至 data-mgmt，选择后结束', async () => {
-    const openShell = vi.fn();
-    installSettingsPersistenceNotice_ACU({ openShell });
-    setProfileRecoveryCodes_ACU(['alpha']);
-    const tasks = getNoticeHubSnapshot_ACU().tasks;
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({
-      feature: '配置档',
-      kind: 'error',
-      code: 'CONFIG_PROFILE_RECOVERY_REQUIRED',
-      busy: false,
-      dismissible: false,
-    });
-    await runNoticeTaskAction_ACU(tasks[0].id);
-    expect(openShell).toHaveBeenCalledOnce();
-    expect(openShell).toHaveBeenCalledWith('data-mgmt');
-    setProfileRecoveryCodes_ACU(null);
-    expect(getNoticeHubSnapshot_ACU().tasks).toHaveLength(0);
+  it('安装时补发尚未显示的本地副本不可用提醒', () => {
+    installSettingsPersistenceNotice_ACU();
+    expect(harness.flushLocalCacheNotice).toHaveBeenCalledTimes(1);
   });
 });

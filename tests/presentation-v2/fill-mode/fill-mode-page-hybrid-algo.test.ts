@@ -4,13 +4,90 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { nextTick } from 'vue';
-import { FILL_MODE_INTROS, fillModeCopy } from '../../../src/presentation-v2/copy/fill-mode-copy';
 import type { FillMode_ACU } from '../../../src/service/fill-mode/fill-mode-preferences';
 import type { SetChatFillModeOptions_ACU, SetChatFillModeResult_ACU } from '../../../src/service/fill-mode/fill-mode-chat-switch';
 import type { HybridAlgoReadiness_ACU } from '../../../src/service/fill-mode/fill-mode-reconcile';
 
+const h = vi.hoisted(() => ({
+  settings: {} as any,
+  tableData: {
+    sheet_chronicle: { name: '纪要表', content: [['row_id', '纪要', '召回标签']] },
+  } as any,
+  currentMode: 'hybrid_algo' as FillMode_ACU,
+  currentHybridAlgoReadiness: { status: 'ready' } as HybridAlgoReadiness_ACU,
+  saveSettings: vi.fn(),
+  setGlobalPlotEnabled: vi.fn(),
+  setZeroTkOccupyMode: vi.fn(),
+  fetchAvailableModels: vi.fn(async () => ({ success: true, models: [] })),
+  setCurrentChatFillMode: vi.fn(
+    async (mode: FillMode_ACU, _options: SetChatFillModeOptions_ACU = {}): Promise<SetChatFillModeResult_ACU> => ({
+      ok: true,
+      mode,
+      changed: false,
+    }),
+  ),
+  retryClassicEnable: vi.fn(async () => ({ status: 'ready' })),
+  retryHybridAlgoEnable: vi.fn(async (): Promise<HybridAlgoReadiness_ACU> => ({ status: 'ready' })),
+}));
+
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  get settings_ACU() { return h.settings; },
+  currentChatFileIdentifier_ACU: 'chat-hybrid-ui',
+  get currentJsonTableData_ACU() { return h.tableData; },
+  getCurrentIsolationKey_ACU: () => '',
+  coreApisAreReady_ACU: true,
+}));
+vi.mock('../../../src/service/settings/settings-service', () => ({
+  saveSettings_ACU: (...args: any[]) => h.saveSettings(...args),
+  setGlobalPlotEnabled_ACU: (...args: any[]) => h.setGlobalPlotEnabled(...args),
+  setZeroTkOccupyMode_ACU: (...args: any[]) => h.setZeroTkOccupyMode(...args),
+}));
+vi.mock('../../../src/service/ai/ai-service', () => ({
+  getConnectionManagerProfiles_ACU: () => [],
+  fetchAvailableModels_ACU: (...args: any[]) => h.fetchAvailableModels(...args),
+}));
+vi.mock('../../../src/service/fill-mode/fill-mode-chat-record', async () => {
+  const prefs = await vi.importActual<typeof import('../../../src/service/fill-mode/fill-mode-preferences')>(
+    '../../../src/service/fill-mode/fill-mode-preferences',
+  );
+  return {
+    resolveCurrentChatFillMode_ACU: () => ({
+      mode: h.currentMode,
+      source: 'chat_record',
+      recordStatus: 'recorded',
+      preferences: prefs.readFillModePreferences_ACU(),
+    }),
+    isClassicModeActiveForCurrentChat_ACU: () => h.currentMode === 'classic',
+    isHybridAlgoModeActiveForCurrentChat_ACU: () => h.currentMode === 'hybrid_algo',
+  };
+});
+vi.mock('../../../src/service/fill-mode/fill-mode-chat-switch', () => ({
+  setCurrentChatFillMode_ACU: (mode: FillMode_ACU, options?: SetChatFillModeOptions_ACU) =>
+    h.setCurrentChatFillMode(mode, options),
+}));
+vi.mock('../../../src/service/fill-mode/fill-mode-reconcile', () => ({
+  getClassicReadinessForCurrentChat_ACU: () => (h.currentMode === 'classic' ? { status: 'ready' } : { status: 'not_classic' }),
+  retryClassicEnableForCurrentChat_ACU: (...args: any[]) => h.retryClassicEnable(...args),
+  getHybridAlgoReadinessForCurrentChat_ACU: () => h.currentHybridAlgoReadiness,
+  retryHybridAlgoEnableForCurrentChat_ACU: () => h.retryHybridAlgoEnable(),
+}));
+
+import { nextTick } from 'vue';
+import * as profileRepo from '../../../src/data/repositories/profile-repo';
+import * as mount from '../../../src/presentation-v2/bootstrap/mount';
+import { __resetSfcStyleRuntimeForTests } from '../../../src/presentation-v2/build/sfc-style-runtime';
+import { FILL_MODE_INTROS, fillModeCopy } from '../../../src/presentation-v2/copy/fill-mode-copy';
+import { __resetPersistenceForTests } from '../../../src/presentation-v2/stores/persistence';
+import { __resetThemeInjectorForTests } from '../../../src/presentation-v2/theme/theme-injector';
+
 const STORAGE_KEY = 'acu_v2_ui_state';
+
+function resetGlobalMeta() {
+  for (const key of Object.keys(profileRepo.globalMeta_ACU)) {
+    delete profileRepo.globalMeta_ACU[key];
+  }
+  Object.assign(profileRepo.globalMeta_ACU, profileRepo.buildDefaultGlobalMeta_ACU());
+}
 
 function createSettings() {
   return {
@@ -36,95 +113,69 @@ interface MountFillModePageOptions {
 }
 
 async function mountFillModePage(opts: MountFillModePageOptions = {}) {
-  vi.resetModules();
+  mount.__resetAcuV2MountForTests();
+  __resetPersistenceForTests();
+  __resetThemeInjectorForTests();
+  __resetSfcStyleRuntimeForTests();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
+  localStorage.clear();
   localStorage.setItem(STORAGE_KEY, JSON.stringify({
     uiTierV2: { tier: 'high' },
     router: { activePageId: 'fill-mode' },
   }));
 
-  let currentMode: FillMode_ACU = opts.initialMode ?? 'hybrid_algo';
-  let currentHybridAlgoReadiness: HybridAlgoReadiness_ACU = opts.hybridAlgoReadiness ?? (
-    currentMode === 'hybrid_algo' ? { status: 'ready' } : { status: 'not_hybrid_algo' }
+  h.currentMode = opts.initialMode ?? 'hybrid_algo';
+  h.currentHybridAlgoReadiness = opts.hybridAlgoReadiness ?? (
+    h.currentMode === 'hybrid_algo' ? { status: 'ready' } : { status: 'not_hybrid_algo' }
   );
-  const settings = createSettings();
+  h.settings = createSettings();
+  h.tableData = {
+    sheet_chronicle: { name: '纪要表', content: [['row_id', '纪要', '召回标签']] },
+  };
+  h.saveSettings = vi.fn();
+  h.setGlobalPlotEnabled = vi.fn();
+  h.setZeroTkOccupyMode = vi.fn();
+  h.fetchAvailableModels = vi.fn(async () => ({ success: true, models: [] }));
+  h.retryClassicEnable = vi.fn(async () => ({ status: 'ready' }));
+
   const saveGlobalMeta = vi.fn(() => true);
 
   const setCurrentChatFillMode = vi.fn(async (mode: FillMode_ACU, options: SetChatFillModeOptions_ACU = {}): Promise<SetChatFillModeResult_ACU> => {
     if (opts.onSelectMode) {
       const res = await opts.onSelectMode(mode, options);
       if (res.ok) {
-        currentMode = res.mode;
-        currentHybridAlgoReadiness = currentMode === 'hybrid_algo' ? { status: 'ready' } : { status: 'not_hybrid_algo' };
+        h.currentMode = res.mode;
+        h.currentHybridAlgoReadiness = h.currentMode === 'hybrid_algo' ? { status: 'ready' } : { status: 'not_hybrid_algo' };
       }
       return res;
     }
-    const changed = mode !== currentMode;
-    currentMode = mode;
-    currentHybridAlgoReadiness = currentMode === 'hybrid_algo' ? { status: 'ready' } : { status: 'not_hybrid_algo' };
+    const changed = mode !== h.currentMode;
+    h.currentMode = mode;
+    h.currentHybridAlgoReadiness = h.currentMode === 'hybrid_algo' ? { status: 'ready' } : { status: 'not_hybrid_algo' };
     return { ok: true, mode, changed };
   });
 
   const retryHybridAlgoEnable = vi.fn(async (): Promise<HybridAlgoReadiness_ACU> => {
     if (opts.onRetryHybridAlgo) {
-      currentHybridAlgoReadiness = await opts.onRetryHybridAlgo();
-      return currentHybridAlgoReadiness;
+      h.currentHybridAlgoReadiness = await opts.onRetryHybridAlgo();
+      return h.currentHybridAlgoReadiness;
     }
-    currentHybridAlgoReadiness = { status: 'ready' };
-    return currentHybridAlgoReadiness;
+    h.currentHybridAlgoReadiness = { status: 'ready' };
+    return h.currentHybridAlgoReadiness;
   });
 
-  vi.doMock('../../../src/service/runtime/state-manager', () => ({
-    settings_ACU: settings,
-    currentChatFileIdentifier_ACU: 'chat-hybrid-ui',
-    currentJsonTableData_ACU: {
-      sheet_chronicle: { name: '纪要表', content: [['row_id', '纪要', '召回标签']] },
-    },
-    getCurrentIsolationKey_ACU: () => '',
-    coreApisAreReady_ACU: true,
-  }));
-  vi.doMock('../../../src/service/settings/settings-service', () => ({
-    saveSettings_ACU: vi.fn(),
-    setGlobalPlotEnabled_ACU: vi.fn(),
-    setZeroTkOccupyMode_ACU: vi.fn(),
-  }));
-  vi.doMock('../../../src/service/ai/ai-service', () => ({
-    getConnectionManagerProfiles_ACU: () => [],
-    fetchAvailableModels_ACU: vi.fn(async () => ({ success: true, models: [] })),
-  }));
-  vi.doMock('../../../src/service/fill-mode/fill-mode-chat-record', async () => {
-    const prefs = await import('../../../src/service/fill-mode/fill-mode-preferences');
-    return {
-      resolveCurrentChatFillMode_ACU: () => ({
-        mode: currentMode,
-        source: 'chat_record',
-        recordStatus: 'recorded',
-        preferences: prefs.readFillModePreferences_ACU(),
-      }),
-      isClassicModeActiveForCurrentChat_ACU: () => currentMode === 'classic',
-      isHybridAlgoModeActiveForCurrentChat_ACU: () => currentMode === 'hybrid_algo',
-    };
-  });
-  vi.doMock('../../../src/service/fill-mode/fill-mode-chat-switch', () => ({
-    setCurrentChatFillMode_ACU: setCurrentChatFillMode,
-  }));
-  vi.doMock('../../../src/service/fill-mode/fill-mode-reconcile', () => ({
-    getClassicReadinessForCurrentChat_ACU: () => (currentMode === 'classic' ? { status: 'ready' } : { status: 'not_classic' }),
-    retryClassicEnableForCurrentChat_ACU: vi.fn(async () => ({ status: 'ready' })),
-    getHybridAlgoReadinessForCurrentChat_ACU: () => currentHybridAlgoReadiness,
-    retryHybridAlgoEnableForCurrentChat_ACU: retryHybridAlgoEnable,
-  }));
+  h.setCurrentChatFillMode = setCurrentChatFillMode;
+  h.retryHybridAlgoEnable = retryHybridAlgoEnable;
 
-  const profileRepo = await import('../../../src/data/repositories/profile-repo');
+  resetGlobalMeta();
   vi.spyOn(profileRepo, 'saveGlobalMeta_ACU').mockImplementation(saveGlobalMeta);
   profileRepo.globalMeta_ACU.formFillPreferencesGlobal = {
     schemaVersion: 1,
-    selectedMode: opts.preferredMode ?? currentMode,
+    selectedMode: opts.preferredMode ?? h.currentMode,
     classic: { recentChronicleRows: 15 },
     vector: { resultCount: 30, minScore: 0.35, candidateLimit: 200 },
     hybridAlgo: {
-      resultCount: 20,
       recentFixedCount: 2,
       minRelevance: 0.18,
       mmrPenalty: 0.78,
@@ -132,7 +183,6 @@ async function mountFillModePage(opts: MountFillModePageOptions = {}) {
     },
   };
 
-  const mount = await import('../../../src/presentation-v2/bootstrap/mount');
   await mount.openAcuV2App();
   await new Promise(r => setTimeout(r, 0));
   await nextTick();
@@ -144,7 +194,7 @@ async function mountFillModePage(opts: MountFillModePageOptions = {}) {
     setCurrentChatFillMode,
     retryHybridAlgoEnable,
     setHybridAlgoReadiness(next: HybridAlgoReadiness_ACU) {
-      currentHybridAlgoReadiness = next;
+      h.currentHybridAlgoReadiness = next;
     },
   };
 }
@@ -190,11 +240,19 @@ beforeEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  resetGlobalMeta();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  mount.__resetAcuV2MountForTests();
+  await new Promise(r => setTimeout(r, 0));
+  __resetPersistenceForTests();
+  __resetThemeInjectorForTests();
+  __resetSfcStyleRuntimeForTests();
+  resetGlobalMeta();
   document.body.innerHTML = '';
   document.head.innerHTML = '';
+  localStorage.clear();
 });
 
 describe('FillModePage · 混合算法召回', () => {
@@ -241,8 +299,8 @@ describe('FillModePage · 混合算法召回', () => {
     expect(mmrPenaltyInput).not.toBeNull();
 
     expect({ value: resultCountInput.value, min: resultCountInput.min, max: resultCountInput.max, step: resultCountInput.step })
-      .toEqual({ value: '20', min: '1', max: '200', step: '1' });
-    expect(page!.textContent || '').toContain('默认 20 条');
+      .toEqual({ value: '30', min: '1', max: '200', step: '1' });
+    expect(page!.textContent || '').toContain('默认 30 条');
     expect({ value: recentFixedInput.value, min: recentFixedInput.min, max: recentFixedInput.max, step: recentFixedInput.step })
       .toEqual({ value: '2', min: '0', max: '50', step: '1' });
     expect(page!.textContent || '').toContain('倒数第 2、3 条');
@@ -507,6 +565,7 @@ describe('FillModePage · 混合算法召回', () => {
     const toggleWrap = document.querySelector('[data-acu-hybrid-algo-decision-toggle="1"]');
     expect(toggleWrap).not.toBeNull();
     expect(document.querySelector('[data-acu-hybrid-algo-decision-privacy="1"]')).toBeNull();
+    expect(document.querySelector('[data-acu-hybrid-algo-decision-field="batchConcurrency"]')).toBeNull();
 
     // 点击开启开关
     const toggleBtn = toggleWrap!.querySelector('button') ?? toggleWrap as HTMLElement;
@@ -533,6 +592,7 @@ describe('FillModePage · 混合算法召回', () => {
       minScore: 2,
       coarseThreshold: 120,
       fineTopK: 40,
+      batchConcurrency: 3,
     });
     // 切换协议到 OpenAI-compatible Decisions，默认端点与模型自动联动切换
     const protocolTrigger = document.querySelector<HTMLButtonElement>(
@@ -555,6 +615,12 @@ describe('FillModePage · 混合算法召回', () => {
     const fineTopKInput = document.querySelector<HTMLInputElement>(
       '[data-acu-hybrid-algo-decision-field="fineTopK"] input',
     );
+    const concurrencyInput = document.querySelector<HTMLInputElement>(
+      '[data-acu-hybrid-algo-decision-field="batchConcurrency"] input',
+    );
+    expect(concurrencyInput).toMatchObject({ type: 'number', min: '1', max: '3', step: '1', value: '3' });
+    concurrencyInput!.value = '1';
+    concurrencyInput!.dispatchEvent(new Event('change'));
     expect(coarseInput).not.toBeNull();
     expect(fineTopKInput).not.toBeNull();
     coarseInput!.value = '180';
@@ -571,6 +637,7 @@ describe('FillModePage · 混合算法召回', () => {
       model: 'gpt-6-luna',
       coarseThreshold: 180,
       fineTopK: 50,
+      batchConcurrency: 1,
     });
 
     // 切换请求方式到「酒馆宿主代理」并校验独立持久化
@@ -593,7 +660,10 @@ describe('FillModePage · 混合算法召回', () => {
       protocol: 'openai',
       transportMode: 'host_proxy',
       endpoint: 'https://api.openai.com/v1/decisions',
+      batchConcurrency: 1,
+      apiKey: 'AIza-demo-key',
     });
+    expect(concurrencyInput!.value).toBe('1');
     // 独立存储，不污染既有 formFillPreferencesGlobal.hybridAlgo 结构
     expect(profileRepo.globalMeta_ACU.formFillPreferencesGlobal?.hybridAlgo?.decisionScoring).toBeUndefined();
 

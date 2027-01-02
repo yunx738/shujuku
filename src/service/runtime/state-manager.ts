@@ -1,3 +1,4 @@
+import { getSelectedProfileCode_ACU } from '../../shared/profile-selection';
 import { isTakeoverEnabled_ACU } from '../../shared/takeover-control';
 /**
  * service/runtime/state-manager.ts — Re-export 门面
@@ -105,11 +106,17 @@ export const generationGate_ACU = {
   activeGenerations: [] as GenerationContext_ACU[],
 };
 
+// 仅在已有正文时短暂等待宿主确认这次点击；正常 armed 意图仍不按墙钟过期。
+const SEND_RECOVERY_WINDOW_MS_ACU = 250;
+let pendingSendRecoveryUntil_ACU = 0;
+
 export function markUserSendIntent_ACU() {
-  // 仅用于诊断；判定只看 armed 与生成上下文绑定。
   generationGate_ACU.lastUserSendIntentAt = Date.now();
-  // 宿主在途正文生成时会拒绝这次发送，意图不能留给之后无关的生成。
-  if (hasActiveContentGeneration_ACU()) return;
+  if (hasActiveContentGeneration_ACU()) {
+    // 早退未发 ENDED 与真正的在途生成在点击时不可区分。此时不清栈、不置位。
+    pendingSendRecoveryUntil_ACU = generationGate_ACU.lastUserSendIntentAt + SEND_RECOVERY_WINDOW_MS_ACU;
+    return;
+  }
   generationGate_ACU.userSendIntentArmed = true;
 }
 
@@ -120,6 +127,7 @@ export function isRecentUserSendIntent_ACU(context?: GenerationContext_ACU | nul
 
 /** 意图失效：清除未消费的 armed 与已绑定到 context 的意图。 */
 export function clearUserSendIntent_ACU(context?: GenerationContext_ACU | null) {
+  pendingSendRecoveryUntil_ACU = 0;
   generationGate_ACU.lastUserSendIntentAt = 0;
   generationGate_ACU.userSendIntentArmed = false;
   if (context) context.userSendIntent = false;
@@ -150,26 +158,49 @@ export function recordGenerationContext_ACU(type: any, params: any, dryRun: any)
   };
   // 只有会产生正文的生成消费发送意图；quiet/dryRun/自动触发保留给随后的正文生成。
   if (isContentGenerationContext_ACU(context)) {
-    context.userSendIntent = generationGate_ACU.userSendIntentArmed;
+    // 只有紧随点击的正文 STARTED 才兑现待恢复发送，保留插队的后台上下文。
+    const recovered = context.at < pendingSendRecoveryUntil_ACU;
+    pendingSendRecoveryUntil_ACU = 0;
+    if (recovered) discardContentGenerations_ACU();
+    context.userSendIntent = generationGate_ACU.userSendIntentArmed || recovered;
     generationGate_ACU.userSendIntentArmed = false;
   }
-  generationGate_ACU.activeGenerations.push(context);
+  // 宿主 dryRun 只通知开始，不派发 ENDED/STOPPED；不能占用配对栈。
+  if (!dryRun) generationGate_ACU.activeGenerations.push(context);
   generationGate_ACU.lastGeneration = context;
   return context;
+}
+
+/** 宿主两次派发会重建 params，按生成类型和后台属性反查，不能盲取插队的后台请求。 */
+export function getGenerationContextForCommands_ACU(type: any, params: any, dryRun: any): GenerationContext_ACU | undefined {
+  const active = generationGate_ACU.activeGenerations;
+  for (let i = active.length - 1; i >= 0; i--) {
+    const item = active[i];
+    if (item.type === type && Boolean(item.dryRun) === Boolean(dryRun)
+      && Boolean(item.params?.automatic_trigger) === Boolean(params?.automatic_trigger)
+      && isQuietLikeGeneration_ACU(type, item.params) === isQuietLikeGeneration_ACU(type, params)) return item;
+  }
+  return undefined;
+}
+
+function discardContentGenerations_ACU(): void {
+  generationGate_ACU.activeGenerations = generationGate_ACU.activeGenerations.filter(
+    item => !isContentGenerationContext_ACU(item),
+  );
 }
 
 /**
  * 宿主的 GENERATION_STOPPED 不携带 generation id，只能关闭最近一个未结束生成。
  * 这比让陈旧上下文持续污染下一次 GENERATION_ENDED 更安全。
  * 若丢弃的是正文生成，按宿主单正文互斥语义一并清理更早残留的正文上下文（如工具调用递归重入），
- * 同时严格保留仍在途的 quiet/dryRun/automatic_trigger 后台生成上下文。
+ * 同时严格保留仍在途的 quiet/automatic_trigger 后台生成上下文。
  */
 export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | null {
+  // ENDED / STOPPED 先于下一正文到达，说明在途期间的点击没有被接受。
+  pendingSendRecoveryUntil_ACU = 0;
   const discarded = generationGate_ACU.activeGenerations.pop() || null;
   if (discarded && isContentGenerationContext_ACU(discarded)) {
-    generationGate_ACU.activeGenerations = generationGate_ACU.activeGenerations.filter(
-      item => !isContentGenerationContext_ACU(item),
-    );
+    discardContentGenerations_ACU();
   }
   return discarded;
 }
@@ -181,6 +212,7 @@ export function discardLatestGenerationContext_ACU(): GenerationContext_ACU | nu
 export function discardGenerationContextBySeq_ACU(seq: number): GenerationContext_ACU | null {
   const index = generationGate_ACU.activeGenerations.findIndex(context => context.seq === seq);
   if (index < 0) return null;
+  if (isContentGenerationContext_ACU(generationGate_ACU.activeGenerations[index])) pendingSendRecoveryUntil_ACU = 0;
   return generationGate_ACU.activeGenerations.splice(index, 1)[0];
 }
 
@@ -224,7 +256,7 @@ function hasFreshUserGenerationTrigger_ACU(context?: GenerationContext_ACU | nul
 
 /**
  * 剧情推进门控原因：fresh_* 表示进入规划，其余为跳过原因。
- * plot_disabled：llm / crossfire 模式下剧情推进子开关关闭；fill_mode_no_plot：classic / vector 模式不推进剧情；
+ * plot_disabled：当前填表模式下剧情推进开关关闭（全模式可选，其中 classic / vector / hybrid_algo 默认关闭，llm / crossfire 默认开启）；fill_mode_no_plot：模式门控不允许或模式推导失败 fail-closed；
  * retrying：处于循环重试流程。
  * stale_user_message：最后一楼是已记录的用户发送，但已超出触发时间窗；
  * untracked_user_message：最后一楼是用户消息，但不是最近记录的那次发送。
@@ -301,12 +333,7 @@ export function shouldProcessSummaryVectorIndexForGeneration_ACU(type: any, para
  * 当本次消费的是正文生成时，一并清理更早残留的正文上下文，严格保留仍在途的后台生成上下文。
  */
 export function consumeGenerationContextForEnded_ACU(): GenerationContext_ACU | null {
-  const activeContext = generationGate_ACU.activeGenerations.pop();
-  if (activeContext && isContentGenerationContext_ACU(activeContext)) {
-    generationGate_ACU.activeGenerations = generationGate_ACU.activeGenerations.filter(
-      item => !isContentGenerationContext_ACU(item),
-    );
-  }
+  const activeContext = discardLatestGenerationContext_ACU();
   // lastGeneration 仅保留给旧调用方。已有受追踪生成全部消费后，不能重复使用最后一个
   // quiet 上下文，否则下一次无关 GENERATION_ENDED 会被持续误拦截。
   return activeContext || (generationGate_ACU.generationSeq === 0 ? generationGate_ACU.lastGeneration : null);
@@ -423,11 +450,11 @@ configureContextToolTransport_ACU(() => true);
 /**
  * 当前聊天的隔离槽位键。
  *
- * 标签隔离已退役：未开启时固定返回 ''。空串是默认槽，禁止 `if (!getCurrentIsolationKey_ACU())`
+ * 未选择旧档时返回 ''。空串是默认槽，禁止 `if (!getCurrentIsolationKey_ACU())`
  * 当作“当前没有隔离键 / 跳过写入”。
  */
 export function getCurrentIsolationKey_ACU() {
-    return settings_ACU.dataIsolationEnabled ? (settings_ACU.dataIsolationCode || '') : '';
+    return getSelectedProfileCode_ACU();
 }
 
 // ═══ Setter 函数 ═══

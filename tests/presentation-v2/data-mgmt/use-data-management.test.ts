@@ -3,20 +3,14 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
+async function loadFlow(options: {
+  chat?: any[];
+  sqliteMode?: boolean;
+  fillModeRecordStatus?: 'recorded' | 'absent' | 'invalid' | 'no_chat';
+  deferredSettingsPending?: boolean;
+} = {}) {
   vi.resetModules();
-  const settings: any = { dataIsolationCode: 'alpha', deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: options.sqliteMode ? 'sqlite' : 'native' };
-  const history = ['alpha', 'beta'];
-  const switchIsolation = vi.fn(async (code: string) => { settings.dataIsolationCode = code; });
-  const removeHistory = vi.fn((code: string) => history.splice(history.indexOf(code), 1));
-  const cleanupLegacyIsolation = vi.fn(async () => {
-    const removedCodes = [...history];
-    history.splice(0, history.length);
-    settings.dataIsolationCode = '';
-    settings.dataIsolationEnabled = false;
-    return { removedCodes, failedCodes: [], switchedToDefault: true };
-  });
-  const deleteGenerated = vi.fn(async () => undefined);
+  const settings: any = { deleteStartFloor: 1, deleteEndFloor: null, retainRecentLayers: 100, charCardPrompt: [], storageMode: options.sqliteMode ? 'sqlite' : 'native' };
   const applyTemplateScope = vi.fn();
   const overrideLatest = vi.fn(async () => 2);
   const deleteScoped = vi.fn(async () => ({ path: 'range' as const, deletedCount: 2 }));
@@ -24,15 +18,23 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const loadOrCreate = vi.fn(async () => undefined);
   const refreshMerged = vi.fn(async () => undefined);
   const cleanupWorldbook = vi.fn(async () => 1);
-  const scan = vi.fn(async () => [{ isolationKey: 'alpha', status: 'ok', requiresConfirmation: false, message: 'ok', isCurrentIsolation: true }]);
-  const prepare = vi.fn(async () => ({ planId: 'plan-1', status: 'recoverable_orphan_data_replace', isolationKey: 'alpha', requiresConfirmation: true, message: 'recover' }));
-  const commit = vi.fn(async () => ({ status: 'committed', planId: 'plan-1' }));
+  const reconcileFillMode = vi.fn(async () => ({
+    record: { recorded: true, mode: 'hybrid_algo' as const },
+    readiness: { status: 'not_classic' as const },
+    hybridAlgoReadiness: { status: 'ready' as const },
+  }));
+  const resolveFillMode = vi.fn(() => ({
+    mode: 'hybrid_algo' as const,
+    source: 'preferred' as const,
+    recordStatus: options.fillModeRecordStatus ?? 'recorded',
+    preferences: { preferences: { selectedMode: 'hybrid_algo' as const } },
+  }));
   const exportRawFrames = vi.fn(() => ({
     format: 'acu-v2-raw-frames-backup',
     version: 1,
     exportedAt: 1700000000000,
     chatIdentifier: 'chat',
-    isolationKey: settings.dataIsolationCode,
+    isolationKey: '',
     frameCount: 2,
     frames: [
       { messageIndex: 1, aiFloor: 1, storageFrame: { schemaVersion: 2 } },
@@ -40,9 +42,8 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
     ],
   }));
 
-  vi.doMock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat', currentJsonTableData_ACU: { sheet_a: {} }, getCurrentIsolationKey_ACU: () => settings.dataIsolationCode }));
-  vi.doMock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: applyTemplateScope, applyCombinedSettingsImport_ACU: vi.fn(), getDataIsolationHistory_ACU: () => [...history], removeDataIsolationHistory_ACU: removeHistory, saveSettings_ACU: vi.fn(), switchIsolationProfile_ACU: switchIsolation }));
-  vi.doMock('../../../src/service/settings/legacy-isolation-cleanup-service', () => ({ cleanupLegacyIsolationProfiles_ACU: cleanupLegacyIsolation }));
+  vi.doMock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: settings, currentChatFileIdentifier_ACU: 'chat', currentJsonTableData_ACU: { sheet_a: {} }, getCurrentIsolationKey_ACU: () => '' }));
+  vi.doMock('../../../src/service/settings/settings-service', () => ({ applyTemplateScopeForCurrentChat_ACU: applyTemplateScope, applyCombinedSettingsImport_ACU: vi.fn(), saveSettings_ACU: vi.fn() }));
   vi.doMock('../../../src/service/settings/settings-write-service', () => ({
     resetAllPromptsToDefault_ACU: vi.fn(() => ({ ok: true, code: 'ok', changed: true })),
     snapshotSettingsFields_ACU: vi.fn(() => ({})),
@@ -51,11 +52,14 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   vi.doMock('../../../src/service/chat/chat-service', () => ({ getChatArray_ACU: () => options.chat ?? [{ is_user: false }], deleteLocalDataWithScope_ACU: deleteScoped, isFullRangeDeletionRequest_ACU: () => false, overrideLatestLayerWithTemplateCore_ACU: overrideLatest }));
   vi.doMock('../../../src/service/table/table-service', () => ({ loadOrCreateJsonTableFromChatHistory_ACU: loadOrCreate }));
   vi.doMock('../../../src/service/worldbook/worldbook-cleanup', () => ({ cleanupWorldbookEntriesAfterDataDeletion_ACU: cleanupWorldbook }));
-  vi.doMock('../../../src/service/worldbook/pipeline', () => ({ deleteAllGeneratedEntries_ACU: deleteGenerated, refreshMergedDataAndNotify_ACU: refreshMerged }));
+  vi.doMock('../../../src/service/worldbook/pipeline', () => ({ refreshMergedDataAndNotify_ACU: refreshMerged }));
   vi.doMock('../../../src/service/table/storage-mode', () => ({ getCurrentStorageMode: () => (options.sqliteMode ? 'sqlite' : 'native'), isSqliteMode: () => options.sqliteMode === true }));
   vi.doMock('../../../src/service/table/table-storage-strategy', () => ({ reloadStorageProvider: reloadProvider }));
-  vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ scanV2IsolationDiagnostics_ACU: scan, prepareV2Recovery_ACU: prepare, commitPreparedV2Recovery_ACU: commit, exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
+  vi.doMock('../../../src/service/table/table-v2-recovery-service', () => ({ exportCurrentChatRawV2FramesBackup_ACU: exportRawFrames }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({ applyTemplateSnapshotToScope_ACU: vi.fn(), getDefaultTemplateSnapshot_ACU: vi.fn() }));
+  vi.doMock('../../../src/shared/settings-load-readiness', () => ({ isSettingsDeferredLoadPending_ACU: () => options.deferredSettingsPending === true }));
+  vi.doMock('../../../src/service/fill-mode/fill-mode-chat-record', () => ({ resolveCurrentChatFillMode_ACU: resolveFillMode }));
+  vi.doMock('../../../src/service/fill-mode/fill-mode-reconcile', () => ({ reconcileCurrentChatFillModeOnOpen_ACU: reconcileFillMode }));
 
   const { createPinia, setActivePinia } = await import('pinia');
   setActivePinia(createPinia());
@@ -67,89 +71,47 @@ async function loadFlow(options: { chat?: any[]; sqliteMode?: boolean } = {}) {
   const toastSuccess = vi.spyOn(toast, 'success').mockImplementation(() => {});
   const toastError = vi.spyOn(toast, 'error').mockImplementation(() => {});
   const toastWarning = vi.spyOn(toast, 'warning').mockImplementation(() => {});
-  return { flow: useDataManagement(), settings, history, switchIsolation, removeHistory, cleanupLegacyIsolation, deleteGenerated, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, scan, prepare, commit, exportRawFrames, toast, toastSuccess, toastError, toastWarning };
+  const toastInfo = vi.spyOn(toast, 'info').mockImplementation(() => {});
+  return { flow: useDataManagement(), settings, applyTemplateScope, overrideLatest, deleteScoped, reloadProvider, loadOrCreate, refreshMerged, cleanupWorldbook, exportRawFrames, reconcileFillMode, resolveFillMode, toast, toastSuccess, toastError, toastWarning, toastInfo };
 }
 
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('useDataManagement', () => {
-  it('隔离切换和历史删除保持当前隔离域状态一致', async () => {
+  it('已移除隔离切换、历史标识、配置档找回与旧隔离清理入口', async () => {
     const d = await loadFlow();
-    d.flow.refresh();
-    d.flow.isolationCode.value = 'gamma';
-    await d.flow.applyIsolation();
-    expect(d.switchIsolation).toHaveBeenCalledWith('gamma');
-    expect(d.flow.currentIsolationLabel.value).toBe('gamma');
-    await d.flow.removeHistory('beta');
-    expect(d.removeHistory).toHaveBeenCalledWith('beta');
-    await d.flow.removeHistory('gamma');
-    expect(d.switchIsolation).toHaveBeenLastCalledWith('');
-    expect(d.removeHistory).toHaveBeenCalledWith('gamma');
+    const flowAny = d.flow as Record<string, unknown>;
+    expect(flowAny.applyIsolation).toBeUndefined();
+    expect(flowAny.recoverProfileCode).toBeUndefined();
+    expect(flowAny.removeHistory).toBeUndefined();
+    expect(flowAny.cleanupLegacyIsolationProfiles).toBeUndefined();
+    expect(flowAny.deleteCurrentIsolationEntries).toBeUndefined();
+    expect(flowAny.isolationCode).toBeUndefined();
+    expect(flowAny.isolationHistory).toBeUndefined();
+    expect(flowAny.profileRecoveryCodes).toBeUndefined();
   });
 
-  it('隐藏入口对应的业务链路仍可独立执行', async () => {
+  it('隐藏入口对应的非隔离业务链路仍可独立执行', async () => {
     const d = await loadFlow();
     d.flow.refresh();
-    await d.flow.deleteCurrentIsolationEntries();
     await d.flow.overrideLatestLayerWithTemplate();
     await d.flow.deleteLocalData('current');
-    expect(d.deleteGenerated).toHaveBeenCalledOnce();
     expect(d.applyTemplateScope.mock.invocationCallOrder[0]).toBeLessThan(d.overrideLatest.mock.invocationCallOrder[0]);
     expect(d.deleteScoped).toHaveBeenCalledWith('current', 1, null, 'range');
     expect(d.loadOrCreate).toHaveBeenCalled();
     expect(d.refreshMerged).toHaveBeenCalled();
     expect(d.cleanupWorldbook).toHaveBeenCalled();
   });
-
-  it('全局旧隔离标签清理成功后刷新历史并切换到默认状态', async () => {
+  it('已移除 V2 恢复页诊断/提交方法，保留原始数据帧备份导出', async () => {
     const d = await loadFlow();
-    d.flow.refresh();
-    expect(d.flow.legacyIsolationCount.value).toBe(2);
-
-    await d.flow.cleanupLegacyIsolationProfiles();
-
-    expect(d.cleanupLegacyIsolation).toHaveBeenCalledOnce();
-    expect(d.flow.legacyIsolationCount.value).toBe(0);
-    expect(d.flow.currentIsolationLabel.value).toBe('默认数据（未隔离）');
-    expect(d.toastSuccess).toHaveBeenCalledWith('已清理 2 个旧隔离标签，并切换到默认数据。');
-  });
-
-  it('部分旧隔离标签清理失败时保留计数并展示警告', async () => {
-    const d = await loadFlow();
-    d.flow.refresh();
-    d.cleanupLegacyIsolation.mockResolvedValueOnce({
-      removedCodes: ['alpha'],
-      failedCodes: [{ code: 'beta', error: 'remove failed' }],
-      switchedToDefault: true,
-    });
-    d.settings.dataIsolationCode = '';
-    d.history.splice(0, d.history.length, 'beta');
-
-    await d.flow.cleanupLegacyIsolationProfiles();
-
-    expect(d.flow.legacyIsolationCount.value).toBe(1);
-    expect(d.toastWarning).toHaveBeenCalledWith('已清理 1 个旧隔离标签；1 个删除失败，已保留登记，可重试。');
-  });
-  it('V2 诊断与恢复只透传服务端冻结的 planId 和确认值', async () => {
-    const d = await loadFlow();
-    await d.flow.scanV2IsolationDiagnostics();
-    expect(d.scan).toHaveBeenCalledOnce();
-    expect(d.prepare).not.toHaveBeenCalled();
-    expect(d.flow.v2IsolationDiagnostics.value).toHaveLength(1);
-
-    await d.flow.prepareV2Recovery();
-    await d.flow.commitV2Recovery({ confirmOrphanDataReplace: true });
-    expect(d.prepare).toHaveBeenCalledOnce();
-    expect(d.commit).toHaveBeenCalledWith('plan-1', { confirmOrphanDataReplace: true });
-
-    // 兼容回放固化 plan：确认位按原样透传，不由 UI 层推断。
-    d.prepare.mockResolvedValueOnce({
-      planId: 'plan-compat', status: 'recoverable_compat_tolerant_replay', isolationKey: 'alpha',
-      requiresConfirmation: true, message: '身份归并=sheet_a→sheet_b',
-    });
-    await d.flow.prepareV2Recovery();
-    await d.flow.commitV2Recovery({ confirmOrphanDataReplace: false, confirmCompatTolerantFixation: true });
-    expect(d.commit).toHaveBeenLastCalledWith('plan-compat', { confirmOrphanDataReplace: false, confirmCompatTolerantFixation: true });
+    const flowAny = d.flow as Record<string, unknown>;
+    expect(flowAny.scanV2IsolationDiagnostics).toBeUndefined();
+    expect(flowAny.prepareV2Recovery).toBeUndefined();
+    expect(flowAny.commitV2Recovery).toBeUndefined();
+    expect(flowAny.switchIsolationAndPrepareV2Recovery).toBeUndefined();
+    expect(flowAny.v2RecoverySummary).toBeUndefined();
+    expect(flowAny.v2IsolationDiagnostics).toBeUndefined();
+    expect(typeof d.flow.exportV2RecoveryBackups).toBe('function');
   });
 
   it('purge 成功时不在 UI 层 reload（回落由 purge 服务内部完成），只刷新合并视图与 toast', async () => {
@@ -171,7 +133,6 @@ describe('useDataManagement', () => {
     expect(d.reloadProvider).not.toHaveBeenCalled();
     expect(d.refreshMerged).toHaveBeenCalledOnce();
     expect(d.cleanupWorldbook).not.toHaveBeenCalled();
-    expect(d.deleteGenerated).not.toHaveBeenCalled();
     // 本页 refresh 与成功 toast 保留。
     expect(d.toastSuccess).toHaveBeenCalled();
   });
@@ -263,21 +224,6 @@ describe('useDataManagement', () => {
     expect(d.toastWarning).not.toHaveBeenCalled();
   });
 
-  it('V2 诊断返回 healthy 时弹 success 而非 warning', async () => {
-    const d = await loadFlow();
-    d.prepare.mockResolvedValueOnce({
-      status: 'healthy',
-      isolationKey: 'alpha',
-      requiresConfirmation: false,
-      message: '当前 V2 数据健康，无需恢复。',
-    });
-
-    await d.flow.prepareV2Recovery();
-
-    expect(d.toastSuccess).toHaveBeenCalledWith('当前 V2 数据健康，无需恢复。');
-    expect(d.toastWarning).not.toHaveBeenCalled();
-  });
-
   it('SQLite 局部删除后 reloadStorageProvider 降级时告警而非弹绿色成功', async () => {
     const d = await loadFlow({ sqliteMode: true });
     d.reloadProvider.mockResolvedValueOnce({ ok: false, degraded: true });
@@ -293,12 +239,62 @@ describe('useDataManagement', () => {
 
   it('操作异常时在错误提示中保留脱敏错误详情而非吞掉 message', async () => {
     const d = await loadFlow();
-    d.switchIsolation.mockRejectedValueOnce(new Error('storage quota exceeded'));
-    d.flow.isolationCode.value = 'gamma';
+    d.overrideLatest.mockRejectedValueOnce(new Error('storage quota exceeded'));
 
-    await d.flow.applyIsolation();
+    await d.flow.overrideLatestLayerWithTemplate();
 
-    expect(d.toastError).toHaveBeenCalledWith('切换隔离标识失败：storage quota exceeded');
+    expect(d.toastError).toHaveBeenCalledWith('模板覆盖失败：storage quota exceeded');
+  });
+
+  it('R2A 顺手项：overrideLatestLayerWithTemplate 与 deleteLocalData(range) 遇 scopeChanged 时不继续清理也不提示成功', async () => {
+    const d = await loadFlow({ sqliteMode: true });
+    d.loadOrCreate.mockResolvedValue({ loaded: false, source: 'empty', scopeChanged: true } as any);
+
+    await d.flow.overrideLatestLayerWithTemplate();
+    expect(d.refreshMerged).not.toHaveBeenCalled();
+    expect(d.toastSuccess).not.toHaveBeenCalled();
+
+    await d.flow.deleteLocalData('current');
+    expect(d.reloadProvider).not.toHaveBeenCalled();
+    expect(d.refreshMerged).not.toHaveBeenCalled();
+    expect(d.cleanupWorldbook).not.toHaveBeenCalled();
+    expect(d.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('mode=current 全范围删除清空模式记录（recordStatus=absent）后自动对账，且在 loadOrCreate 之后、refreshMerged 之前执行', async () => {
+    const d = await loadFlow({ fillModeRecordStatus: 'absent' });
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.reconcileFillMode).toHaveBeenCalledTimes(1);
+    expect(d.reconcileFillMode).toHaveBeenCalledWith({ tableLoaded: true });
+    expect(d.reconcileFillMode.mock.invocationCallOrder[0]).toBeGreaterThan(d.loadOrCreate.mock.invocationCallOrder[0]);
+    expect(d.reconcileFillMode.mock.invocationCallOrder[0]).toBeLessThan(d.refreshMerged.mock.invocationCallOrder[0]);
+    expect(d.cleanupWorldbook).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledOnce();
+  });
+
+  it('局部删除保留模式记录（recordStatus=recorded）时不重复调用自动对账', async () => {
+    const d = await loadFlow({ fillModeRecordStatus: 'recorded' });
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.reconcileFillMode).not.toHaveBeenCalled();
+    expect(d.refreshMerged).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledOnce();
+  });
+
+  it('范围删除后自动对账抛错只打告警，不中断刷新、世界书清理与成功收尾', async () => {
+    const d = await loadFlow({ fillModeRecordStatus: 'absent' });
+    d.reconcileFillMode.mockRejectedValueOnce(new Error('fill mode reconcile error'));
+
+    await d.flow.deleteLocalData('current');
+
+    expect(d.reconcileFillMode).toHaveBeenCalledTimes(1);
+    expect(d.refreshMerged).toHaveBeenCalledOnce();
+    expect(d.cleanupWorldbook).toHaveBeenCalledOnce();
+    expect(d.toastSuccess).toHaveBeenCalledOnce();
+    expect(d.toastError).not.toHaveBeenCalled();
   });
 });
 

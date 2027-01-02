@@ -40,10 +40,12 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
 }));
 
 vi.mock('../../../src/data/repositories/profile-repo', () => ({
+  assertProfileTemplateWritable_ACU: vi.fn(),
   saveCurrentProfileTemplate_ACU: vi.fn(),
 }));
 
 vi.mock('../../../src/service/settings/settings-service', () => ({
+  isSettingsReadLocked_ACU: vi.fn(() => false),
   persistCurrentTemplatePresetName_ACU: vi.fn(),
   saveSettings_ACU: vi.fn(),
   applyTemplateScopeForCurrentChat_ACU: vi.fn(),
@@ -51,6 +53,7 @@ vi.mock('../../../src/service/settings/settings-service', () => ({
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentJsonTableData_ACU: { mate: { type: 'chatSheets', version: 1 } },
+  currentChatFileIdentifier_ACU: 'chat-a',
   getCurrentIsolationKey_ACU: vi.fn(() => ''),
   settings_ACU: mockSettings,
   _set_currentJsonTableData_ACU: vi.fn(),
@@ -62,6 +65,7 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
 }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
   getActiveChatStorageIdentity_ACU: vi.fn(() => 'chat-a'),
+  peekChatSheetGuideContainer_ACU: vi.fn(() => null),
 }));
 
 vi.mock('../../../src/service/template/chat-scope', () => ({
@@ -111,11 +115,15 @@ vi.mock('../../../src/service/template/chat-template-reconciler', () => ({
 vi.mock('../../../src/service/table/storage-frame-v2-persist', () => ({
   commitCurrentFloorTemplateChanges_ACU: vi.fn(),
   commitCurrentFloorTemplateScopeOnly_ACU: vi.fn(),
+  isHistoryBlockEligibleForCurrentTableArchive_ACU: (detail: any) => Boolean(
+    detail && detail.code === 'history_indeterminate' && detail.indeterminateScope === 'at_or_after_root',
+  ),
 }));
 const replayMocks = vi.hoisted(() => ({
   load: vi.fn(),
 }));
 vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
+  validateCurrentChatTableRecovery_ACU: vi.fn(async () => ({ success: true })),
   loadTableStateFromFramesV2_ACU: replayMocks.load,
   loadTableStateFromFramesV2Detailed_ACU: vi.fn(async (...args: any[]) => {
     const data = await replayMocks.load(...args);
@@ -369,15 +377,16 @@ describe('getActiveTemplatePresetMeta_ACU', () => {
 // ═══ normalizeTemplateForPresetSave_ACU ═══
 describe('normalizeTemplateForPresetSave_ACU', () => {
   it('正常模板返回 templateObj 和 templateStr', () => {
-    vi.mocked(parseTableTemplateJson_ACU).mockReturnValueOnce({ sheet_0: { name: '表' }, mate: { type: 'chatSheets' } });
+    const templateObj = { sheet_0: { name: '表' }, mate: { type: 'chatSheets' } };
+    vi.mocked(getGlobalTemplateSnapshotForCurrentProfile_ACU).mockReturnValueOnce({ templateObj, templateStr: JSON.stringify(templateObj) });
     const result = normalizeTemplateForPresetSave_ACU();
     expect(result).not.toBeNull();
     expect(result!.templateObj).not.toBeNull();
     expect(result!.templateObj).toHaveProperty('sheet_0');
     expect(result!.templateStr).toContain('sheet_0');
   });
-  it('parseTableTemplateJson 返回 null 时返回 null', () => {
-    vi.mocked(parseTableTemplateJson_ACU).mockReturnValueOnce(null);
+  it('原始全局模板返回 null 时返回 null，不使用聊天模板', () => {
+    vi.mocked(getGlobalTemplateSnapshotForCurrentProfile_ACU).mockReturnValueOnce(null);
     expect(normalizeTemplateForPresetSave_ACU()).toBeNull();
   });
 });

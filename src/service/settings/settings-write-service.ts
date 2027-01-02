@@ -88,7 +88,50 @@ export function withSettingsWrite_ACU(
   return { ok: true, code: 'ok', changed: mutated, saveResult };
 }
 
+/** 进入仪表盘或成功切换存储后保持条件模板开启，拒切与回滚时不得补写。 */
+export function ensurePromptTemplateEnabled_ACU(): void {
+  if (
+    !settings_ACU.promptTemplateSettings ||
+    typeof settings_ACU.promptTemplateSettings !== 'object'
+  ) {
+    settings_ACU.promptTemplateSettings = {};
+  }
+  if (settings_ACU.promptTemplateSettings.enabled === true) return;
+  settings_ACU.promptTemplateSettings.enabled = true;
+  saveSettings_ACU();
+}
+
 // ═══ storage 字段簇 ═══
+
+/** 截断前去掉加载错误自带的回退说明，最终提示以实际实例为准。 */
+export function stripStorageModeFallback_ACU(reason: string): string {
+  return reason.trimEnd().replace(/。?已(?:自动)?回退到(?:原生|SQLite)模式。?$/, '');
+}
+
+/** 加载期间读取可能已换掉实例。先对齐实际模式，即使保存失败也保留对齐后的内存值。 */
+export function rollbackStorageMode_ACU(
+  snapshot: SettingsSnapshot_ACU,
+  activeMode: 'native' | 'sqlite',
+  reason = '',
+): SettingsWriteResult_ACU {
+  if (activeMode === (snapshot.storageMode ?? 'native')) {
+    restoreSettingsFields_ACU(snapshot);
+  } else if (settings_ACU.storageMode !== activeMode) {
+    settings_ACU.storageMode = activeMode;
+    settings_ACU.charCardPrompt = currentTableFillDefaultPrompt_ACU(activeMode);
+  }
+  const detail = stripStorageModeFallback_ACU(reason).replace(/。$/, '');
+  const aligned = `${detail ? `${detail}。` : ''}已回退到${activeMode === 'sqlite' ? 'SQLite' : '原生'}模式。`;
+  const message = `${aligned}设置保存失败，请重试保存设置。`;
+  try {
+    const saveResult = saveSettings_ACU();
+    if (saveResult.saved) return { ok: true, code: 'ok', changed: true, saveResult, message: aligned };
+    const code = saveResult.code === 'settings_loading' ? 'settings_loading' : 'save_failed';
+    return { ok: false, code, changed: true, saveResult, message };
+  } catch (error) {
+    return { ok: false, code: 'save_failed', changed: true, message: `${message}（${String(error)}）` };
+  }
+}
 
 /** 切换 storageMode + 重置填表提示词（与 provider 切换解耦；provider 失败由调用方回滚） */
 export function setStorageMode_ACU(mode: 'native' | 'sqlite'): SettingsWriteResult_ACU {

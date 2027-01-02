@@ -22,9 +22,13 @@ export interface TableMutationEventV2_ACU {
 }
 
 export interface TableCheckpointScheduleSummaryV2_ACU {
+  /** 压缩前各列的独立进度，不计入表的填表前沿。 */
+  newColumns?: import('./new-column-fill').NewColumnFill_ACU[];
+  /** 仅来自新表引入事件；普通导入基线不能缩短补列区间。 */
+  introductionFloor?: number;
   lastFilledAiFloor?: number;
   lastChangedAiFloor?: number;
-  /** checkpoint 恢复所覆盖的楼层，不代表实际执行过填表。 */
+  /** 导入恢复或新表加入时已覆盖的 AI 楼层，不代表实际执行过填表。 */
   lastImportBaselineAiFloor?: number;
 }
 
@@ -224,6 +228,11 @@ export interface TableCheckpointV2_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   migrationProvenance?: TableMigrationProvenanceV1_ACU;
   fallbackProvenance?: ManualRefillTemplateRootProvenanceV1_ACU;
+  /** 「以当前表格建立新存档」来源标记（可选字段，不含业务数据，旧版本自动忽略）。 */
+  archiveProvenance?: {
+    version: 1;
+    kind: 'current_table_archive';
+  };
 }
 
 /** 同一 V2 frame 内的单表恢复基底；不承担 mate 或其他根级元数据。 */
@@ -288,6 +297,12 @@ export interface TableSheetCheckpointV2_ACU {
    * 记录休眠前活跃的模板预设名。展示性可选字段，回放与校验不依赖它。
    */
   hideSourcePresetName?: string;
+  /**
+   * 单次模板提交批次标识：由 commitCurrentFloorTemplateChanges_ACU 为本次提交的各条单表
+   * timeline checkpoint（含 hide）统一生成。仅携带相同非空标记的记录视作同一批次；
+   * 缺失该可选字段的旧版记录一律按逐条归并语义回放，不提升存储版本，不改写旧历史。
+   */
+  commitBatchId?: string;
   timeline?: TableSheetIntroductionTimelineV2_ACU | TableSheetRebaseTimelineV2_ACU | TableSheetRevealTimelineV2_ACU | TableSheetHideTimelineV2_ACU;
 }
 
@@ -523,6 +538,8 @@ export interface TableMutationLogEntryV2_ACU extends TableMutationEventV2_ACU {
   createdAt: number;
   source: TableMutationSourceV2_ACU;
   targetMessageIndex: number;
+  /** 仅更正记录：本批最后一条 AI 消息的索引；targetMessageIndex 指向实际承载的存档。 */
+  ownerMessageIndex?: number;
   aiFloor: number;
   operations: TableMutationOperationV2_ACU[];
   /** 兼容旧 V2 derived patch log；新写入不再使用。 */
@@ -531,6 +548,8 @@ export interface TableMutationLogEntryV2_ACU extends TableMutationEventV2_ACU {
   parentRevision?: string | null;
   commitRevision?: string;
   writeSet?: TableMutationWriteSetV2_ACU;
+  /** full checkpoint 降级为 checkpoint_fallback 时附带保留的原进度与导入起算基线（可选字段，旧版自动忽略）。 */
+  checkpointScheduleSummary?: Record<string, TableCheckpointScheduleSummaryV2_ACU>;
 }
 
 /**
@@ -564,12 +583,19 @@ export interface TableMigrationAuditBackupV1_ACU {
 export interface TableV2RecoveryBackup_ACU {
   version: 1;
   createdAt: number;
-  recoveryKind: 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_template_baseline_upgrade' | 'temporary_sheet_anchor_convergence' | 'relocated_checkpoint_discarded_prefix' | 'manual_catch_up_provisional_bridge' | 'redundant_full_checkpoint_convergence' | 'demoted_template_only_root' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation' | 'rebuilt_full_checkpoint_from_manual_refill';
+  recoveryKind: 'repaired_full_checkpoint' | 'confirmed_orphan_data_replace' | 'temporary_template_baseline_upgrade' | 'temporary_sheet_anchor_convergence' | 'relocated_checkpoint_discarded_prefix' | 'manual_catch_up_provisional_bridge' | 'redundant_full_checkpoint_convergence' | 'demoted_template_only_root' | 'restored_from_recovery_backup' | 'compat_tolerant_replay_fixation' | 'rebuilt_full_checkpoint_from_manual_refill' | 'current_table_archive' | 'blank_start_reset';
   sourceMessageIndex: number | null;
   failedMessageIndex?: number;
   failedSeq?: number;
   failure?: string;
-  storageFrame: TableStorageFrameV2_ACU;
+  /** 原始 V2 storageFrame；若该楼层仅携带旧过渡根（无 storageFrame），可省略此字段。 */
+  storageFrame?: TableStorageFrameV2_ACU;
+  /** 若原消息的 TavernDB_ACU_IsolatedData 容器本身损坏，按 unknown 原样留存以便导出。 */
+  rawIsolatedData?: unknown;
+  /** 移除旧过渡根前保留的 SPv7.9 过渡根备份（可选字段，旧版本自动忽略）。 */
+  spv79TransitionCheckpoint?: Spv79TransitionCheckpointV1_ACU;
+  /** 移除旧过渡根前保留的兼容过渡根备份（可选字段，旧版本自动忽略）。 */
+  compatTransitionCheckpoint?: CompatTransitionCheckpointV1_ACU;
   /** 将错误落在较晚楼层的 full checkpoint 前移时，被 replay 忽略的前缀证据。 */
   discardedPrefixFrames?: Array<{
     messageIndex: number;
@@ -692,6 +718,7 @@ export interface TableSheetTimelineEventV2_ACU {
 }
 
 export interface TableStorageFrameV2_ACU {
+  newColumnProgress?: import('./new-column-fill').NewColumnProgress_ACU;
   version: 2;
   headRevision?: string | null;
   checkpoint?: TableCheckpointV2_ACU;
@@ -733,6 +760,12 @@ export interface TableSheetLifecycleEntryV2_ACU {
   /** 最后一条可见性 timeline 事件的 afterSeq（frame 内排序）。 */
   lastTimelineAfterSeq?: number;
   /**
+   * 只读内存派生序号（不落盘）：表示本次生命周期推导按实际回放遍历顺序处理到最近一次
+   * sheet_hide 事件时的严格单调序号（越大表示越晚隐藏）。
+   * 仅在同一份 lifecycle 推导结果内可直接比较；跨两次推导合并时须先归一化基准。
+   */
+  lastHideOrder?: number;
+  /**
    * 最后一条 hide timeline checkpoint 的 createdAt（毫秒时间戳；S3-4 休眠时间展示）。
    * 仅 hide 归并时从 checkpoint.createdAt 附带；历史 checkpoint 缺失时不填充。
    */
@@ -744,6 +777,8 @@ export interface TableSheetLifecycleEntryV2_ACU {
   hideSourcePresetName?: string;
   /** 最近一次可见（introduction / rebase / reveal）后、hide 前的可信数据快照；仅 hidden 时存在。 */
   restoreSourceData?: Sheet_ACU;
+  /** 从该表键在其他历史记录（checkpoint / timeline / log）中推导出的最近已知显示名（只读辅助，不落盘）。 */
+  historicalName?: string;
 }
 
 /** 只读生命周期派生结果：同一历史输入只产生一份确定结论。 */

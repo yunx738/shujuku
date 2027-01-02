@@ -66,21 +66,13 @@ vi.mock('../../../src/shared/defaults-json.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../../src/data/repositories/isolation-repo', () => ({
-  addDataIsolationHistory_ACU: vi.fn(),
-  ensureProfileExists_ACU: vi.fn(),
-  normalizeDataIsolationHistory_ACU: vi.fn(),
-}));
-
 vi.mock('../../../src/data/repositories/profile-repo', () => ({
   globalMeta_ACU: mockGlobalMeta,
-  listStoredProfileCodes_ACU: vi.fn(() => []),
   loadGlobalMeta_ACU: vi.fn(),
   readProfileSettingsFromStorage_ACU: mockReadProfileSettings,
   readProfileTemplateFromStorage_ACU: mockReadProfileTemplate,
   sanitizeSettingsForProfileSave_ACU: vi.fn((obj: any) => ({ ...obj })),
   saveGlobalMeta_ACU: mockSaveGlobalMeta,
-  setGlobalMetaWriteSuspended_ACU: vi.fn(),
   wasGlobalMetaMissingOnLoad_ACU: vi.fn(() => false),
   writeProfileSettingsToStorage_ACU: vi.fn(),
   writeProfileTemplateToStorage_ACU: mockWriteProfileTemplate,
@@ -105,10 +97,13 @@ vi.mock('../../../src/data/storage/tavern-storage', () => ({
   getLoadedTavernSettingsWrittenAt_ACU: vi.fn(() => null),
   readSettingsWrittenAt_ACU: vi.fn(() => 0),
   initTavernSettingsBridge_ACU: vi.fn().mockResolvedValue(true),
+  isConfigIdbCacheLoadFailed_ACU: vi.fn(() => false),
   isTavernBridgeInitSettled_ACU: vi.fn(() => true),
   isConfigLoadBackendStale_ACU: vi.fn(() => false),
   markConfigLoadBackend_ACU: vi.fn(),
+  retryConfigIdbCacheLoad_ACU: vi.fn().mockResolvedValue(true),
   setConfigBackendStaleHandler_ACU: vi.fn(),
+  setConfigIdbStatusHandlers_ACU: vi.fn(),
   migrateKeyToTavernStorageIfNeeded_ACU: vi.fn(),
   pendingSettingsReloadFromIdb_ACU: false,
   _set_pendingSettingsReloadFromIdb_ACU: vi.fn(),

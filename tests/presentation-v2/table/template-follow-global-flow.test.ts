@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   follow: vi.fn(),
   guard: vi.fn(),
   globalSnapshot: vi.fn(),
+  chatKey: 'chat-a',
+  isolationKey: '',
 }));
 
 vi.mock('../../../src/service/template/template-preset-service', () => ({
@@ -20,6 +22,11 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
 }));
 vi.mock('../../../src/presentation-v2/composables/useTemplateRecoveryGuard', () => ({
   ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU: mocks.guard,
+  resolveTemplateCommitUnreadableChoice_ACU: vi.fn(async () => ({ retry: false, handled: false })),
+  captureCurrentRecoveryScope_ACU: () => ({ chatKey: mocks.chatKey, isolationKey: mocks.isolationKey }),
+  currentRecoveryScopeMatches_ACU: (scope: { chatKey: string; isolationKey: string }) => (
+    scope.chatKey === mocks.chatKey && scope.isolationKey === mocks.isolationKey
+  ),
 }));
 
 import {
@@ -36,6 +43,8 @@ function makeUi() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.chatKey = 'chat-a';
+  mocks.isolationKey = '';
   mocks.globalSnapshot.mockReturnValue({ templateObj: { sheet_1: {} }, templateStr: '{"sheet_1":{}}' });
   mocks.guard.mockResolvedValue({ success: true, dataWasReset: false });
   mocks.follow.mockResolvedValue({ saved: true, mode: 'inherit_global', presetName: '全局A' });
@@ -102,6 +111,48 @@ describe('runFollowGlobalTemplateFlow_ACU', () => {
     expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(false);
     expect(ui.toast.error).toHaveBeenCalledWith('目标聊天已切换，已取消模板提交。');
   });
+
+  it('步骤 2A：提交返回结构化 historyBlock 时格式化为中文表名/楼层/原因，不直接吐出英文 history_indeterminate', async () => {
+    const ui = makeUi();
+    mocks.follow.mockResolvedValueOnce({
+      saved: false,
+      error: 'V2 history_indeterminate: sheetKey=sheet_task, sheetName=任务追踪表, messageIndex=2, aiFloor=2, reason=目标相关 operation 无法验证.',
+      historyBlock: {
+        code: 'history_indeterminate',
+        sheetKey: 'sheet_task',
+        sheetName: '任务追踪表',
+        messageIndex: 2,
+        aiFloor: 2,
+        reason: '目标相关 operation 无法验证',
+      },
+    });
+    expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(false);
+    const toastMsg = String(ui.toast.error.mock.calls[0]?.[0] || '');
+    expect(toastMsg).toContain('任务追踪表');
+    expect(toastMsg).toContain('第 2 AI楼层');
+    expect(toastMsg).toContain('#2');
+    expect(toastMsg).toContain('目标相关 operation 无法验证');
+    expect(toastMsg).not.toContain('history_indeterminate');
+  });
+
+  it('跟随全局成功且存在旧记录备份提示时，toast.info 传 alwaysShowContent: true', async () => {
+    const ui = makeUi();
+    const archiveText = '有 1 条旧记录读不出，已留备份。';
+    mocks.follow.mockImplementationOnce(async (opts: any) => {
+      opts.rewriteState.rewriteUsed = true;
+      opts.rewriteState.rewriteKind = 'current_table_archive';
+      opts.rewriteState.unreadableOldRecordCount = 1;
+      opts.rewriteState.unreadableNotice = archiveText;
+      return { saved: true, mode: 'inherit_global', presetName: '全局A' };
+    });
+
+    expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(true);
+    expect(ui.toast.info).toHaveBeenCalledWith(archiveText, {
+      muteable: false,
+      durationMs: 6000,
+      alwaysShowContent: true,
+    });
+  });
 });
 
 describe('promptFollowGlobalAfterSetDefault_ACU', () => {
@@ -116,5 +167,17 @@ describe('promptFollowGlobalAfterSetDefault_ACU', () => {
     mocks.follow.mockClear();
     expect(await promptFollowGlobalAfterSetDefault_ACU({ ...ui2, newDefaultName: '新默认' })).toBe(false);
     expect(mocks.follow).not.toHaveBeenCalled();
+  });
+
+  it('复核项 2：确认期间切换聊天时不执行跟随全局写入', async () => {
+    const ui = makeUi();
+    ui.dialogStore.confirm.mockImplementationOnce(async () => {
+      mocks.chatKey = 'chat-b';
+      return true;
+    });
+    expect(await promptFollowGlobalAfterSetDefault_ACU({ ...ui, newDefaultName: '新默认' })).toBe(false);
+    expect(mocks.guard).not.toHaveBeenCalled();
+    expect(mocks.follow).not.toHaveBeenCalled();
+    expect(ui.toast.warning).toHaveBeenCalledWith(expect.stringContaining('切换聊天'));
   });
 });

@@ -6,6 +6,7 @@
 import { currentPlotTaskEditorId_ACU, _set_currentPlotTaskEditorId_ACU } from '../../plot/plot-state';
 import { currentChatFileIdentifier_ACU, planningGuard_ACU, settings_ACU, tempPlotToSave_ACU, _set_tempPlotToSave_ACU } from '../state-manager';
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostStrict_ACU } from '../../../data/gateways/chat-gateway';
+import { getSelectedProfileCode_ACU } from '../../../shared/profile-selection';
 import { saveSettings_ACU } from '../../settings/settings-service';
 import { clearCurrentChatPlotScopeState_ACU, getCurrentChatPlotScopeState_ACU } from '../../template/chat-scope';
 import { hashUserInput_ACU, logDebug_ACU, logWarn_ACU } from '../../../shared/utils';
@@ -18,6 +19,8 @@ import { applyPlotPresetToSettings_ACU, clearPlotPresetBindingForChat_ACU, ensur
     const plotSettings = settings_ACU.plotSettings;
     if (!plotSettings) return;
 
+    // 打开旧档只恢复运行时预设，不能在聊天启动时改写配置或迁移快照。
+    const legacyProfile = !!getSelectedProfileCode_ACU();
     ensurePlotTasksCompat_ACU(plotSettings, { syncLegacy: true });
     ensurePlotPresetBindingsStore_ACU();
 
@@ -25,7 +28,7 @@ import { applyPlotPresetToSettings_ACU, clearPlotPresetBindingForChat_ACU, ensur
     if (chatScopeState?.snapshot) {
       const snapshotPresetName = normalizePlotPresetSelectionValue_ACU(chatScopeState.presetName || '');
       const linkedPreset = snapshotPresetName ? findPlotPresetByName_ACU(snapshotPresetName) : null;
-      if (linkedPreset) {
+      if (linkedPreset && !legacyProfile) {
         logDebug_ACU(`[剧情推进] Migrating chat override snapshot to preset link for chat "${currentChatFileIdentifier_ACU || 'unknown'}": "${snapshotPresetName}".`);
         applyPlotPresetToSettings_ACU(plotSettings, linkedPreset);
         setPlotPresetBindingForChat_ACU(currentChatFileIdentifier_ACU, linkedPreset.name, {
@@ -56,7 +59,7 @@ import { applyPlotPresetToSettings_ACU, clearPlotPresetBindingForChat_ACU, ensur
         logDebug_ACU('[剧情推进] Cleared legacy plotPresetBindings entry because chat metadata override is authoritative.');
       }
 
-      saveSettings_ACU();
+      if (!legacyProfile) saveSettings_ACU();
       logDebug_ACU('[剧情推进] Chat override snapshot restored from chat history.');
       return;
     }
@@ -90,7 +93,7 @@ import { applyPlotPresetToSettings_ACU, clearPlotPresetBindingForChat_ACU, ensur
           });
           _set_currentPlotTaskEditorId_ACU('');
           syncCurrentEditablePlotPresetState_ACU({ source: 'load_chat_preset_binding' });
-          saveSettings_ACU();
+          if (!legacyProfile) saveSettings_ACU();
           logDebug_ACU('[剧情推进] Current chat is using a global preset link.');
           return;
         }
@@ -115,7 +118,7 @@ import { applyPlotPresetToSettings_ACU, clearPlotPresetBindingForChat_ACU, ensur
 
     _set_currentPlotTaskEditorId_ACU('');
     syncCurrentEditablePlotPresetState_ACU({ source: globalPresetToLoad ? 'load_inherit_global' : 'load_inherit_default' });
-    saveSettings_ACU();
+    if (!legacyProfile) saveSettings_ACU();
 
     logDebug_ACU('[剧情推进] Current chat is inheriting the active global plot preset state.');
   }

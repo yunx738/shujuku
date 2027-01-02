@@ -31,6 +31,7 @@ export class NativeTableServiceAdapter implements ITableStorageProvider {
   async loadFromChat(): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
+    scopeChanged?: boolean;
     error?: string;
   }> {
     logDebug_ACU('[原生适配器] loadFromChat: 开始加载表格数据');
@@ -101,14 +102,14 @@ export class NativeTableServiceAdapter implements ITableStorageProvider {
     _params?: (string | number | null)[],
     _options?: SqlQueryExecutionOptions_ACU,
   ): SqlQueryResult {
-    throw new Error('SQL 查询仅在 SQLite 模式下可用。请在『仪表盘』的存储模式切换中切到 SQLite 模式。');
+    throw new Error('SQL 查询仅在 SQLite 模式下可用。请在『数据管理』页的存储模式切换中切到 SQLite 模式。');
   }
 
   /**
    * SQL 变更 — 原生模式不支持
    */
   executeMutation(_sql: string, _params?: (string | number | null)[]): SqlMutationResult {
-    throw new Error('SQL 变更仅在 SQLite 模式下可用。请在『仪表盘』的存储模式切换中切到 SQLite 模式。');
+    throw new Error('SQL 变更仅在 SQLite 模式下可用。请在『数据管理』页的存储模式切换中切到 SQLite 模式。');
   }
 
   /**

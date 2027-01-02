@@ -5,6 +5,7 @@
  * 上层代码通过策略选择器获取 Provider，不直接依赖具体实现。
  */
 
+import type { TableMutationOperationV2_ACU } from '../service/table/storage-frame-v2-types';
 import type { TableDataObject_ACU } from './models/table-data';
 
 /** 存储模式 */
@@ -25,12 +26,22 @@ export interface SqlQueryExecutionOptions_ACU {
   suppressErrorLog?: boolean;
 }
 
+/** SQLite wasm 运行时崩溃恢复选项 */
+export interface SqlWasmRecoveryOptions_ACU {
+  expectedChatKey?: string;
+  expectedIsolationKey?: string;
+  fallbackData?: TableDataObject_ACU | null;
+}
+
 /** SQL 变更结果（INSERT/UPDATE/DELETE） */
 export interface SqlMutationResult {
   /** 受影响的行数 */
   changes: number;
   /** 错误信息列表（如果有） */
   errors: string[];
+  /** 可恢复写入入口原子导出的最新运行时快照（避免调用方再回读旧视图）。 */
+  tableData?: TableDataObject_ACU;
+  operations?: TableMutationOperationV2_ACU[];
 }
 
 /** AI 编辑应用结果 */
@@ -43,6 +54,9 @@ export interface ApplyEditsResult {
   appliedEdits: number;
   /** 错误信息（失败时） */
   error?: string;
+  /** 可恢复批量写入入口原子导出的最新运行时快照（避免调用方再回读旧视图）。 */
+  tableData?: TableDataObject_ACU;
+  operations?: TableMutationOperationV2_ACU[];
 }
 
 /** SQLite 原子行身份分配与批量执行结果。 */
@@ -166,6 +180,7 @@ export interface ITableStorageProvider {
   loadFromChat(): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
+    scopeChanged?: boolean;
     error?: string;
   }>;
 
@@ -217,6 +232,10 @@ export interface ITableStorageProvider {
   getCurrentData(): TableDataObject_ACU | null;
   /** 严格导出；失败抛错，不返回旧运行时视图。 */
   getCurrentDataStrict_ACU?(): TableDataObject_ACU;
+  /** 写入事务的只读显示基底；不发布 SQLite 物理导出，也不改写列序与格式。 */
+  getSqlDisplayData_ACU?(): TableDataObject_ACU | null;
+  /** 提交锁内订阅本次 live SQL 写入的首次发布；COMMIT 前失败不会触发。 */
+  onSqlWritePublished_ACU?: (before: TableDataObject_ACU | null) => void;
 
 
   /**
@@ -248,6 +267,14 @@ export interface ITableStorageProvider {
    */
   applyEditsBatch?(editsList: string[], updateMode?: string, paramsList?: (string | number | null)[][]): ApplyEditsResult;
 
+  /** 带 wasm 运行时崩溃重建与单次重试的 applyEditsBatch 异步入口（仅 SQLite provider 实现）。 */
+  applyEditsBatchRecoverable_ACU?(
+    editsList: string[],
+    updateMode?: string,
+    paramsList?: (string | number | null)[][],
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<ApplyEditsResult>;
+
   /**
    * 在 provider 内原子完成模板建表、空表补种、系统 row_id 分配和批量执行。
    * 仅 SQLite provider 实现；调用方不得在 provider 外预分配 row_id。
@@ -257,6 +284,14 @@ export interface ITableStorageProvider {
     updateMode?: string,
     scope?: SqlTableApplyScope_ACU,
   ): ApplyEditsWithRowIdMaterializationResult_ACU;
+
+  /** 带 wasm 运行时崩溃重建与单次重试的 applyEditsWithSystemRowIds 异步入口（仅 SQLite provider 实现）。 */
+  applyEditsWithSystemRowIdsRecoverable_ACU?(
+    editsList: string[],
+    updateMode?: string,
+    scope?: SqlTableApplyScope_ACU,
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<ApplyEditsWithRowIdMaterializationResult_ACU>;
 
   /** 创建运行时快照，用于提交失败或重试前回滚。sqlite 返回二进制 DB 快照；native 可不实现。 */
   createRuntimeSnapshot?(): unknown;
@@ -289,11 +324,32 @@ export interface ITableStorageProvider {
     options?: SqlQueryExecutionOptions_ACU,
   ): SqlQueryResult;
 
+  /** 带 wasm 运行时崩溃重建与单次重试的 executeQuery 异步入口（仅 SQLite provider 实现）。 */
+  executeQueryRecoverable_ACU?(
+    sql: string,
+    params?: (string | number | null)[],
+    options?: SqlQueryExecutionOptions_ACU,
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<SqlQueryResult>;
+
   /**
    * 执行 SQL 变更语句（仅 sqlite 模式支持）
    * native 模式调用时抛出 Error
    */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResult;
+
+  /** 带 wasm 运行时崩溃重建与单次重试的 executeMutation 异步入口（仅 SQLite provider 实现）。 */
+  executeMutationRecoverable_ACU?(
+    sql: string,
+    params?: (string | number | null)[],
+    recoveryOptions?: SqlWasmRecoveryOptions_ACU,
+  ): Promise<SqlMutationResult>;
+
+  /** 当前实例是否因同步/异步路径的 wasm 运行时崩溃处于待自动恢复态。 */
+  hasPendingWasmCrashRecovery_ACU?(): boolean;
+
+  /** 触发待恢复的 wasm 崩溃自动重建（用于同步路径崩溃后的下一次操作自动恢复）。 */
+  recoverFromPendingWasmCrash_ACU?(options?: SqlWasmRecoveryOptions_ACU): Promise<boolean>;
 
   /**
    * 销毁/清理资源

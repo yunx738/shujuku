@@ -15,11 +15,13 @@ import {
 import { EmbeddingBatchExecutionError_ACU } from './summary-vector-embedding-batches';
 
 import { saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
+import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
 import { absorbOwnTableSave_ACU, getTableReplayGeneration_ACU } from '../../shared/table-replay-generation';
 import { throwIfAborted_ACU } from '../../shared/abort-signal';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
+import { collectSummarySheetRowIdTimelineV2_ACU } from '../table/summary-sheet-rowid-timeline';
 import { captureTableRuntimeRevisionForWriteSet_ACU, runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import type {
@@ -51,8 +53,10 @@ import {
     persistSummaryVectorMirrorPackPrepared_ACU,
 } from './summary-vector-mirror-storage';
 import {
+    appendSummaryVectorDelta_ACU,
     buildCurrentSummaryVectorEmbeddingIdentity_ACU,
     flushSummaryVectorMirrorNow_ACU,
+    planUnmirroredEntryDeltasV2_ACU,
 } from './summary-vector-mirror-writer';
 import { runScopedRetentionGcAfterFlush_ACU } from './summary-vector-index-chat-deletion-gc';
 import type { SummaryVectorIndexContentPackChunk_ACU, SummaryVectorIndexExternalFileRef_ACU } from './summary-vector-index-types';
@@ -138,12 +142,55 @@ export function selectRebuildSourceRowIds_ACU(options: {
 export type SummaryVectorMirrorRowRemovalSnapshot_ACU =
     | { kind: 'none' }
     | {
+        kind: 'invalidate';
+        sourceTableKey: string;
+        chatIdentity?: string;
+        chatFileIdentifier?: string;
+    }
+    | {
         kind: 'ready';
         sourceTableKey: string;
         embedding: SummaryVectorEmbeddingIdentity_ACU;
         rows: Array<{ rowId: string; chunks: SummaryVectorChunkRef_ACU[] }>;
         packRefs: SummaryVectorPackRef_ACU[];
+        chatIdentity?: string;
+        chatFileIdentifier?: string;
     };
+
+class SummaryVectorMirrorChatSwitchedError_ACU extends Error {
+    constructor(message = '目标聊天已切换，已取消写入纪要向量索引。') {
+        super(message);
+        this.name = 'SummaryVectorMirrorChatSwitchedError';
+    }
+}
+
+function isSummaryVectorMirrorTargetChatCurrent_ACU(
+    expectedChat: any[] | null,
+    expectedStorageIdentity: string,
+    expectedFileId: string,
+): boolean {
+    const liveChat = getChatArray_ACU();
+    if (!Array.isArray(liveChat) || liveChat.length === 0) return false;
+    if (expectedChat && liveChat !== expectedChat) return false;
+    const liveStorageIdentity = getActiveChatStorageIdentity_ACU(liveChat);
+    if (expectedStorageIdentity && liveStorageIdentity && liveStorageIdentity !== expectedStorageIdentity) {
+        return false;
+    }
+    const liveFileId = String(currentChatFileIdentifier_ACU || '').trim();
+    if (expectedFileId && liveFileId !== expectedFileId) {
+        return false;
+    }
+    return true;
+}
+
+function chatHasAnySummaryVectorMirrorFrame_ACU(
+    chat: any[] | null | undefined,
+    isolationKey: string,
+): boolean {
+    return collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey).some(
+        (ref) => ref.frame.summaryVectorIndexFrame !== undefined,
+    );
+}
 
 /** 从当前 head 去掉清理范围内的 rowId，保留仍有 chunk 的行。 */
 export function selectRetainedVectorMirrorRows_ACU(
@@ -174,27 +221,37 @@ export async function snapshotSummaryVectorMirrorExcludingRows_ACU(options: {
     const sourceTableKey = String(options.sourceTableKey || findSummaryTable_ACU()?.summaryKey || '').trim();
     if (!Array.isArray(chat) || !sourceTableKey) return { kind: 'none' };
 
+    const isolationKey = getCurrentIsolationKey_ACU();
+    const chatIdentity = getActiveChatStorageIdentity_ACU(chat);
+    const chatFileIdentifier = String(currentChatFileIdentifier_ACU || '').trim();
+    const hasMirrorFrames = chatHasAnySummaryVectorMirrorFrame_ACU(chat, isolationKey);
+    if (options.excludeAllCurrentRows === true) {
+        return hasMirrorFrames
+            ? { kind: 'invalidate', sourceTableKey, chatIdentity, chatFileIdentifier }
+            : { kind: 'none' };
+    }
+
     const head = await resolveSummaryVectorMirrorHead_ACU({
         chat,
-        isolationKey: getCurrentIsolationKey_ACU(),
+        isolationKey,
         sourceTableKey,
         loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref),
     });
     if (head.status !== 'ok' || !head.checkpoint || !isSummaryVectorEmbeddingIdentity_ACU(head.checkpoint.embedding)) {
-        return { kind: 'none' };
+        return hasMirrorFrames
+            ? { kind: 'invalidate', sourceTableKey, chatIdentity, chatFileIdentifier }
+            : { kind: 'none' };
     }
 
-    const excludedRowIds = options.excludeAllCurrentRows === true
-        ? [...head.head.keys()]
-        : options.excludedRowIds;
-    const rows = selectRetainedVectorMirrorRows_ACU(head.head, excludedRowIds);
-    const usedPackHashes = new Set(rows.flatMap((row) => row.chunks.map((chunk) => chunk.packHash)));
+    const rows = selectRetainedVectorMirrorRows_ACU(head.head, options.excludedRowIds);
     return {
         kind: 'ready',
         sourceTableKey,
         embedding: { ...head.checkpoint.embedding },
         rows,
-        packRefs: head.packRefs.filter((ref) => usedPackHashes.has(ref.packHash)).map((ref) => ({ ...ref })),
+        packRefs: retainedPacks_ACU(rows, head.packRefs),
+        chatIdentity,
+        chatFileIdentifier,
     };
 }
 
@@ -202,28 +259,92 @@ async function stripSummaryVectorMirrorFrames_ACU(
     chat: any[],
     isolationKey: string,
     sourceTableKey: string,
+    chatGuard?: { expectedStorageIdentity: string; expectedFileId: string },
 ): Promise<void> {
-    await runTableWriteTransaction_ACU({
-        source: 'vector_mirror',
-        reason: 'summary_vector_mirror_strip',
-        revisionImpact: 'derived_metadata',
-        isolationKey,
-        writeSet: [{ kind: 'sheet', sheetKey: sourceTableKey }],
-        workingDataMode: 'none',
-    }, async (ctx) => {
-        ctx.assertFresh?.('vector_mirror_strip:before_write');
-        await ctx.runCommit(async () => {
-            for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
-                if (ref.frame.summaryVectorIndexFrame) {
-                    delete ref.frame.summaryVectorIndexFrame;
+    const snapshots = chat.map((message) => ({
+        message,
+        existed: !!message && Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData'),
+        value: message && Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData')
+            ? JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData))
+            : undefined,
+    }));
+    try {
+        await runTableWriteTransaction_ACU({
+            source: 'vector_mirror',
+            reason: 'summary_vector_mirror_strip',
+            revisionImpact: 'derived_metadata',
+            isolationKey,
+            writeSet: [{ kind: 'sheet', sheetKey: sourceTableKey }],
+            workingDataMode: 'none',
+        }, async (ctx) => {
+            ctx.assertFresh?.('vector_mirror_strip:before_write');
+            await ctx.runCommit(async () => {
+                if (
+                    chatGuard
+                    && !isSummaryVectorMirrorTargetChatCurrent_ACU(
+                        chat,
+                        chatGuard.expectedStorageIdentity,
+                        chatGuard.expectedFileId,
+                    )
+                ) {
+                    throw new SummaryVectorMirrorChatSwitchedError_ACU('目标聊天已切换，已取消清理纪要向量索引帧。');
                 }
-            }
-            // 只删除镜像帧：表格回放快照按帧内容指纹（排除镜像）校验，吸收本次保存的代次。
-            const generationBeforeSave = getTableReplayGeneration_ACU();
-            await saveChatToHostStrict_ACU();
-            absorbOwnTableSave_ACU(generationBeforeSave);
+                for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
+                    if (ref.frame.summaryVectorIndexFrame) {
+                        delete ref.frame.summaryVectorIndexFrame;
+                    }
+                }
+                // 只删除镜像帧：表格回放快照按帧内容指纹（排除镜像）校验，吸收本次保存的代次。
+                const generationBeforeSave = getTableReplayGeneration_ACU();
+                await saveChatToHostStrict_ACU();
+                absorbOwnTableSave_ACU(generationBeforeSave);
+            });
         });
-    });
+    } catch (error) {
+        for (const item of snapshots) {
+            if (!item.message) continue;
+            if (item.existed) item.message.TavernDB_ACU_IsolatedData = item.value;
+            else delete item.message.TavernDB_ACU_IsolatedData;
+        }
+        throw error;
+    }
+}
+
+type MirrorRows = Array<{ rowId: string; chunks: SummaryVectorChunkRef_ACU[] }>;
+
+function retainedPacks_ACU(rows: MirrorRows, packs: SummaryVectorPackRef_ACU[]) {
+    const hashes = new Set(rows.flatMap(row => row.chunks.map(chunk => chunk.packHash)));
+    return packs.filter(pack => hashes.has(pack.packHash)).map(pack => ({ ...pack }));
+}
+
+/** 重建和删行快照都可能取到当前表的行。存档之后新增的行仍由引入它的日志承载。 */
+async function partitionMirrorRows_ACU(
+    chat: any[], isolationKey: string, sourceTableKey: string, checkpointIds: string[], rows: MirrorRows,
+) {
+    const baseIds = new Set(checkpointIds);
+    const added = new Map(rows.filter(row => !baseIds.has(row.rowId)).map(row => [row.rowId, row]));
+    if (!added.size) return { baseRows: rows, append: () => true };
+    const timeline = await collectSummarySheetRowIdTimelineV2_ACU({ chat, isolationKey, sheetKey: sourceTableKey });
+    if (timeline.status !== 'ok') return { error: timeline.error || '无法确认纪要行的来源楼层。' };
+    const plans = planUnmirroredEntryDeltasV2_ACU(timeline.entries, [], timeline.rowIdsAtCheckpoint);
+    const owners = new Map<string, typeof plans[number]>();
+    for (const plan of plans) {
+        for (const id of plan.removed) owners.delete(id);
+        for (const id of plan.added) if (added.has(id)) owners.set(id, plan);
+    }
+    return {
+        baseRows: rows.filter(row => !owners.has(row.rowId)),
+        append(embedding: SummaryVectorEmbeddingIdentity_ACU, packs: SummaryVectorPackRef_ACU[]) {
+            for (const plan of new Set(owners.values())) {
+                const operations = plan.added.filter(id => owners.get(id) === plan).map(rowId => ({
+                    kind: 'row_add' as const, rowId, chunks: added.get(rowId)!.chunks, vectorSourceHash: '',
+                }));
+                if (!appendSummaryVectorDelta_ACU(chat, isolationKey, sourceTableKey, plan, embedding,
+                    retainedPacks_ACU(operations, packs), operations)) return false;
+            }
+            return true;
+        },
+    };
 }
 
 /**
@@ -241,7 +362,40 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
     if (!Array.isArray(chat) || chat.length === 0) {
         return emptyResult_ACU({ success: true, skipped: true, reason: 'chat_empty' });
     }
+    const expectedStorageIdentity = snapshot.chatIdentity || getActiveChatStorageIdentity_ACU(chat);
+    const expectedFileId = snapshot.chatFileIdentifier || String(currentChatFileIdentifier_ACU || '').trim();
+    if (!isSummaryVectorMirrorTargetChatCurrent_ACU(chat, expectedStorageIdentity, expectedFileId)) {
+        return emptyResult_ACU({
+            reason: 'chat_switched',
+            errors: ['目标聊天已切换，已取消写入纪要向量索引。'],
+        });
+    }
+
     const isolationKey = getCurrentIsolationKey_ACU();
+    if (snapshot.kind === 'invalidate') {
+        if (!chatHasAnySummaryVectorMirrorFrame_ACU(chat, isolationKey)) {
+            return emptyResult_ACU({ success: true, skipped: true, reason: 'no_mirror' });
+        }
+        try {
+            await stripSummaryVectorMirrorFrames_ACU(chat, isolationKey, snapshot.sourceTableKey, {
+                expectedStorageIdentity,
+                expectedFileId,
+            });
+            return emptyResult_ACU({ success: true, skipped: false, reason: 'invalidated_for_full_rebuild' });
+        } catch (error: any) {
+            if (error instanceof SummaryVectorMirrorChatSwitchedError_ACU) {
+                return emptyResult_ACU({
+                    reason: 'chat_switched',
+                    errors: [error.message],
+                });
+            }
+            return emptyResult_ACU({
+                reason: 'invalidate_commit_failed',
+                errors: [error?.message || String(error || '使旧交火索引失效失败')],
+            });
+        }
+    }
+
     const base = locateSummaryVectorMirrorBase_ACU(chat, isolationKey);
     if (!base || base.frame.checkpoint?.kind !== 'full') {
         return emptyResult_ACU({ reason: 'unsupported_replay_base', errors: ['表格基底不是 full checkpoint。'] });
@@ -249,9 +403,18 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
 
     if (!isSummaryVectorEmbeddingIdentity_ACU(snapshot.embedding)) {
         try {
-            await stripSummaryVectorMirrorFrames_ACU(chat, isolationKey, snapshot.sourceTableKey);
+            await stripSummaryVectorMirrorFrames_ACU(chat, isolationKey, snapshot.sourceTableKey, {
+                expectedStorageIdentity,
+                expectedFileId,
+            });
             return emptyResult_ACU({ success: true, skipped: false, reason: 'invalid_embedding_stripped' });
         } catch (error: any) {
+            if (error instanceof SummaryVectorMirrorChatSwitchedError_ACU) {
+                return emptyResult_ACU({
+                    reason: 'chat_switched',
+                    errors: [error.message],
+                });
+            }
             return emptyResult_ACU({
                 reason: 'rebuild_commit_failed',
                 errors: [error?.message || String(error || '非法 embedding 时清理镜像失败')],
@@ -286,6 +449,9 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         });
     }
     const packRefs = requiredPackHashes.map((packHash) => ({ ...packRefsByHash.get(packHash)! }));
+    const split = await partitionMirrorRows_ACU(chat, isolationKey, snapshot.sourceTableKey,
+        inspectCheckpointRowIds_ACU(base.frame.checkpoint.data[snapshot.sourceTableKey]).rowIds, rows);
+    if (!split.baseRows) return emptyResult_ACU({ reason: 'timeline_failed', errors: [split.error!] });
     let manifestPersist: Awaited<ReturnType<typeof persistSummaryVectorMirrorManifestPrepared_ACU>>;
     try {
         manifestPersist = await persistSummaryVectorMirrorManifestPrepared_ACU({
@@ -296,13 +462,20 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
                 schema: 'summary_vector_mirror_manifest',
                 version: 1,
                 sourceTableKey: snapshot.sourceTableKey,
-                rows: rows.map((row) => ({ rowId: row.rowId, chunks: row.chunks })),
+                rows: split.baseRows,
             },
         });
     } catch (error: any) {
         return emptyResult_ACU({
             reason: 'rebuild_commit_failed',
             errors: [error?.message || String(error || '剩余行 manifest 上传失败')],
+        });
+    }
+
+    if (!isSummaryVectorMirrorTargetChatCurrent_ACU(chat, expectedStorageIdentity, expectedFileId)) {
+        return emptyResult_ACU({
+            reason: 'chat_switched',
+            errors: ['目标聊天已切换，已取消写入纪要向量索引。'],
         });
     }
 
@@ -313,10 +486,10 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         sourceTableKey: snapshot.sourceTableKey,
         tableCheckpointFingerprint: getTableDataFingerprint_ACU(base.frame.checkpoint.data),
         embedding: snapshot.embedding,
-        rowCount: rows.length,
-        vectorRevision: computeSummaryVectorMirrorCheckpointRevision_ACU(rows),
+        rowCount: split.baseRows.length,
+        vectorRevision: computeSummaryVectorMirrorCheckpointRevision_ACU(split.baseRows),
         manifestRef: manifestPersist.ref,
-        packRefs,
+        packRefs: retainedPacks_ACU(split.baseRows, packRefs),
     };
 
     const snapshots = chat.map((message) => ({
@@ -336,6 +509,9 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         }, async (ctx) => {
             ctx.assertFresh?.('vector_mirror_row_removal:before_write');
             await ctx.runCommit(async () => {
+                if (!isSummaryVectorMirrorTargetChatCurrent_ACU(chat, expectedStorageIdentity, expectedFileId)) {
+                    throw new SummaryVectorMirrorChatSwitchedError_ACU('目标聊天已切换，已取消写入纪要向量索引。');
+                }
                 for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
                     if (ref.frame.summaryVectorIndexFrame) {
                         delete ref.frame.summaryVectorIndexFrame;
@@ -351,6 +527,7 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
                     logEntries: [],
                 };
                 frame.summaryVectorIndexFrame = mirror;
+                if (!split.append(snapshot.embedding, packRefs)) throw new Error('纪要行来源已失效，取消发布。');
                 const violation = assertSummaryVectorMirrorFrameInvariantsV2_ACU(
                     chat,
                     isolationKey,
@@ -367,6 +544,12 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
             if (!item.message) continue;
             if (item.existed) item.message.TavernDB_ACU_IsolatedData = item.value;
             else delete item.message.TavernDB_ACU_IsolatedData;
+        }
+        if (error instanceof SummaryVectorMirrorChatSwitchedError_ACU) {
+            return emptyResult_ACU({
+                reason: 'chat_switched',
+                errors: [error.message],
+            });
         }
         return emptyResult_ACU({
             reason: 'rebuild_commit_failed',
@@ -461,9 +644,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         checkpointRowIds: inspect.rowIds,
         preparedRowIds: prepared.rows.map((row) => row.rowId),
     });
-    if (source.seededFromLiveTable) {
-        logDebug_ACU(`[向量镜像] C 时刻纪要表无法对上当前表（C=${inspect.rowIds.length}，当前=${prepared.rows.length}），重建将当前纪要表 ${source.rowIds.length} 行写入 vector_full。`);
-    }
+
     const preparedById = new Map(prepared.rows.map((row) => [row.rowId, row]));
     const reusable = new Map<string, SummaryVectorChunkRef_ACU[]>();
     const reusablePackRefsByHash = new Map<string, SummaryVectorPackRef_ACU>();
@@ -647,6 +828,8 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         }
     }
 
+    const split = await partitionMirrorRows_ACU(chat, isolationKey, selected.summaryKey, inspect.rowIds, rows);
+    if (!split.baseRows) return emptyResult_ACU({ reason: 'timeline_failed', errors: [split.error!] });
     const manifestPersist = await persistSummaryVectorMirrorManifestPrepared_ACU({
         chatKey: scope.chatKey,
         isolationKey: scope.isolationKey,
@@ -655,7 +838,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
             schema: 'summary_vector_mirror_manifest',
             version: 1,
             sourceTableKey: selected.summaryKey,
-            rows: rows.map((row) => ({ rowId: row.rowId, chunks: row.chunks })),
+            rows: split.baseRows,
         },
     });
     assertActive();
@@ -668,10 +851,10 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         sourceTableKey: selected.summaryKey,
         tableCheckpointFingerprint: getTableDataFingerprint_ACU(base.frame.checkpoint.data),
         embedding,
-        rowCount: rows.length,
-        vectorRevision: computeSummaryVectorMirrorCheckpointRevision_ACU(rows),
+        rowCount: split.baseRows.length,
+        vectorRevision: computeSummaryVectorMirrorCheckpointRevision_ACU(split.baseRows),
         manifestRef: manifestPersist.ref,
-        packRefs,
+        packRefs: retainedPacks_ACU(split.baseRows, packRefs),
     };
 
     const snapshots = chat.map((message) => ({
@@ -711,6 +894,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
                     logEntries: [],
                 };
                 frame.summaryVectorIndexFrame = mirror;
+                if (!split.append(embedding, packRefs)) throw new Error('纪要行来源已失效，取消重建。');
                 clearLegacyVectorFields_ACU(chat);
                 const violation = assertSummaryVectorMirrorFrameInvariantsV2_ACU(
                     chat,

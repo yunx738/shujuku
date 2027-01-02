@@ -19,8 +19,16 @@ const {
   mockAssertSingleFull: vi.fn(() => null as string | null),
   mockRunTableWriteTransaction: vi.fn(),
   mockReadDeletedReplyRollback: vi.fn(),
-  mockState: { chatKey: 'chat-a' },
+  mockState: { chatKey: 'chat-a', storageId: 'a' },
 }));
+
+vi.mock('../../../src/data/storage/chat-history', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/data/storage/chat-history')>();
+  return {
+    ...actual,
+    getActiveChatStorageIdentity_ACU: () => mockState.storageId,
+  };
+});
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: mockGetChatArray,
@@ -43,16 +51,24 @@ vi.mock('../../../src/service/table/native-swipe-table', () => ({
   readDeletedReplyRollback_ACU: mockReadDeletedReplyRollback,
 }));
 
-vi.mock('../../../src/service/table/storage-strategy-resolver', () => ({
-  isV2TagData_ACU: (tagData: any) => !!tagData
-    && typeof tagData === 'object'
-    && tagData.storageFrame?.version === 2
-    && Array.isArray(tagData.storageFrame.logEntries),
-}));
+vi.mock('../../../src/service/table/storage-strategy-resolver', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/storage-strategy-resolver')>();
+  return {
+    ...actual,
+    isV2TagData_ACU: (tagData: any) => !!tagData
+      && typeof tagData === 'object'
+      && tagData.storageFrame?.version === 2
+      && Array.isArray(tagData.storageFrame.logEntries),
+  };
+});
 
-vi.mock('../../../src/service/table/storage-frame-v2-persist', () => ({
-  assertSingleActiveFullCheckpointV2_ACU: mockAssertSingleFull,
-}));
+vi.mock('../../../src/service/table/storage-frame-v2-persist', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-persist')>();
+  return {
+    ...actual,
+    assertSingleActiveFullCheckpointV2_ACU: mockAssertSingleFull,
+  };
+});
 
 vi.mock('../../../src/service/table/table-write-transaction', () => ({
   runTableWriteTransaction_ACU: mockRunTableWriteTransaction,
@@ -61,13 +77,19 @@ vi.mock('../../../src/service/table/table-write-transaction', () => ({
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   get currentChatFileIdentifier_ACU() { return mockState.chatKey; },
   getCurrentIsolationKey_ACU: vi.fn(() => ''),
+  independentTableStates_ACU: {},
+  settings_ACU: { storageMode: 'native', dataIsolationEnabled: false, dataIsolationCode: '' },
 }));
 
-vi.mock('../../../src/shared/utils', () => ({
-  logDebug_ACU: vi.fn(),
-  logWarn_ACU: vi.fn(),
-  logError_ACU: vi.fn(),
-}));
+vi.mock('../../../src/shared/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/shared/utils')>();
+  return {
+    ...actual,
+    logDebug_ACU: vi.fn(),
+    logWarn_ACU: vi.fn(),
+    logError_ACU: vi.fn(),
+  };
+});
 
 import {
   captureCheckpointVaultForCurrentChat_ACU,
@@ -77,6 +99,7 @@ import {
   __resetCheckpointDeleteGuardForTests_ACU,
 } from '../../../src/service/chat/checkpoint-delete-guard';
 import { registerMaterialCheckpointRecoveryAdapter_ACU } from '../../../src/service/chat/material-checkpoint-sync';
+import { loadTableStateFromFramesV2_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 
 function fullCheckpoint(data: Record<string, any> = { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '剑']] } }) {
   return { kind: 'full' as const, createdAt: 1000, reason: 'compaction' as const, data };
@@ -120,6 +143,7 @@ beforeEach(() => {
     assertSimulation: () => null,
   });
   mockState.chatKey = 'chat-a';
+  mockState.storageId = 'a';
   mockSaveChatToHostStrict.mockResolvedValue(undefined);
   mockAssertSingleFull.mockReturnValue(null);
   mockRunTableWriteTransaction.mockImplementation(async (_options: any, task: any) => task());
@@ -444,6 +468,192 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     expect(result.error).toContain('违反单根不变量');
     expect(JSON.stringify(incMsg.TavernDB_ACU_IsolatedData)).toBe(before);
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+  });
+
+  function prepareMaterialGraft() {
+    const root = aiMsg('root', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
+    const survivor = aiMsg('inc', logFrame());
+    survivor.TavernDB_ACU_NativeSwipeState = { '': { version: 2, slot: 1 } };
+    registerMaterialCheckpointRecoveryAdapter_ACU({
+      capture: msg => msg === root ? {
+        continuation: { swipeId: '0', snapshot: 'A' }, simulation: { anchor: 'A', ledger: {} },
+      } : null,
+      graftContinuation(msg, artifact) { (msg as any)._qrf_continuation_agent = artifact; return true; },
+      graftSimulation(_, msg, artifact) { (msg as any)._qrf_world_simulation_state = artifact; return true; },
+      assertContinuation: () => null,
+      assertSimulation: () => null,
+    });
+    const chat = [root, survivor];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+    chat.shift();
+    return { chat, survivor, before: structuredClone(survivor) };
+  }
+
+  it.each(['原地复用', '新数组', '同聊天克隆', '原聊天'])('R6：删楼嫁接保存失败，回滚材料、表格和候选回复（%s）', async mode => {
+    const { chat, survivor, before } = prepareMaterialGraft();
+    let written: any;
+    let switched: string | undefined;
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      written = structuredClone(survivor);
+      if (mode === '同聊天克隆') chat.splice(0, chat.length, structuredClone(survivor));
+      if (mode === '原地复用' || mode === '新数组') {
+        mockState.storageId = 'b';
+        const next = [{ ...aiMsg('inc', logFrame()), _qrf_continuation_agent: { owner: 'B' },
+          _qrf_world_simulation_state: { owner: 'B' }, TavernDB_ACU_NativeSwipeState: { owner: 'B' } }];
+        switched = JSON.stringify(next);
+        if (mode === '原地复用') chat.splice(0, chat.length, ...next);
+        else mockGetChatArray.mockReturnValue(next);
+      }
+      throw new Error('host save failed');
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(result).toMatchObject({ recovered: false, graftedCount: 0, error: 'host save failed' });
+    expect(written._qrf_continuation_agent).toBeDefined();
+    expect(written._qrf_world_simulation_state).toBeDefined();
+    expect(written.TavernDB_ACU_NativeSwipeState).toBeUndefined();
+    if (switched) expect.soft(JSON.stringify(mockGetChatArray())).toBe(switched);
+    expect(survivor).toEqual(before);
+    if (mode === '同聊天克隆') {
+      expect(chat[0]._qrf_continuation_agent).toBeUndefined();
+      expect(chat[0]._qrf_world_simulation_state).toBeUndefined();
+    }
+  });
+
+  it.each(['原地替换消息对象', '替换整个消息数组'] as const)('R9-3：同聊天%s后删楼前移嫁接保存失败，当前消息数组与冷回放不残留未保存存档', async (replaceMode) => {
+    const { chat, survivor, before } = prepareMaterialGraft();
+    let liveChat = chat;
+    mockGetChatArray.mockImplementation(() => liveChat);
+    let attemptedSaveCopy: any[] | null = null;
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      attemptedSaveCopy = structuredClone(liveChat);
+      const replaced = structuredClone(liveChat);
+      if (replaceMode === '原地替换消息对象') {
+        liveChat.splice(0, liveChat.length, ...replaced);
+      } else {
+        liveChat = replaced;
+      }
+      throw new Error('host save failed');
+    });
+
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result).toMatchObject({ recovered: false, graftedCount: 0, error: 'host save failed' });
+    // 保存失败前确实向宿主提交了嫁接后的存档
+    expect(attemptedSaveCopy![0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(fullCheckpoint());
+    // 当前消息数组与原对象均完整还原：不残留未保存成功的存档、swipe 与材料均恢复
+    const currentChat = mockGetChatArray();
+    expect(currentChat[0]).toEqual(before);
+    expect(survivor).toEqual(before);
+    expect(currentChat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
+    expect(currentChat[0].TavernDB_ACU_NativeSwipeState).toEqual({ '': { version: 2, slot: 1 } });
+    // 对当前消息数组冷回放：不能读出未保存成功的 full checkpoint
+    const replayed = await loadTableStateFromFramesV2_ACU(currentChat, '');
+    expect(replayed).toBeNull();
+  });
+
+  it.each(['原地替换消息对象', '替换整个消息数组'] as const)('R9-3：同聊天%s后删楼回退嫁接保存失败，当前消息数组与冷回放保持原有存档', async (replaceMode) => {
+    const originalTable = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: '物品表', content: [['row_id', '物品名'], ['1', '原古剑']] },
+    };
+    const deletedArchiveTable = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { uid: 'sheet_0', name: '物品表', content: [['row_id', '物品名'], ['1', '未保存的新存档剑']] },
+    };
+    const earlier = aiMsg('更早楼原表', {
+      version: 2,
+      logEntries: [{ seq: 2, operations: [] }],
+      perSheetCheckpoints: {
+        sheet_0: {
+          kind: 'sheet_full',
+          createdAt: 1000,
+          reason: 'manual',
+          sheetKey: 'sheet_0',
+          data: originalTable.sheet_0,
+        },
+      },
+    });
+    const baseRoot = aiMsg('首楼原根', {
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 900, reason: 'init', data: originalTable },
+      logEntries: [],
+    });
+    const tailCompaction = aiMsg('末楼压缩根', {
+      version: 2,
+      checkpoint: { kind: 'full', createdAt: 3000, reason: 'compaction', data: deletedArchiveTable },
+      logEntries: [],
+    });
+    let liveChat = [baseRoot, earlier, tailCompaction];
+    mockGetChatArray.mockImplementation(() => liveChat);
+    captureCheckpointVaultForCurrentChat_ACU();
+    liveChat.splice(2, 1); // 删除末楼压缩根，触发向 earlier 回退嫁接
+    const earlierBefore = structuredClone(earlier);
+
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      const replaced = structuredClone(liveChat);
+      if (replaceMode === '原地替换消息对象') {
+        liveChat.splice(0, liveChat.length, ...replaced);
+      } else {
+        liveChat = replaced;
+      }
+      throw new Error('host save failed');
+    });
+
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result).toMatchObject({ recovered: false, graftedCount: 0, error: 'host save failed' });
+    const currentChat = mockGetChatArray();
+    expect(currentChat[1]).toEqual(earlierBefore);
+    expect(currentChat[1].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
+    // 对当前消息数组冷回放：仍是原表「原古剑」，而非未保存的「未保存的新存档剑」
+    const replayed = await loadTableStateFromFramesV2_ACU(currentChat, '');
+    expect(replayed?.sheet_0?.content).toEqual([['row_id', '物品名'], ['1', '原古剑']]);
+  });
+
+  it('R6：同聊天保存等待期间插入楼层，只回滚原消息，不按旧下标删除新增楼层材料', async () => {
+    const { chat, survivor, before } = prepareMaterialGraft();
+    const inserted = {
+      ...aiMsg('插入楼层'),
+      _qrf_continuation_agent: { owner: 'inserted' },
+      _qrf_world_simulation_state: { owner: 'inserted' },
+    };
+    const expected = JSON.stringify(inserted);
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      chat.unshift(inserted);
+      throw new Error('host save failed');
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(result.recovered).toBe(false);
+    expect(JSON.stringify(chat[0])).toBe(expected);
+    expect(survivor).toEqual(before);
+  });
+
+  it.each([false, true])('R6：删楼保存成功但切换聊天，不使用新消息重建保管库（网关监听=%s）', async withListener => {
+    if (withListener) installCheckpointDeleteGuard_ACU();
+    const { chat } = prepareMaterialGraft();
+    const vault = __getCheckpointVaultForTests_ACU();
+    mockSaveChatToHostStrict.mockImplementationOnce(async () => {
+      mockState.storageId = 'b';
+      chat.splice(0, chat.length, aiMsg('B'));
+      if (withListener) mockRegisterPostChatSaveListener.mock.calls[0][0]();
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(result.recovered).toBe(true);
+    expect(__getCheckpointVaultForTests_ACU()).toEqual(vault);
+  });
+
+  it('R6：等待删楼写锁期间已切换聊天，不执行嫁接或保存', async () => {
+    const { chat } = prepareMaterialGraft();
+    mockRunTableWriteTransaction.mockImplementationOnce(async (_, task) => {
+      mockState.storageId = 'b';
+      chat.splice(0, chat.length, aiMsg('B'));
+      return task();
+    });
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    expect(result.recovered).toBe(false);
+    expect(chat).toEqual([aiMsg('B')]);
   });
 
   it('宿主保存失败时回滚改动、保留保管库、下轮可重试成功', async () => {
@@ -1013,5 +1223,299 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
       expect(floor0.TavernDB_ACU_IsolatedData[''].storageFrame).toEqual(bTag0.storageFrame);
       expect(floor0.TavernDB_ACU_NativeSwipeState).toBe(origSwipe);
     });
+  });
+
+  it('缺口 1：删末尾 full checkpoint 回退嫁接到更早楼层时，应清除更早楼层被吸收的旧 perSheetCheckpoints 与 sheetTimelineEvents', async () => {
+    const staleUntimed = {
+      kind: 'sheet_full' as const,
+      createdAt: 1000,
+      reason: 'manual' as const,
+      sheetKey: 'sheet_0',
+      data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
+    };
+    const staleTimeline = {
+      ordinal: 0,
+      checkpoint: {
+        kind: 'sheet_full' as const,
+        createdAt: 1100,
+        reason: 'schema_change' as const,
+        sheetKey: 'sheet_0',
+        data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧重设']] },
+        timeline: { kind: 'sheet_rebase' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+      },
+    };
+    const earlier = aiMsg('更早楼', {
+      version: 2,
+      logEntries: [{ seq: 1, operations: [] }],
+      perSheetCheckpoints: { sheet_0: staleUntimed },
+      sheetTimelineEvents: [staleTimeline],
+    });
+    const repairedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'integrity_repair' as const,
+      data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const migratedHide = {
+      ordinal: 0,
+      checkpoint: hideCheckpoint('sheet_hidden', 1),
+    };
+    const tailArchive = aiMsg('末楼新存档', {
+      version: 2,
+      checkpoint: repairedRoot,
+      logEntries: [],
+      sheetTimelineEvents: [migratedHide],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.checkpoint).toEqual(repairedRoot);
+    expect(frame.logEntries).toEqual([]);
+    expect(frame.perSheetCheckpoints).toBeUndefined();
+    expect(frame.sheetTimelineEvents).toHaveLength(1);
+    expect(frame.sheetTimelineEvents[0].checkpoint.sheetKey).toBe('sheet_hidden');
+    expect(frame.sheetTimelineEvents[0].checkpoint.timeline).toEqual({
+      kind: 'sheet_hide',
+      activateAtMessageIndex: 0,
+      afterSeq: 0,
+    });
+  });
+
+  it('缺口 1：更早楼层回退嫁接 full 时，清除被吸收的旧快照但保留仍有效的隐藏表（含 perSheetCheckpoints 与 sheetTimelineEvents，保留数据/进度/来源预设且顺序合法）', async () => {
+    const legacyHidden = {
+      ...hideCheckpoint('sheet_legacy_hidden', 0),
+      data: { name: '旧格式隐藏表', content: [['row_id', '备注'], ['1', '旧隐藏内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastImportBaselineAiFloor: 1 },
+      hideSourcePresetName: '旧预设',
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 2 },
+    };
+    const timelineHidden = {
+      ...hideCheckpoint('sheet_old_hidden', 0),
+      data: { name: '时间线隐藏表', content: [['row_id', '备注'], ['1', '秘密内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+      hideSourcePresetName: '测试预设',
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 1 },
+    };
+    const absorbedHide = {
+      ...hideCheckpoint('sheet_0', 0),
+      data: { name: '物品表', content: [['row_id', '物品名'], ['1', '已被吸收的隐藏']] },
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+    };
+    const supersededHide = {
+      ...hideCheckpoint('sheet_revealed', 0),
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+    };
+    const revealAfterHide = {
+      kind: 'sheet_full' as const,
+      createdAt: 1500,
+      reason: 'schema_change' as const,
+      sheetKey: 'sheet_revealed',
+      data: { name: '已恢复表', content: [['row_id', '内容']] },
+      timeline: { kind: 'sheet_reveal' as const, activateAtMessageIndex: 0, afterSeq: 1 },
+    };
+    const earlierCarriedHide = {
+      ...hideCheckpoint('sheet_carried', 0),
+      data: { name: '已迁移隐藏表', content: [['row_id', '备注'], ['1', '旧版隐藏']] },
+      timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+    };
+    const earlier = aiMsg('更早楼含旧隐藏表与被吸收快照', {
+      version: 2,
+      logEntries: [],
+      perSheetCheckpoints: {
+        sheet_0: {
+          kind: 'sheet_full' as const,
+          createdAt: 1000,
+          reason: 'manual' as const,
+          sheetKey: 'sheet_0',
+          data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
+        },
+        sheet_legacy_hidden: legacyHidden,
+      },
+      sheetTimelineEvents: [
+        { ordinal: 0, checkpoint: absorbedHide },
+        { ordinal: 1, checkpoint: supersededHide },
+        { ordinal: 2, checkpoint: revealAfterHide },
+        { ordinal: 3, checkpoint: earlierCarriedHide },
+        { ordinal: 4, checkpoint: timelineHidden },
+      ],
+    });
+    const compactedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'compaction' as const,
+      data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const tailCarriedHide = {
+      ...hideCheckpoint('sheet_carried', 1),
+      createdAt: 2900,
+      data: { name: '已迁移隐藏表', content: [['row_id', '备注'], ['1', '新版隐藏']] },
+      hideSourcePresetName: '末楼预设',
+    };
+    const tailArchive = aiMsg('末楼压缩存档', {
+      version: 2,
+      checkpoint: compactedRoot,
+      logEntries: [],
+      sheetTimelineEvents: [{ ordinal: 0, checkpoint: tailCarriedHide }],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.checkpoint).toEqual(compactedRoot);
+    expect(frame.logEntries).toEqual([]);
+    expect(frame.perSheetCheckpoints).toBeUndefined();
+    expect(frame.sheetTimelineEvents).toHaveLength(3);
+    expect(frame.sheetTimelineEvents.map((e: any) => e.ordinal)).toEqual([0, 1, 2]);
+
+    const byKey = new Map<string, any>(
+      frame.sheetTimelineEvents.map((e: any) => [e.checkpoint.sheetKey, e.checkpoint]),
+    );
+    expect([...byKey.keys()].sort()).toEqual(['sheet_carried', 'sheet_legacy_hidden', 'sheet_old_hidden']);
+    expect(byKey.get('sheet_old_hidden')).toMatchObject({
+      sheetKey: 'sheet_old_hidden',
+      data: { name: '时间线隐藏表', content: [['row_id', '备注'], ['1', '秘密内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+      hideSourcePresetName: '测试预设',
+      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+    });
+    expect(byKey.get('sheet_legacy_hidden')).toMatchObject({
+      sheetKey: 'sheet_legacy_hidden',
+      data: { name: '旧格式隐藏表', content: [['row_id', '备注'], ['1', '旧隐藏内容']] },
+      scheduleSummary: { lastFilledAiFloor: 1, lastImportBaselineAiFloor: 1 },
+      hideSourcePresetName: '旧预设',
+      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+    });
+    expect(byKey.get('sheet_carried')).toMatchObject({
+      sheetKey: 'sheet_carried',
+      data: { name: '已迁移隐藏表', content: [['row_id', '备注'], ['1', '新版隐藏']] },
+      hideSourcePresetName: '末楼预设',
+      timeline: { kind: 'sheet_hide', activateAtMessageIndex: 0, afterSeq: 0 },
+    });
+  });
+
+  it('缺口 1：更早楼层仅有已被吸收的旧 perSheetCheckpoints 且无有效隐藏表时，回退嫁接后清空残留', async () => {
+    const earlier = aiMsg('更早楼无隐藏表', {
+      version: 2,
+      logEntries: [],
+      perSheetCheckpoints: {
+        sheet_0: {
+          kind: 'sheet_full' as const,
+          createdAt: 1000,
+          reason: 'manual' as const,
+          sheetKey: 'sheet_0',
+          data: { name: '物品表', content: [['row_id', '物品名'], ['1', '陈旧旧剑']] },
+        },
+      },
+    });
+    const compactedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'compaction' as const,
+      data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const tailArchive = aiMsg('末楼压缩存档', {
+      version: 2,
+      checkpoint: compactedRoot,
+      logEntries: [],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const frame = earlier.TavernDB_ACU_IsolatedData[''].storageFrame;
+    expect(frame.checkpoint).toEqual(compactedRoot);
+    expect(frame.perSheetCheckpoints).toBeUndefined();
+    expect(frame.sheetTimelineEvents).toBeUndefined();
+  });
+
+  it('K5：更早被吸收帧内同一隐藏表恢复后再次隐藏时，回退嫁接后仍保持最终隐藏先后顺序', async () => {
+    const earlier = aiMsg('更早楼含多次隐藏与重隐', {
+      version: 2,
+      logEntries: [],
+      sheetTimelineEvents: [
+        {
+          ordinal: 0,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1001,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_a',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'A_初版']] },
+            timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+        {
+          ordinal: 1,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1002,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_b',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'B_中间隐藏']] },
+            timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+        {
+          ordinal: 2,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1003,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_a',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'A_恢复']] },
+            timeline: { kind: 'sheet_reveal' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+        {
+          ordinal: 3,
+          checkpoint: {
+            kind: 'sheet_full' as const,
+            createdAt: 1004,
+            reason: 'schema_change' as const,
+            sheetKey: 'sheet_a',
+            data: { name: '角色表', content: [['row_id', '名称'], ['1', 'A_最终隐藏']] },
+            timeline: { kind: 'sheet_hide' as const, activateAtMessageIndex: 0, afterSeq: 0 },
+          },
+        },
+      ],
+    });
+    const compactedRoot = {
+      kind: 'full' as const,
+      createdAt: 3000,
+      reason: 'compaction' as const,
+      data: { sheet_0: { name: '背包', content: [['row_id', '物品名'], ['1', '新存档剑']] } },
+    };
+    const tailArchive = aiMsg('末楼压缩存档', {
+      version: 2,
+      checkpoint: compactedRoot,
+      logEntries: [],
+    });
+    const chat = [earlier, tailArchive];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+
+    chat.splice(1, 1);
+    const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
+
+    expect(result.recovered).toBe(true);
+    const events = earlier.TavernDB_ACU_IsolatedData[''].storageFrame.sheetTimelineEvents;
+    expect(events.map((e: any) => e.checkpoint.sheetKey)).toEqual(['sheet_b', 'sheet_a']);
+    expect(events[1].ordinal).toBeGreaterThan(events[0].ordinal);
+    expect(events[1].checkpoint.data.content).toEqual([['row_id', '名称'], ['1', 'A_最终隐藏']]);
   });
 });

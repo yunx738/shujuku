@@ -27,7 +27,12 @@ import { hasUnloadedHostSwipes_ACU } from '../../data/gateways/chat-message-snap
 import { logDebug_ACU, logError_ACU, logWarn_ACU, isSummaryOrOutlineTable_ACU } from '../../shared/utils';
 import { getLastOptimizationBase_ACU, isContentOptimizationRunning_ACU, performContentOptimization_ACU, setLastOptimizationBase_ACU, _beginContentOptimizationRun_ACU, _endContentOptimizationRun_ACU, _set_contentOptimizationAbortRequested_ACU, contentOptimizationAbortRequested_ACU, type ContentReplaceMode_ACU } from '../optimization/content-optimization';
 import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { sanitizeSheetForStorage_ACU } from '../template/chat-scope';
+import {
+    captureChatOperationScope_ACU,
+    chatOperationScopeMatches_ACU,
+    type ChatOperationScopeSnapshot_ACU,
+} from '../runtime/chat-operation-scope';
+import { clearChatSheetGuideDataForIsolationKey_ACU, sanitizeSheetForStorage_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { MESSAGE_TABLE_FIELDS_ACU, NATIVE_SWIPE_TABLE_FIELD_ACU, clearTableFieldsForIsolation_ACU, collectSheetIdentityAliasesForPurge_ACU, isEmptyV2StorageFrameShell_ACU, isPrunableEmptyTagDataAfterV2FrameRemoval_ACU, purgeManualRefillIncrementalSheetKeysFromMessage_ACU, purgeSheetKeysFromMessage_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { MAX_CHECKPOINT_RISK_DETAILS_ACU, scanTargetKeysResidue_ACU } from '../../data/repositories/target-keys-diagnostics';
 import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-history';
@@ -40,10 +45,13 @@ import { assignSummaryVectorIndexStateToTagData_ACU, readSummaryVectorIndexState
 import type { ChatSummaryVectorIndexManifest_ACU, SummaryVectorIndexExternalFileRef_ACU, SummaryVectorIndexSafeGcScopeHint_ACU } from '../vector/summary-vector-index-types';
 import { finalizeFoldedSummaryVectorMirrorFiles_ACU, foldSummaryVectorMirrorAtBoundary_ACU } from '../vector/summary-vector-mirror-fold';
 import { runScopedRetentionGcAfterFlush_ACU } from '../vector/summary-vector-index-chat-deletion-gc';
-import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
-import { collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from '../table/storage-frame-v2-replay';
-import { appendFrameSheetTimelineEvents_ACU, getLatestFrameSheetCheckpoint_ACU } from '../table/storage-frame-v2-sheet-events';
-import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
+import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU, resolveTableStorageStrategy_ACU } from '../table/storage-strategy-resolver';
+import { inspectIsolatedDataContainer_ACU } from '../table/storage-frame-v2-root';
+import { collectReplayRootSchedule_ACU, collectScheduleSummaryFromFramesV2_ACU, deriveSheetLifecycleFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, sortHiddenSheetKeysByHideOrder_ACU } from '../table/storage-frame-v2-replay';
+import { appendFrameSheetTimelineEvents_ACU, getFrameSheetCheckpointRecords_ACU, getLatestFrameSheetCheckpoint_ACU, getOrderedFrameSheetCheckpointRecords_ACU } from '../table/storage-frame-v2-sheet-events';
+import { getCurrentStorageMode } from '../table/storage-mode';
+import { reconcileRevealedSheetWithTemplate_ACU } from '../template/chat-template-reconciler';
+import { assertSingleActiveFullCheckpointV2_ACU, collectCurrentTableArchiveBackups_ACU, frameHasSuffixReplayArtifact_ACU, validateManualRefillSessionStateV1_ACU } from '../table/storage-frame-v2-persist';
 import {
     applyNativeSwipeStatePatches_ACU,
     planNativeSwipeStateReconcileForBodyEdit_ACU,
@@ -55,6 +63,7 @@ import { getOriginalFullFrameFingerprint_ACU, hasActiveProvisionalBridgeAnywhere
 import type { ManualRefillSessionStateV1_ACU, TableCheckpointV2_ACU, TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../table/storage-frame-v2-types';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
+import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU } from '../../shared/sheet-identity-merge';
 import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from '../table/canonical-checkpoint-builder';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { purgeCurrentChatDatabaseState_ACU, type ChatDatabasePurgeResult_ACU } from './chat-database-purge';
@@ -189,7 +198,7 @@ async function deleteVectorIndexManifestFromTagData_ACU(
     return hadState || !!manifest;
 }
 
-async function cleanupVectorIndexManifestsAfterCommit_ACU(manifests: any[]): Promise<string[]> {
+async function cleanupVectorIndexManifestsAfterCommit_ACU(manifests: any[], logScope = '手动重填基底替换'): Promise<string[]> {
     const warnings: string[] = [];
     for (const manifest of manifests) {
         try {
@@ -197,7 +206,7 @@ async function cleanupVectorIndexManifestsAfterCommit_ACU(manifests: any[]): Pro
         } catch (error: any) {
             const warning = `外置向量索引资源清理失败：${error?.message || String(error || '未知错误')}`;
             warnings.push(warning);
-            logWarn_ACU(`[手动重填基底替换] ${warning}`, error);
+            logWarn_ACU(`[${logScope}] ${warning}`, error);
         }
     }
     return warnings;
@@ -551,15 +560,42 @@ function countAiFloorAtMessage_ACU(chat: any[], messageIndex: number): number {
     return count;
 }
 
-function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string, messageIndex: number): boolean {
+/** 只试放被挪走的存档帧。与填到存档层时一样，已生效的日志和单表快照不再重放。 */
+export async function foldCheckpointCorrections_ACU(
+    chat: any[], isolationKey: string, messageIndex: number, aiFloor: number, frame: TableStorageFrameV2_ACU,
+): Promise<void> {
+    if (!frame.checkpoint || !frame.logEntries.some(entry => entry.ownerMessageIndex !== undefined)) return;
+    const isolated = [{ is_user: false, TavernDB_ACU_IsolatedData: { [isolationKey]: { _acu_storage_version: 2, storageFrame: frame } } }];
+    const replay = await loadTableStateFromFramesV2Detailed_ACU(isolated, isolationKey, {
+        updateRuntimeState: false, compatibilityMode: 'disabled', backgroundFixation: 'skip', skipSnapshotCache: true,
+        templateSnapshotOverride: resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey),
+    });
+    if (!replay) throw new Error(`无法回放楼层 #${messageIndex} 的存档更正。`);
+    const ref = { frame, messageIndex, aiFloor };
+    const scheduleSummary = collectReplayRootSchedule_ACU(chat, isolationKey, {
+        frameRefs: [ref], checkpointRef: ref, rootMessageIndex: messageIndex, transitionRef: null,
+    });
+    const hidden = getOrderedFrameSheetCheckpointRecords_ACU(frame).map(record => record.checkpoint)
+        .filter(cp => cp.timeline?.kind === 'sheet_hide' && !replay.data[cp.sheetKey]);
+    frame.checkpoint = { ...frame.checkpoint, data: replay.data, scheduleSummary };
+    delete frame.checkpoint.event;
+    frame.logEntries = [];
+    delete frame.perSheetCheckpoints;
+    delete frame.sheetTimelineEvents;
+    appendFrameSheetTimelineEvents_ACU(frame, hidden);
+}
+
+async function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string, messageIndex: number): Promise<boolean> {
     const msg = chat?.[messageIndex];
     if (!msg || msg.is_user) return false;
     const tagData = readIsolatedTagData_ACU(msg, isolationKey);
     if (!isV2TagData_ACU(tagData)) return false;
 
     const frame = tagData.storageFrame;
+    if (frame.checkpoint?.kind !== 'full') return false;
+    const aiFloor = countAiFloorAtMessage_ACU(chat, messageIndex);
+    await foldCheckpointCorrections_ACU(chat, isolationKey, messageIndex, aiFloor, frame);
     const checkpoint = frame.checkpoint;
-    if (checkpoint?.kind !== 'full') return false;
 
     const existingEntries = Array.isArray(frame.logEntries) ? frame.logEntries : [];
     const finiteSeqs = existingEntries.map(entry => Number(entry.seq)).filter(Number.isFinite);
@@ -587,17 +623,18 @@ function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string,
             fallbackData[sheetKey] = JSON.parse(JSON.stringify(sheetCheckpoint.data));
         }
     }
-    const sheetKeys = Object.keys(fallbackData).filter(key => key.startsWith('sheet_'));
     const downgradeEntry: TableMutationLogEntryV2_ACU = {
         seq,
         entryId: `downgraded-checkpoint-${messageIndex}-${checkpoint.createdAt || Date.now()}`,
         createdAt: checkpoint.createdAt || Date.now(),
         source: 'system',
         targetMessageIndex: messageIndex,
-        aiFloor: countAiFloorAtMessage_ACU(chat, messageIndex),
-        filledSheetKeys: sheetKeys,
-        changedSheetKeys: sheetKeys,
-        groupKeys: [],
+        aiFloor,
+        // 降级不是一次全表填表；否则旧层会把已合并的更正进度抬到存档层。
+        filledSheetKeys: checkpoint.event?.filledSheetKeys ?? [],
+        changedSheetKeys: checkpoint.event?.changedSheetKeys ?? [],
+        groupKeys: checkpoint.event?.groupKeys ?? [],
+        checkpointScheduleSummary: checkpoint.scheduleSummary,
         operations: [{ kind: 'data_replace', data: fallbackData, reason: 'checkpoint_fallback' }],
         writeSet: [{ kind: 'all' }],
     };
@@ -607,7 +644,7 @@ function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string,
 }
 
 
-function downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat: any[], anchorIndex: number): number {
+async function downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat: any[], anchorIndex: number): Promise<number> {
     if (!Array.isArray(chat) || anchorIndex < 0 || anchorIndex >= chat.length) return 0;
 
     let downgradedCount = 0;
@@ -620,14 +657,14 @@ function downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat: any[], anchorInd
             if (!msg || msg.is_user) continue;
             const tagData = readIsolatedTagData_ACU(msg, isolationKey);
             if (!isV2TagData_ACU(tagData) || tagData.storageFrame.checkpoint?.kind !== 'full') continue;
-            if (downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
+            if (await downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
         }
     }
 
     return downgradedCount;
 }
 
-function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any[], anchorIndex: number): number {
+async function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any[], anchorIndex: number): Promise<number> {
     if (!Array.isArray(chat) || anchorIndex < 0 || anchorIndex >= chat.length) return 0;
 
     let downgradedCount = 0;
@@ -646,7 +683,7 @@ function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any
             // 降级是无损的（checkpoint.data → seq ≤ 0 的 data_replace fallback entry），
             // 数学上不改变回放输出，P5-3 用指纹比对实测举证。
             if (checkpoint?.kind !== 'full') continue;
-            if (downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
+            if (await downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
         }
     }
     return downgradedCount;
@@ -664,14 +701,37 @@ function collectV2FullCheckpointRefsForIsolation_ACU(chat: any[], isolationKey: 
     return refs;
 }
 
+function isChatServiceOperationChatCurrent_ACU(
+    expectedChat: unknown[],
+    operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+    const liveChat = getChatArray_ACU();
+    return liveChat === expectedChat
+        && chatOperationScopeMatches_ACU(operationScope, liveChat, operationScope.isolationKey);
+}
+
+function isChatServiceOperationScopeCurrent_ACU(
+    expectedChat: unknown[],
+    operationScope: ChatOperationScopeSnapshot_ACU,
+): boolean {
+    const liveChat = getChatArray_ACU();
+    return liveChat === expectedChat
+        && chatOperationScopeMatches_ACU(operationScope, liveChat);
+}
+
 async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
     chat: any[],
     boundary: RetainedCheckpointBoundary_ACU,
     options: BoundaryCheckpointEnsureOptions_ACU = {},
     checkpointReason: 'compaction' | 'periodic' = 'compaction',
+    operationScope?: ChatOperationScopeSnapshot_ACU,
 ): Promise<BoundaryCheckpointEnsureResult_ACU> {
     if (!boundary.shouldRotateCheckpoint || boundary.indicesToPurge.length === 0) {
         return { success: true, changed: false, skipped: true };
+    }
+    const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, getCurrentIsolationKey_ACU());
+    if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+        return { success: false, changed: false, error: '边界 checkpoint 执行前聊天已切换，已取消写入。' };
     }
 
     const anchorIndex = boundary.anchorIndex;
@@ -701,11 +761,17 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
         let foldFiles: SummaryVectorIndexExternalFileRef_ACU[] = [];
         const materialSnapshots = snapshotMaterialCheckpointFields_ACU(chat);
         try {
-            const boundaryWrite = await writeV2BoundaryCheckpointBeforePurge_ACU(chat, anchorIndex, checkpointReason);
+            const boundaryWrite = await writeV2BoundaryCheckpointBeforePurge_ACU(chat, anchorIndex, checkpointReason, effectiveScope);
+            if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                throw new Error('边界 checkpoint 准备完成后聊天已切换，已取消写入。');
+            }
             changed = boundaryWrite.changed;
             foldFiles = boundaryWrite.foldFiles;
-            downgradedCount = downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat, anchorIndex);
-            obsoleteInitDowngradedCount = downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat, anchorIndex);
+            downgradedCount = await downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat, anchorIndex);
+            obsoleteInitDowngradedCount = await downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat, anchorIndex);
+            if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                throw new Error('边界 checkpoint 降级期间聊天已切换，已取消写入。');
+            }
             // 单根不变量：降级后同一隔离键必须至多一个 full checkpoint，
             // 否则写新边界基线前就把历史搞成多根，回放只认最后一个，之前增量全部失效。
             for (const isolationKey of collectIsolationKeysWithV2Frames_ACU(chat)) {
@@ -715,16 +781,25 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
                 }
             }
             if ((changed || downgradedCount > 0 || obsoleteInitDowngradedCount > 0) && options.save !== false) {
+                if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                    throw new Error('边界 checkpoint 保存前聊天已切换，已取消保存。');
+                }
                 // 边界 full checkpoint 是删除旧楼数据前唯一的恢复基线；仅降级其他楼时锚点同样成为唯一根，均回读锚点楼确认。
                 await saveChatToHostStrict_ACU({ verifyFields: [{ messageIndex: anchorIndex, field: 'TavernDB_ACU_IsolatedData' }] });
             }
         } catch (error: any) {
-            snapshots.forEach((snapshot, messageIndex) => restoreMessageFieldSnapshot_ACU(chat[messageIndex], snapshot));
-            restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(chat, effectiveScope);
+            if (stillCurrentChat) {
+                snapshots.forEach((snapshot, messageIndex) => restoreMessageFieldSnapshot_ACU(chat[messageIndex], snapshot));
+                restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
+            }
+            const baseMessage = error?.message || String(error || '边界 checkpoint 写入失败。');
             return {
                 success: false,
                 changed: false,
-                error: error?.message || String(error || '边界 checkpoint 写入失败。'),
+                error: stillCurrentChat
+                    ? baseMessage
+                    : `边界 checkpoint 写入失败，且期间聊天已切换，未改动当前聊天内存：${baseMessage}`,
                 ...(typeof error?.failedIsolationKey === 'string' ? { failedIsolationKey: error.failedIsolationKey } : {}),
                 anchorIndex,
             };
@@ -736,11 +811,14 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
                 logWarn_ACU('[V2 Compaction] 聊天边界 checkpoint 已严格保存，但折叠镜像文件转 published 失败；保留 prepared 供后续 GC/重试:', error);
             }
             const foldScope = foldFiles[0]?.scope;
-            void runScopedRetentionGcAfterFlush_ACU({
-                chatKey: String(foldScope?.chatKey || currentChatFileIdentifier_ACU || ''),
-                isolationKey: String(foldScope?.isolationKey || getCurrentIsolationKey_ACU()),
-                sourceTableKey: String(foldScope?.sourceTableKey || ''),
-            }).catch((): void => undefined);
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(chat, effectiveScope);
+            if (foldScope?.chatKey || stillCurrentChat) {
+                void runScopedRetentionGcAfterFlush_ACU({
+                    chatKey: String(foldScope?.chatKey || (stillCurrentChat ? currentChatFileIdentifier_ACU : '') || ''),
+                    isolationKey: String(foldScope?.isolationKey || (stillCurrentChat ? getCurrentIsolationKey_ACU() : effectiveScope.isolationKey)),
+                    sourceTableKey: String(foldScope?.sourceTableKey || ''),
+                }).catch((): void => undefined);
+            }
         }
         return { success: true, changed: changed || downgradedCount > 0 || obsoleteInitDowngradedCount > 0, anchorIndex };
     }
@@ -786,6 +864,7 @@ export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
     // 注意：recover 自身会开启 exclusive write transaction，必须在 compaction 的
     // transaction 之外调用，避免嵌套事务死锁。
     const preflightChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(preflightChat, getCurrentIsolationKey_ACU());
     if (hasActiveProvisionalBridgeAnywhere_ACU(preflightChat)) {
         const recovery = await recoverProvisionalBridgeSession_ACU({ isolationKey: getCurrentIsolationKey_ACU() });
         if (!recovery.ok) {
@@ -801,6 +880,10 @@ export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async () => {
+        if (!isChatServiceOperationChatCurrent_ACU(preflightChat, operationScope)) {
+            logDebug_ACU('[V2 Compaction] 等待锁或恢复期间聊天已切换，跳过边界 checkpoint 建立。');
+            return { success: false, changed: false, error: '边界 checkpoint 执行前聊天已切换，已取消写入。' };
+        }
         const retainCount = settings_ACU.retainRecentLayers || 0;
 
         const chat = getChatArray_ACU();
@@ -813,7 +896,7 @@ export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
         if (retainCount > 0) {
             const boundary = resolveRetainedCheckpointBoundary_ACU(chat, retainCount);
             if (boundary.shouldRotateCheckpoint) {
-                return ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, boundary, options, 'compaction');
+                return ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, boundary, options, 'compaction', operationScope);
             }
             logDebug_ACU(`[V2 Compaction] AI 楼层总数(${boundary.aiMessageIndices.length}) < 滚动触发层数(${boundary.effectiveRetainCount}=保留${retainCount}+缓冲${RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU})，检查 periodic 前滚。`);
         }
@@ -823,7 +906,7 @@ export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
         const periodicBoundary = resolvePeriodicCheckpointBoundary_ACU(chat, retainCount);
         if (periodicBoundary.shouldRotateCheckpoint) {
             logDebug_ACU(`[V2 Compaction] periodic 前滚触发：锚点楼层 #${periodicBoundary.anchorIndex}，尾部缓冲 ${periodicBoundary.bufferLayers} 层。`);
-            return ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, periodicBoundary, options, 'periodic');
+            return ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, periodicBoundary, options, 'periodic', operationScope);
         }
 
         return { success: true, changed: false, skipped: true };
@@ -853,6 +936,7 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
     chat: any[],
     boundaryAnchorIndex: number,
     checkpointReason: 'compaction' | 'periodic' = 'compaction',
+    operationScope?: ChatOperationScopeSnapshot_ACU,
 ): Promise<{ changed: boolean; foldFiles: SummaryVectorIndexExternalFileRef_ACU[] }> {
     if (boundaryAnchorIndex < 0 || !chat[boundaryAnchorIndex] || chat[boundaryAnchorIndex].is_user) {
         throw new Error(`边界 checkpoint 写入失败：boundaryAnchorIndex=${boundaryAnchorIndex} 不是有效 AI 楼层。`);
@@ -941,6 +1025,9 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
                 error.failedIsolationKey = isolationKey;
                 throw error;
             }
+            if (operationScope && !isChatServiceOperationChatCurrent_ACU(chat, operationScope)) {
+                throw new Error('边界 checkpoint 收敛前聊天已切换，已取消写入。');
+            }
             const transitionMessage = chat[transitionRef.messageIndex];
             const transitionTagData = transitionMessage?.TavernDB_ACU_IsolatedData?.[isolationKey];
             if (transitionTagData && typeof transitionTagData === 'object') {
@@ -966,6 +1053,9 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             const error = new Error(`边界 checkpoint 写入失败：无法在 boundaryAnchorIndex=${boundaryAnchorIndex} 前恢复 isolationKey=[${isolationKey || '无标签'}] 的 V2 数据。`) as Error & { failedIsolationKey?: string };
             error.failedIsolationKey = isolationKey;
             throw error;
+        }
+        if (operationScope && !isChatServiceOperationChatCurrent_ACU(chat, operationScope)) {
+            throw new Error('边界 checkpoint 写入前聊天已切换，已取消写入。');
         }
         const data = replay.data;
 
@@ -1005,7 +1095,8 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             maxMessageIndex: boundaryAnchorIndex,
         });
         const migratedHiddenCheckpoints: TableSheetCheckpointV2_ACU[] = [];
-        for (const hiddenSheetKey of lifecycle.hiddenSheetKeys) {
+        // 按隐藏先后写入（由事件的 ordinal 承载先后顺序），避免按表键字典序写回导致压缩后先后丢失。
+        for (const hiddenSheetKey of sortHiddenSheetKeysByHideOrder_ACU(lifecycle.hiddenSheetKeys, lifecycle.statusBySheetKey)) {
             const entry = lifecycle.statusBySheetKey[hiddenSheetKey];
             const restoreData = entry?.restoreSourceData;
             if (!restoreData) {
@@ -1082,6 +1173,9 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             }
         }
 
+        if (operationScope && !isChatServiceOperationChatCurrent_ACU(chat, operationScope)) {
+            throw new Error('边界 checkpoint 收敛前聊天已切换，已取消写入。');
+        }
         anchorMsg.TavernDB_ACU_IsolatedData[isolationKey] = {
             ...(existingTagData || {}),
             storageFrame: frame,
@@ -1100,7 +1194,9 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
         await foldVectorMirrorAfterBoundaryWrite_ACU(chat, isolationKey, boundaryAnchorIndex, foldFiles);
     }
 
-    if (changed) notifyMaterialCheckpointFloor_ACU(chat, boundaryAnchorIndex);
+    if (changed && (!operationScope || isChatServiceOperationChatCurrent_ACU(chat, operationScope))) {
+        notifyMaterialCheckpointFloor_ACU(chat, boundaryAnchorIndex);
+    }
     return { changed, foldFiles };
 }
 
@@ -1371,6 +1467,25 @@ async function applyMessageTextAndExtraToHost_ACU(
     const msg = chat?.[messageIndex];
     if (!msg) return false;
 
+    const operationScope = captureChatOperationScope_ACU(chat, getCurrentIsolationKey_ACU());
+    const postWriteOperationScope: ChatOperationScopeSnapshot_ACU | null = messageIndex === 0 && operationScope.hadFirstMessage
+        ? {
+            ...operationScope,
+            firstMessageFingerprint: [
+                msg.is_user ? 'u' : 'a',
+                String(msg.name ?? ''),
+                String(msg.send_date ?? ''),
+                String(newContent ?? ''),
+            ].join('\u0000'),
+        }
+        : null;
+    const isOperationChatCurrent = (allowPostWriteFirstMessage = false): boolean => (
+        isChatServiceOperationChatCurrent_ACU(chat, operationScope)
+        || (allowPostWriteFirstMessage
+            && postWriteOperationScope !== null
+            && isChatServiceOperationChatCurrent_ACU(chat, postWriteOperationScope))
+    );
+
     // 写前完整快照：保证宿主保存或同步失败时可完整回滚 mes / message / extra / swipes / 表格归档
     const hadMes = Object.prototype.hasOwnProperty.call(msg, 'mes');
     const prevMes = msg.mes;
@@ -1432,13 +1547,22 @@ async function applyMessageTextAndExtraToHost_ACU(
             { refresh: 'affected' },
         );
     } catch (setError) {
-        restoreMessageFields(msg);
+        if (isOperationChatCurrent(true)) {
+            restoreMessageFields(msg);
+        } else {
+            logWarn_ACU('[正文优化] setChatMessages 抛错，且期间聊天已切换，跳过回滚以保护当前聊天内存:', setError);
+        }
         throw setError;
     }
 
     if (success) {
+        if (!isOperationChatCurrent(true)) {
+            logWarn_ACU('[正文优化] setChatMessages 返回后聊天已切换，已取消后续同步与保存。');
+            return false;
+        }
         const liveChat = getChatArray_ACU();
-        const liveMsg = liveChat?.[messageIndex] ?? msg;
+        const liveMsg = liveChat?.[messageIndex];
+        if (!liveMsg) return false;
         let needSave = false;
         const liveHasSwipeSlot = canTouchSwipeSlot(liveMsg);
         const prevLiveSwipeSlotValue = liveHasSwipeSlot ? liveMsg.swipes[swipeId] : undefined;
@@ -1451,30 +1575,44 @@ async function applyMessageTextAndExtraToHost_ACU(
             try {
                 await saveChatToHost_ACU();
             } catch (swipeSaveError) {
-                rollbackSwipe?.();
-                restoreMessageFields(liveMsg);
-                if (!hasSwipeSlot && liveHasSwipeSlot && Array.isArray(liveMsg.swipes) && swipeId >= 0 && swipeId < liveMsg.swipes.length) {
-                    liveMsg.swipes[swipeId] = prevLiveSwipeSlotValue;
+                const stillCurrentChat = isOperationChatCurrent(true);
+                if (stillCurrentChat) {
+                    rollbackSwipe?.();
+                    restoreMessageFields(liveMsg);
+                    if (!hasSwipeSlot && liveHasSwipeSlot && Array.isArray(liveMsg.swipes) && swipeId >= 0 && swipeId < liveMsg.swipes.length) {
+                        liveMsg.swipes[swipeId] = prevLiveSwipeSlotValue;
+                    }
+                    if (liveMsg !== msg) restoreMessageFields(msg);
+                    try {
+                        await setChatMessages_ACU(
+                            [{
+                                message_id: msg.message_id ?? messageIndex,
+                                mes: prevMes,
+                                message: hadMessage ? prevMessage : prevMes,
+                                extra: prevExtraSnapshot,
+                            }],
+                            { refresh: 'affected' },
+                        );
+                    } catch {
+                        // best-effort host revert; in-memory rollback already completed
+                    }
+                    logWarn_ACU('[正文优化] 同步 Swipe/归档状态保存失败，已完整回滚消息与归档改动:', swipeSaveError);
+                } else {
+                    logWarn_ACU('[正文优化] 同步 Swipe/归档状态保存失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', swipeSaveError);
                 }
-                if (liveMsg !== msg) restoreMessageFields(msg);
-                try {
-                    await setChatMessages_ACU(
-                        [{
-                            message_id: msg.message_id ?? messageIndex,
-                            mes: prevMes,
-                            message: hadMessage ? prevMessage : prevMes,
-                            extra: prevExtraSnapshot,
-                        }],
-                        { refresh: 'affected' },
-                    );
-                } catch {
-                    // best-effort host revert; in-memory rollback already completed
-                }
-                logWarn_ACU('[正文优化] 同步 Swipe/归档状态保存失败，已完整回滚消息与归档改动:', swipeSaveError);
                 throw swipeSaveError;
+            }
+            if (!isOperationChatCurrent(true)) {
+                logWarn_ACU('[正文优化] 同步 Swipe/归档状态保存期间聊天已切换，操作未在原聊天完成。');
+                return false;
             }
         }
         return true;
+    }
+
+    if (!isOperationChatCurrent(false)) {
+        logWarn_ACU('[正文优化] 降级写回前聊天已切换，已取消写入与保存。');
+        return false;
     }
 
     // 降级方案：直接更新聊天数组并同步 swipes 与归档，保存失败则完整回滚
@@ -1488,14 +1626,25 @@ async function applyMessageTextAndExtraToHost_ACU(
     try {
         await saveChatToHost_ACU();
     } catch (saveError) {
-        rollbackSwipe?.();
-        restoreMessageFields(msg);
+        if (isOperationChatCurrent(true)) {
+            rollbackSwipe?.();
+            restoreMessageFields(msg);
+        } else {
+            logWarn_ACU('[正文优化] 降级写回保存失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', saveError);
+        }
         throw saveError;
+    }
+    if (!isOperationChatCurrent(true)) {
+        logWarn_ACU('[正文优化] 降级写回保存期间聊天已切换，已跳过刷新当前聊天消息块。');
+        return false;
     }
     if (typeof refreshMessageBlock_ACU === 'function') {
         await refreshMessageBlock_ACU(messageIndex);
     } else {
         await emitMessageUpdated_ACU(messageIndex);
+    }
+    if (!isOperationChatCurrent(true)) {
+        return false;
     }
     return true;
 }
@@ -1561,7 +1710,10 @@ export async function replaceChatMessage_ACU(messageIndex: number, newContent: s
         } satisfies ContentReplaceRevisionSlot_ACU;
         extra[CONTENT_REPLACE_REVISIONS_FIELD_ACU] = existingRevisions;
 
-        await applyMessageTextAndExtraToHost_ACU(messageIndex, newContent, extra, oldContent);
+        const applied = await applyMessageTextAndExtraToHost_ACU(messageIndex, newContent, extra, oldContent);
+        if (!applied) {
+            return false;
+        }
 
         setLastOptimizationBase_ACU({
             messageIndex,
@@ -2101,7 +2253,7 @@ export async function saveCurrentDataForTable_ACU(sheetKey: string) {
  * 按 AI 楼层计数，用户可见语义保留最近 N 个 AI 楼层；额外等待 20 个 AI 楼层缓冲后滚动边界 checkpoint。
  * 仅保护聊天第一层的"空白指导表"（TavernDB_ACU_InternalSheetGuide），不保护整层本地数据。
  */
-async function purgeOldLayerDataCore_ACU() {
+async function purgeOldLayerDataCore_ACU(operationScope?: ChatOperationScopeSnapshot_ACU) {
     const retainCount = settings_ACU.retainRecentLayers || 0;
     if (retainCount <= 0) {
         logDebug_ACU('[数据清理] retainRecentLayers 为 0 或未设置，跳过清理。');
@@ -2111,6 +2263,11 @@ async function purgeOldLayerDataCore_ACU() {
     const chat = getChatArray_ACU();
     if (!chat || !Array.isArray(chat) || chat.length === 0) {
         logDebug_ACU('[数据清理] 聊天记录为空，跳过清理。');
+        return;
+    }
+    const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, getCurrentIsolationKey_ACU());
+    if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+        logDebug_ACU('[数据清理] 等待事务锁期间聊天已切换，跳过清理。');
         return;
     }
 
@@ -2130,9 +2287,13 @@ async function purgeOldLayerDataCore_ACU() {
     logDebug_ACU(`[数据清理] 将清理 ${indicesToPurge.length} 层旧消息的本地数据（保留最近 ${retainCount} 个 AI 楼层，缓冲 ${RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU} 个 AI 楼层后滚动 checkpoint）...`);
 
     // ── [V2 边界 checkpoint] 删除旧 frame 前，确保最新保留 AI 窗口首个 AI 楼层有 full checkpoint ──
-    const checkpointResult = await ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, boundary, { reason: 'purge', save: true });
+    const checkpointResult = await ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, boundary, { reason: 'purge', save: true }, 'compaction', effectiveScope);
     if (!checkpointResult.success) {
         logError_ACU('[V2 Compaction] 写入边界 checkpoint 失败，已中止本次清理以避免恢复链断裂:', checkpointResult.error);
+        return;
+    }
+    if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+        logWarn_ACU('[数据清理] 边界 checkpoint 保存后聊天已切换，跳过旧楼层清理以避免改动当前聊天。');
         return;
     }
 
@@ -2239,20 +2400,28 @@ async function purgeOldLayerDataCore_ACU() {
             await saveChatToHostStrict_ACU();
             logDebug_ACU(`[数据清理] 已严格保存 ${purgedCount} 层消息的本地数据清理，已移除 ${purgedVectorManifestCount} 组交火向量索引引用。`);
         } catch (e) {
-            purgeSnapshots.forEach((snapshot, messageIndex) => {
-                restoreMessageFieldSnapshot_ACU(chat[messageIndex], snapshot);
-                purgedFieldDescriptors.get(messageIndex)?.forEach((descriptor, key) => {
-                    if (descriptor) {
-                        Object.defineProperty(chat[messageIndex], key, descriptor);
-                    } else {
-                        delete chat[messageIndex][key];
-                    }
+            if (isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                purgeSnapshots.forEach((snapshot, messageIndex) => {
+                    restoreMessageFieldSnapshot_ACU(chat[messageIndex], snapshot);
+                    purgedFieldDescriptors.get(messageIndex)?.forEach((descriptor, key) => {
+                        if (descriptor) {
+                            Object.defineProperty(chat[messageIndex], key, descriptor);
+                        } else {
+                            delete chat[messageIndex][key];
+                        }
+                    });
                 });
-            });
-            logError_ACU('[数据清理] 清理后的严格保存失败，已回滚且不执行外置向量 GC:', e);
+                logError_ACU('[数据清理] 清理后的严格保存失败，已回滚且不执行外置向量 GC:', e);
+            } else {
+                logError_ACU('[数据清理] 清理后的严格保存失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', e);
+            }
             return;
         }
         if (vectorGcScopes.size > 0) {
+            if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                logWarn_ACU('[数据清理] 聊天引用已提交，但保存后聊天已切换，延后外置向量 GC 以避免误扫当前聊天。');
+                return;
+            }
             try {
                 const gcResult = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
                     scopeHints: Array.from(vectorGcScopes.values()),
@@ -2272,13 +2441,21 @@ async function purgeOldLayerDataCore_ACU() {
 }
 
 export async function purgeOldLayerData_ACU() {
+    const initialChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, getCurrentIsolationKey_ACU());
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'purgeOldLayerData',
         isolationKey: getCurrentIsolationKey_ACU(),
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
-    }, () => purgeOldLayerDataCore_ACU());
+    }, () => {
+        if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+            logDebug_ACU('[数据清理] 等待事务锁期间聊天已切换，跳过清理。');
+            return;
+        }
+        return purgeOldLayerDataCore_ACU(operationScope);
+    });
 }
 
 /**
@@ -2463,7 +2640,13 @@ export type ManualCatchUpAnchorPreflightResult_ACU =
     | { status: 'ready'; checkpointMessageIndex: number | null }
     | { status: 'repaired'; checkpointMessageIndex: number }
     | { status: 'provisional_bridge_required'; checkpointMessageIndex: number }
-    | { status: 'blocked'; error: string };
+    | {
+        status: 'blocked';
+        error: string;
+        /** 保存返回后检测到聊天或隔离标识切换：true 表示仅切隔离标识且前移已保存到原聊天；false 表示保存期间已切聊天、无法确认原聊天是否落盘。 */
+        savedBeforeSwitch?: boolean;
+        checkpointMessageIndex?: number;
+    };
 
 function isSafeHeaderOnlyResetCheckpoint_ACU(frame: any): boolean {
     const checkpoint = frame?.checkpoint;
@@ -2517,6 +2700,8 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
     targetMessageIndex: number,
     isolationKey = getCurrentIsolationKey_ACU(),
 ): Promise<ManualCatchUpAnchorPreflightResult_ACU> {
+    const initialChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'ensureManualCatchUpAnchorBeforeTarget',
@@ -2524,6 +2709,10 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async () => {
+        if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+            logDebug_ACU(`[追平锚点预检] blocked：执行前聊天或隔离标识已切换（target=${targetMessageIndex}, isolationKey=[${isolationKey || '无标签'}]）。`);
+            return { status: 'blocked', error: '手动追平锚点预检执行前聊天已切换，已取消写入。' };
+        }
         const chat = getChatArray_ACU();
         if (!Array.isArray(chat) || chat.length === 0) {
             logDebug_ACU(`[追平锚点预检] blocked：聊天记录为空（target=${targetMessageIndex}, isolationKey=[${isolationKey || '无标签'}]）。`);
@@ -2549,25 +2738,24 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         }
         if (checkpoints.length !== 1) {
             logDebug_ACU(`[追平锚点预检] blocked：多 full checkpoint（${checkpoints.length} 个：${checkpoints.join('、')}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平目标早于多个 V2 full checkpoint；无法安全自动重排历史，请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平目标早于多个 V2 full checkpoint；无法安全自动重排历史，请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
 
         const sourceMessage = chat[checkpointMessageIndex];
         const sourceTagData = readIsolatedTagData_ACU(sourceMessage, isolationKey) as any;
         if (!isV2TagData_ACU(sourceTagData)) {
             logDebug_ACU(`[追平锚点预检] blocked：checkpoint 帧不满足 canonical 契约（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平目标早于不满足 canonical 契约的 V2 checkpoint；已在调用 AI 前阻止写入，请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平目标早于不满足 canonical 契约的 V2 checkpoint；已在调用 AI 前阻止写入，请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
         if (!isSafeHeaderOnlyResetCheckpoint_ACU(sourceTagData.storageFrame)) {
             // 含真实行数据 / migration / compaction / fallback provenance 的正式 full checkpoint
-            // 不能前移（bounded replay 语义可能被污染）；需要 provisional bridge 在不动原根的
-            //前提下从更早楼层建立临时根，追平后再原子汇合回原根。
+            // 不能前移（bounded replay 语义可能被污染）。
             logDebug_ACU(`[追平锚点预检] provisional_bridge_required：checkpoint 非 header-only reset（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
             return { status: 'provisional_bridge_required', checkpointMessageIndex };
         }
         if (hasV2ReplayArtifact_ACU(sourceTagData.storageFrame)) {
             logDebug_ACU(`[追平锚点预检] blocked：checkpoint 帧携带后缀 artifact（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: '手动追平目标早于携带后缀 replay artifact 的 V2 checkpoint；请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平目标早于携带后缀 replay artifact 的 V2 checkpoint；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
 
         const unsafeArtifactIndex = aiMessageIndices.find(index => {
@@ -2578,7 +2766,7 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         });
         if (unsafeArtifactIndex !== undefined) {
             logDebug_ACU(`[追平锚点预检] blocked：checkpoint 之后存在后缀 artifact（artifact=${unsafeArtifactIndex}, checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
-            return { status: 'blocked', error: `手动追平目标之后存在无法安全重排的 V2 增量 artifact（messageIndex=${unsafeArtifactIndex}）；请先执行 V2 恢复诊断。` };
+            return { status: 'blocked', error: `手动追平目标之后存在无法安全重排的 V2 增量 artifact（messageIndex=${unsafeArtifactIndex}）；请先到「数据管理」页导出原始数据帧备份后再排查。` };
         }
 
         let replayBefore;
@@ -2591,9 +2779,13 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
             logDebug_ACU(`[追平锚点预检] blocked：移动前 replay 校验异常（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, error=${error?.message || String(error)}）。`);
             return { status: 'blocked', error: `手动追平锚点移动前 replay 校验失败：${error?.message || String(error)}` };
         }
+        if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+            logDebug_ACU(`[追平锚点预检] blocked：移动前 replay 校验期间聊天或隔离标识已切换（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
+            return { status: 'blocked', error: '手动追平锚点移动前校验期间聊天已切换，已取消写入。' };
+        }
         if (!replayBefore || replayBefore.requiresCheckpointConvergence || replayBefore.compatibilityRepairs?.length) {
             logDebug_ACU(`[追平锚点预检] blocked：移动前 replay 依赖兼容修复（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, convergence=${replayBefore?.requiresCheckpointConvergence}, repairs=${replayBefore?.compatibilityRepairs?.length || 0}）。`);
-            return { status: 'blocked', error: '手动追平锚点移动前 V2 replay 仍依赖兼容修复；请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平锚点移动前 V2 replay 仍依赖兼容修复；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
 
         const anchorMessageIndex = aiMessageIndices[0];
@@ -2644,10 +2836,14 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
             logDebug_ACU(`[追平锚点预检] blocked：移动后候选 replay 校验异常（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, error=${error?.message || String(error)}）。`);
             return { status: 'blocked', error: `手动追平锚点移动候选 replay 校验失败：${error?.message || String(error)}` };
         }
+        if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+            logDebug_ACU(`[追平锚点预检] blocked：锚点前移写入前聊天或隔离标识已切换（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
+            return { status: 'blocked', error: '手动追平锚点前移写入前聊天已切换，已取消写入。' };
+        }
         if (!replayAfter || replayAfter.requiresCheckpointConvergence || replayAfter.compatibilityRepairs?.length
             || getTableDataFingerprint_ACU(replayBefore.data) !== getTableDataFingerprint_ACU(replayAfter.data)) {
             logDebug_ACU(`[追平锚点预检] blocked：锚点移动会改变可见表格状态（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}, convergence=${replayAfter?.requiresCheckpointConvergence}, repairs=${replayAfter?.compatibilityRepairs?.length || 0}, fingerprintSame=${replayBefore && replayAfter ? getTableDataFingerprint_ACU(replayBefore.data) === getTableDataFingerprint_ACU(replayAfter.data) : 'n/a'}）。`);
-            return { status: 'blocked', error: '手动追平锚点移动会改变当前可见表格状态，已拒绝写入；请先执行 V2 恢复诊断。' };
+            return { status: 'blocked', error: '手动追平锚点移动会改变当前可见表格状态，已拒绝写入；请先到「数据管理」页导出原始数据帧备份后再排查。' };
         }
         logDebug_ACU(`[追平锚点预检] repaired：锚点前移 checkpoint=${checkpointMessageIndex} → ${anchorMessageIndex}（target=${targetMessageIndex}, discardedPrefix=${discardedPrefixFrames.length}）。`);
 
@@ -2668,6 +2864,9 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
         });
         let rollbackSwipePatches: (() => void) | null = null;
         try {
+            if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+                return { status: 'blocked', error: '手动追平锚点前移保存前聊天已切换，已取消保存。' };
+            }
             for (const { messageIndex } of affectedMessages) {
                 chat[messageIndex].TavernDB_ACU_IsolatedData = candidateChat[messageIndex].TavernDB_ACU_IsolatedData;
             }
@@ -2675,14 +2874,38 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
             writeMessageIdentity_ACU(anchorMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
             await saveChatToHostStrict_ACU();
         } catch (error: any) {
-            rollbackSwipePatches?.();
-            for (const state of affectedMessages) {
-                if (state.hadIsolatedData) state.message.TavernDB_ACU_IsolatedData = state.isolatedData;
-                else delete state.message.TavernDB_ACU_IsolatedData;
-                if (state.hadIdentity) state.message.TavernDB_ACU_Identity = state.identity;
-                else delete state.message.TavernDB_ACU_Identity;
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(initialChat, operationScope);
+            if (stillCurrentChat) {
+                rollbackSwipePatches?.();
+                for (const state of affectedMessages) {
+                    if (state.hadIsolatedData) state.message.TavernDB_ACU_IsolatedData = state.isolatedData;
+                    else delete state.message.TavernDB_ACU_IsolatedData;
+                    if (state.hadIdentity) state.message.TavernDB_ACU_Identity = state.identity;
+                    else delete state.message.TavernDB_ACU_Identity;
+                }
             }
-            return { status: 'blocked', error: `手动追平 reset checkpoint 前移保存失败：${error?.message || String(error)}` };
+            return {
+                status: 'blocked',
+                error: stillCurrentChat
+                    ? `手动追平 reset checkpoint 前移保存失败：${error?.message || String(error)}`
+                    : `手动追平 reset checkpoint 前移保存失败，且期间聊天已切换，未改动当前聊天内存：${error?.message || String(error)}`,
+            };
+        }
+        if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+            if (isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+                return {
+                    status: 'blocked',
+                    savedBeforeSwitch: true,
+                    checkpointMessageIndex: anchorMessageIndex,
+                    error: `手动追平 reset checkpoint 前移（#${checkpointMessageIndex} → #${anchorMessageIndex}）已保存到原聊天，但保存期间仅切换了隔离标识，已停止后续追平。`,
+                };
+            }
+            return {
+                status: 'blocked',
+                savedBeforeSwitch: false,
+                checkpointMessageIndex: anchorMessageIndex,
+                error: '手动追平 reset checkpoint 前移保存期间聊天已切换，无法确认原聊天是否已完成落盘，已停止后续追平且未继续改动当前聊天。',
+            };
         }
         logDebug_ACU(`[手动追平] 已将 canonical ${sourceTagData.storageFrame.checkpoint.reason} checkpoint 从 #${checkpointMessageIndex} 前移到 #${anchorMessageIndex}，并备份了 ${discardedPrefixFrames.length} 个已忽略前缀 artifact。`);
         return { status: 'repaired', checkpointMessageIndex: anchorMessageIndex };
@@ -3099,13 +3322,72 @@ export async function overrideLatestLayerWithTemplateCore_ACU(templateData: any)
  * @param targetMessageIndices 需要清空的目标 AI 消息物理索引列表（已去重）
  * @returns 实际被清空的消息数量
  */
-async function clearTableDataAtFloorsCore_ACU(targetMessageIndices: number[], targetSheetKeys: string[] | null = null): Promise<number> {
+const CLEAR_FLOOR_EXTRA_TABLE_FIELDS_ACU = [
+    'TavernDB_ACU_Data',
+    'TavernDB_ACU_SummaryData',
+    'TavernDB_ACU_IndependentData',
+    'TavernDB_ACU_ModifiedKeys',
+    'TavernDB_ACU_UpdateGroupKeys',
+    NATIVE_SWIPE_TABLE_FIELD_ACU,
+] as const;
+
+type ClearFloorMessageSnapshot_ACU = {
+    core: ReturnType<typeof messageFieldSnapshot_ACU>;
+    extras: Array<{
+        field: (typeof CLEAR_FLOOR_EXTRA_TABLE_FIELDS_ACU)[number];
+        existed: boolean;
+        value: any;
+    }>;
+};
+
+function captureClearFloorMessageSnapshot_ACU(msg: any): ClearFloorMessageSnapshot_ACU {
+    return {
+        core: messageFieldSnapshot_ACU(msg),
+        extras: CLEAR_FLOOR_EXTRA_TABLE_FIELDS_ACU.map(field => ({
+            field,
+            existed: !!msg && Object.prototype.hasOwnProperty.call(msg, field),
+            value: msg && Object.prototype.hasOwnProperty.call(msg, field)
+                ? cloneMessageFieldValue_ACU(msg[field])
+                : undefined,
+        })),
+    };
+}
+
+function applyClearFloorCandidateMessage_ACU(liveMessage: any, candidateMessage: any): void {
+    applyCandidateMessageFields_ACU(liveMessage, candidateMessage);
+    for (const field of CLEAR_FLOOR_EXTRA_TABLE_FIELDS_ACU) {
+        if (Object.prototype.hasOwnProperty.call(candidateMessage, field)) {
+            liveMessage[field] = candidateMessage[field];
+        } else {
+            delete liveMessage[field];
+        }
+    }
+}
+
+function restoreClearFloorMessageSnapshot_ACU(msg: any, snapshot: ClearFloorMessageSnapshot_ACU): void {
+    if (!msg || typeof msg !== 'object') return;
+    restoreMessageFieldSnapshot_ACU(msg, snapshot.core);
+    for (const entry of snapshot.extras) {
+        if (entry.existed) msg[entry.field] = entry.value;
+        else delete msg[entry.field];
+    }
+}
+
+async function clearTableDataAtFloorsCore_ACU(
+    targetMessageIndices: number[],
+    targetSheetKeys: string[] | null = null,
+    operationScope?: ChatOperationScopeSnapshot_ACU,
+): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
 
     const chat = getChatArray_ACU();
     if (!chat || chat.length === 0) return 0;
 
     const isolationKey = getCurrentIsolationKey_ACU();
+    const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, isolationKey);
+    if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+        throw new Error('清空楼层执行前聊天已切换，已取消清理。');
+    }
     const isolationConfig = {
         enabled: settings_ACU.dataIsolationEnabled,
         code: settings_ACU.dataIsolationCode,
@@ -3120,23 +3402,40 @@ async function clearTableDataAtFloorsCore_ACU(targetMessageIndices: number[], ta
         : true;
 
     let clearedCount = 0;
+    const normalizedIndices = [...new Set(
+        targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length),
+    )];
+    const snapshots = new Map<number, ClearFloorMessageSnapshot_ACU>();
+    normalizedIndices.forEach(idx => snapshots.set(idx, captureClearFloorMessageSnapshot_ACU(chat[idx])));
     const beforeSwipeChat = chat.map(message => (message && typeof message === 'object'
         ? { ...message, TavernDB_ACU_IsolatedData: message.TavernDB_ACU_IsolatedData === undefined ? undefined : JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData)) }
         : message));
+    const candidateChat = cloneCandidateChat_ACU(chat);
+    const vectorManifestsToDeleteAfterCommit: any[] = [];
 
     for (const idx of targetMessageIndices) {
-        if (idx < 0 || idx >= chat.length) continue;
-        const msg = chat[idx];
+        if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+            throw new Error('清空楼层期间聊天已切换，已取消清理。');
+        }
+        if (idx < 0 || idx >= candidateChat.length) continue;
+        const msg = candidateChat[idx];
         // 只处理 AI 消息（跳过用户消息）
         if (!msg || msg.is_user) continue;
 
         const changed = targetAliases
-            ? purgeTargetSheetKeysFromMessage_ACU(msg, targetAliases.sheetKeys, idx)
+            ? purgeSheetKeysFromMessage_ACU(msg, targetAliases.sheetKeys, targetAliases.independentSheetKeys)
             : clearTableFieldsForIsolation_ACU(msg, isolationKey, isolationConfig);
         if (clearsSummaryOrOutline) {
             const tagData = readIsolatedTagData_ACU(msg, isolationKey);
-            if (await deleteVectorIndexManifestFromTagData_ACU(tagData)) {
-                logDebug_ACU(`[清空楼层] 已删除消息索引 ${idx} 上的交火向量索引外置文件引用。`);
+            const vectorCollected = await deleteVectorIndexManifestFromTagData_ACU(tagData, {
+                deleteExternal: false,
+                onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest),
+            });
+            if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+                throw new Error('清空楼层收集外置向量引用期间聊天已切换，已取消清理。');
+            }
+            if (vectorCollected) {
+                logDebug_ACU(`[清空楼层] 已记录消息索引 ${idx} 上的交火向量索引外置文件引用，待保存成功后回收。`);
             }
         }
         if (changed) {
@@ -3146,39 +3445,64 @@ async function clearTableDataAtFloorsCore_ACU(targetMessageIndices: number[], ta
     }
 
     if (clearedCount > 0) {
+        if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+            throw new Error('清空楼层保存前聊天已切换，已取消保存。');
+        }
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
             beforeChat: beforeSwipeChat,
-            afterChat: chat,
+            afterChat: candidateChat,
             isolationKey,
             policy: 'invalidate_only',
         });
-        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+        let rollbackSwipePatches: (() => void) | null = null;
         try {
+            normalizedIndices.forEach(idx => applyClearFloorCandidateMessage_ACU(chat[idx], candidateChat[idx]));
+            rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
             await saveChatToHost_ACU();
         } catch (error) {
-            rollbackSwipePatches();
+            if (isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                rollbackSwipePatches?.();
+                snapshots.forEach((snapshot, idx) => restoreClearFloorMessageSnapshot_ACU(chat[idx], snapshot));
+            } else {
+                logError_ACU('[清空楼层] 保存失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', error);
+            }
             throw error;
         }
         logDebug_ACU(`[清空楼层] 共清空 ${clearedCount} 条消息的表格数据，聊天已保存。`);
+        if (vectorManifestsToDeleteAfterCommit.length > 0) {
+            await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit, '清空楼层');
+        }
     }
 
     return clearedCount;
 }
 
 export async function clearTableDataAtFloors_ACU(targetMessageIndices: number[], targetSheetKeys: string[] | null = null): Promise<number> {
+    const initialChat = getChatArray_ACU();
+    const isolationKey = getCurrentIsolationKey_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
     const writeSet = Array.isArray(targetSheetKeys) && targetSheetKeys.length > 0
         ? targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }))
         : [{ kind: 'all' as const }];
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'clearTableDataAtFloors',
-        isolationKey: getCurrentIsolationKey_ACU(),
+        isolationKey,
         writeSet,
         maintenanceMode: 'exclusive',
-    }, () => clearTableDataAtFloorsCore_ACU(targetMessageIndices, targetSheetKeys));
+    }, () => {
+        if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+            throw new Error('清空楼层执行前聊天已切换，已取消清理。');
+        }
+        return clearTableDataAtFloorsCore_ACU(targetMessageIndices, targetSheetKeys, operationScope);
+    });
 }
 
-async function clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndices: number[], targetSheetKeys: string[] | null = null): Promise<number> {
+async function clearManualRefillIncrementalDataInRangeCore_ACU(
+    targetMessageIndices: number[],
+    targetSheetKeys: string[] | null = null,
+    operationScope?: ChatOperationScopeSnapshot_ACU,
+): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填增量清理必须指定目标表。');
@@ -3188,34 +3512,59 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndi
     if (!chat || chat.length === 0) return 0;
 
     const isolationKey = getCurrentIsolationKey_ACU();
+    const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, isolationKey);
+    if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+        throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
+    }
     const targetAliases = resolveSheetIdentityAliasesForClear_ACU(chat, isolationKey, targetSheetKeys, '手动重填预清理');
     const purgeSheetKeys = targetAliases.sheetKeys;
     const knownSqlTableNames = new Set(targetAliases.sqlTableNames);
     const clearsSummaryOrOutline = tableListContainsSummaryOrOutline_ACU(purgeSheetKeys);
     let clearedCount = 0;
+    const normalizedIndices = [...new Set(
+        targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length),
+    )];
+    const snapshots = new Map<number, ClearFloorMessageSnapshot_ACU>();
+    normalizedIndices.forEach(idx => snapshots.set(idx, captureClearFloorMessageSnapshot_ACU(chat[idx])));
     const beforeSwipeChat = chat.map(message => (message && typeof message === 'object'
         ? { ...message, TavernDB_ACU_IsolatedData: message.TavernDB_ACU_IsolatedData === undefined ? undefined : JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData)) }
         : message));
+    const candidateChat = cloneCandidateChat_ACU(chat);
+    const vectorManifestsToDeleteAfterCommit: any[] = [];
 
     for (const idx of targetMessageIndices) {
-        if (idx < 0 || idx >= chat.length) continue;
-        const msg = chat[idx];
+        if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+            throw new Error('手动重填预清理期间聊天已切换，已取消清理。');
+        }
+        if (idx < 0 || idx >= candidateChat.length) continue;
+        const msg = candidateChat[idx];
         if (!msg || msg.is_user) continue;
 
-        const changed = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, isolationKey, purgeSheetKeys, knownSqlTableNames);
+        const changed = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, isolationKey, purgeSheetKeys, knownSqlTableNames, targetAliases.independentSheetKeys);
         if (clearsSummaryOrOutline) {
             const isolatedData = msg?.TavernDB_ACU_IsolatedData;
             const tagData = isolatedData && typeof isolatedData === 'object' && !Array.isArray(isolatedData)
                 ? isolatedData[isolationKey]
                 : null;
-            if (await deleteVectorIndexManifestFromTagData_ACU(tagData)) {
-                logDebug_ACU(`[手动重填预清理] 已删除消息索引 ${idx} 上的交火向量索引外置文件引用。`);
+            const vectorCollected = await deleteVectorIndexManifestFromTagData_ACU(tagData, {
+                deleteExternal: false,
+                onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest),
+            });
+            if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+                throw new Error('手动重填预清理收集外置向量引用期间聊天已切换，已取消清理。');
+            }
+            if (vectorCollected) {
+                logDebug_ACU(`[手动重填预清理] 已记录消息索引 ${idx} 上的交火向量索引外置文件引用，待保存成功后回收。`);
             }
         }
         if (changed) {
             clearedCount++;
             logDebug_ACU(`[手动重填预清理] 已清理消息索引 ${idx} 上选中表的增量数据 (标签: ${isolationKey || '无'})`);
         }
+    }
+
+    if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+        throw new Error('手动重填预清理完成前聊天已切换，已取消保存。');
     }
 
     const residueSummary = {
@@ -3234,8 +3583,8 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndi
         }>,
     };
     for (const idx of targetMessageIndices) {
-        if (idx < 0 || idx >= chat.length) continue;
-        const msg = chat[idx];
+        if (idx < 0 || idx >= candidateChat.length) continue;
+        const msg = candidateChat[idx];
         if (!msg || msg.is_user) continue;
         const report = scanTargetKeysResidue_ACU(msg, isolationKey, purgeSheetKeys, idx);
         residueSummary.exactHits += report.exactHits;
@@ -3263,20 +3612,33 @@ async function clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndi
         });
     }
     if (clearedCount > 0) {
+        if (!isChatServiceOperationScopeCurrent_ACU(chat, effectiveScope)) {
+            throw new Error('手动重填预清理保存前聊天已切换，已取消保存。');
+        }
         const swipePatches = planNativeSwipeStateReconcileForWrite_ACU({
             beforeChat: beforeSwipeChat,
-            afterChat: chat,
+            afterChat: candidateChat,
             isolationKey,
             policy: 'invalidate_only',
         });
-        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+        let rollbackSwipePatches: (() => void) | null = null;
         try {
+            normalizedIndices.forEach(idx => applyClearFloorCandidateMessage_ACU(chat[idx], candidateChat[idx]));
+            rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
             await saveChatToHost_ACU();
         } catch (error) {
-            rollbackSwipePatches();
+            if (isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                rollbackSwipePatches?.();
+                snapshots.forEach((snapshot, idx) => restoreClearFloorMessageSnapshot_ACU(chat[idx], snapshot));
+            } else {
+                logError_ACU('[手动重填预清理] 保存失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', error);
+            }
             throw error;
         }
         logDebug_ACU(`[手动重填预清理] 共清理 ${clearedCount} 条消息的选中表增量数据，聊天已保存。`);
+        if (vectorManifestsToDeleteAfterCommit.length > 0) {
+            await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit, '手动重填预清理');
+        }
     }
 
     return clearedCount;
@@ -3286,14 +3648,22 @@ export async function clearManualRefillIncrementalDataInRange_ACU(targetMessageI
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填增量清理必须指定目标表。');
     }
+    const initialChat = getChatArray_ACU();
+    const isolationKey = getCurrentIsolationKey_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
     const writeSet = targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'clearIncrementalOnly',
-        isolationKey: getCurrentIsolationKey_ACU(),
+        isolationKey,
         writeSet,
         maintenanceMode: 'exclusive',
-    }, () => clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys));
+    }, () => {
+        if (!isChatServiceOperationScopeCurrent_ACU(initialChat, operationScope)) {
+            throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
+        }
+        return clearManualRefillIncrementalDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope);
+    });
 }
 
 function cloneMessageFieldValue_ACU<T>(value: T, seen = new WeakMap<object, any>(), originals = new WeakMap<object, any>()): T {
@@ -3381,8 +3751,20 @@ function findManualRefillSheetBaselineTargetIndex_ACU(chat: any[], isolationKey:
 }
 
 function getMaxFrameSequence_ACU(frame: TableStorageFrameV2_ACU): number {
-    if (!Array.isArray(frame.logEntries)) return 0;
-    return frame.logEntries.reduce((max, entry: any) => Number.isInteger(entry?.seq) && entry.seq >= 0 ? Math.max(max, entry.seq) : max, 0);
+    let maxSeq = Array.isArray(frame.logEntries)
+        ? frame.logEntries.reduce((max, entry: any) => Number.isInteger(entry?.seq) && entry.seq >= 0 ? Math.max(max, entry.seq) : max, 0)
+        : 0;
+    try {
+        for (const record of getFrameSheetCheckpointRecords_ACU(frame)) {
+            const afterSeq = record.checkpoint?.timeline?.afterSeq;
+            if (Number.isInteger(afterSeq) && (afterSeq as number) > maxSeq) {
+                maxSeq = afterSeq as number;
+            }
+        }
+    } catch {
+        // 损坏的 timeline 结构交给后续校验拦截，此处保持已计算的日志序号基线。
+    }
+    return maxSeq;
 }
 
 function cloneCandidateChat_ACU(chat: any[]): any[] {
@@ -3511,6 +3893,8 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: `手动重填最终快照提交失败：目标表 ${invalidSnapshotSheet} 不是可恢复的完整 Sheet。` };
     }
 
+    const initialChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, options.isolationKey);
     const writeSet = options.targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
@@ -3519,6 +3903,9 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         writeSet,
         maintenanceMode: 'exclusive',
     }, async () => {
+        if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+            return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填最终快照提交前聊天已切换，已取消写入。' };
+        }
         const chat = getChatArray_ACU();
         if (!Array.isArray(chat) || chat.length === 0) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '聊天记录为空，无法提交手动重填最终快照。' };
@@ -3591,6 +3978,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         const snapshots = new Map<number, ReturnType<typeof messageFieldSnapshot_ACU>>();
         snapshotIndices.forEach(idx => snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx])));
 
+        let liveChatMutated = false;
         try {
             const candidateChat = cloneCandidateChat_ACU(chat);
             const createdAt = Date.now();
@@ -3664,20 +4052,37 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
             });
             if (!replayed || replayed.baseKind !== 'full_checkpoint') throw new Error('手动重填最终快照提交失败：候选聊天未能建立持久化 full checkpoint 回放基底。');
             if (replayed.requiresCheckpointConvergence || replayed.compatibilityRepairs?.length) {
-                throw new Error('手动重填最终快照提交失败：候选聊天仍依赖临时 Sheet 补锚，必须先完成恢复收敛。');
+                throw new Error('手动重填最终快照提交失败：候选聊天仍依赖临时 Sheet 补锚，历史仍需修复，请先到「数据管理」页导出原始数据帧备份后再排查。');
             }
             for (const sheetKey of options.targetSheetKeys) {
                 if (getTableDataFingerprint_ACU(replayed.data[sheetKey]) !== getTableDataFingerprint_ACU(options.snapshotData[sheetKey])) {
                     throw new Error(`手动重填最终快照提交失败：候选回放后的目标表 ${sheetKey} 与最终快照不一致。`);
                 }
             }
+            if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+                return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, targetMessageIndex: rootMessageIndex, error: '手动重填最终快照写入前聊天已切换，已取消写入。' };
+            }
+            liveChatMutated = true;
             snapshotIndices.forEach(index => applyCandidateMessageFields_ACU(chat[index], candidateChat[index]));
             await saveChatToHostStrict_ACU();
             logDebug_ACU(`[手动重填最终快照] 已在 AI 楼层 #${completedMessageIndex} 为 ${options.targetSheetKeys.join(', ')} 写入末端 rebase${fallbackRequired ? '，并建立模板临时根' : ''}。`);
             return { success: true, changed: true, clearedCount: 0, checkpointCount: options.targetSheetKeys.length, targetMessageIndex: rootMessageIndex };
         } catch (error: any) {
-            snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
-            return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, targetMessageIndex: rootMessageIndex, error: error?.message || String(error || '手动重填最终快照提交失败。') };
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(initialChat, operationScope);
+            if (liveChatMutated && stillCurrentChat) {
+                snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            }
+            const baseMessage = error?.message || String(error || '手动重填最终快照提交失败。');
+            return {
+                success: false,
+                changed: false,
+                clearedCount: 0,
+                checkpointCount: 0,
+                targetMessageIndex: rootMessageIndex,
+                error: stillCurrentChat
+                    ? baseMessage
+                    : `手动重填最终快照保存失败，且期间聊天已切换，未改动当前聊天内存：${baseMessage}`,
+            };
         }
     });
 }
@@ -3696,10 +4101,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
  * reason='manual' + fallbackProvenance 的模板临时根，让后续 bucket 写入有合法锚点。
  * 末尾 commitManualRefillSheetSnapshotInRangeAtomic_ACU 检测到已有唯一根后，
  * fallbackRequired 为 false，走既有 perSheetCheckpoints rebase 路径，不再重复建根。
- *
- * 与 establishProvisionalBridge_ACU（manual-catch-up-provisional-bridge.ts）不同：
- * 该函数要求原 full checkpoint 存在（fail-closed），本场景恰好是它已被删除，
- * 因此不复用其状态机，只复用其「临时根 → 边界折叠」的设计思想。
  */
 export async function establishManualRefillTemplateRoot_ACU(options: {
     isolationKey: string;
@@ -3726,6 +4127,7 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
     if (!Array.isArray(chat) || chat.length === 0) {
         return { success: false, changed: false, targetMessageIndex: -1, error: '聊天记录为空，无法建立手动重填临时根。' };
     }
+    const operationScope = captureChatOperationScope_ACU(chat, isolationKey);
 
     const normalizedIndices = [...new Set(targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length))].sort((a, b) => a - b);
     if (normalizedIndices.length === 0) {
@@ -3797,7 +4199,7 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
             policy: 'invalidate_only',
             targetIndex: rootMessageIndex,
         });
-        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches);
+        const rollbackSwipePatches = applyNativeSwipeStatePatches_ACU(chat, swipePatches, operationScope);
         applyCandidateMessageFields_ACU(chat[rootMessageIndex], candidateChat[rootMessageIndex]);
         try {
             await saveChatToHostStrict_ACU();
@@ -3808,10 +4210,17 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
         logDebug_ACU(`[手动重填临时根] 已在 AI 楼层 #${rootMessageIndex} 为 ${targetSheetKeys.join(', ')} 建立模板临时根（runId=${fallbackRunId}）。`);
         return { success: true, changed: true, targetMessageIndex: rootMessageIndex };
     } catch (error: any) {
-        snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+        const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(chat, operationScope);
+        if (stillCurrentChat) {
+            snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+        }
         const failureError = error?.message || String(error || '手动重填临时根建立异常。');
-        logError_ACU('[手动重填临时根] 建立 strict save 失败，已原位恢复聊天内存状态:', error);
-        return { success: false, changed: false, targetMessageIndex: -1, error: `手动重填临时根建立失败：${failureError}` };
+        if (stillCurrentChat) {
+            logError_ACU('[手动重填临时根] 建立 strict save 失败，已原位恢复聊天内存状态:', error);
+            return { success: false, changed: false, targetMessageIndex: -1, error: `手动重填临时根建立失败：${failureError}` };
+        }
+        logError_ACU('[手动重填临时根] 建立 strict save 失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', error);
+        return { success: false, changed: false, targetMessageIndex: -1, error: `手动重填临时根建立失败，且期间聊天已切换，未改动当前聊天内存：${failureError}` };
     }
 }
 
@@ -3941,6 +4350,8 @@ export async function clearManualRefillSessionAtomic_ACU(
     isolationKey: string,
     options: { expectedRunId?: string } = {},
 ): Promise<ClearManualRefillSessionResult_ACU> {
+    const initialChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'clearManualRefillSession',
@@ -3948,6 +4359,9 @@ export async function clearManualRefillSessionAtomic_ACU(
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async () => {
+        if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+            return { success: false, changed: false, clearedCount: 0, error: '清除手动重填会话元数据前聊天已切换，已取消写入。' };
+        }
         const chat = getChatArray_ACU();
         if (!Array.isArray(chat) || chat.length === 0) {
             return { success: true, changed: false, clearedCount: 0 };
@@ -3958,6 +4372,7 @@ export async function clearManualRefillSessionAtomic_ACU(
         }
         const snapshots = new Map<number, ReturnType<typeof messageFieldSnapshot_ACU>>();
         affectedIndices.forEach(idx => snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx])));
+        let liveChatMutated = false;
         try {
             const candidateChat = cloneCandidateChat_ACU(chat);
             let clearedCount = 0;
@@ -3969,16 +4384,23 @@ export async function clearManualRefillSessionAtomic_ACU(
             if (clearedCount === 0) {
                 return { success: true, changed: false, clearedCount: 0 };
             }
+            liveChatMutated = true;
             affectedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
             return { success: true, changed: true, clearedCount };
         } catch (error: any) {
-            snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(initialChat, operationScope);
+            if (liveChatMutated && stillCurrentChat) {
+                snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            }
+            const baseMessage = error?.message || String(error || '清除手动重填会话元数据失败。');
             return {
                 success: false,
                 changed: false,
                 clearedCount: 0,
-                error: error?.message || String(error || '清除手动重填会话元数据失败。'),
+                error: stillCurrentChat
+                    ? baseMessage
+                    : `清除手动重填会话元数据保存失败，且期间聊天已切换，未改动当前聊天内存：${baseMessage}`,
             };
         }
     });
@@ -4040,6 +4462,8 @@ export async function rebuildFullCheckpointAtomic_ACU(
         normalizedPruneIndices.sort((a, b) => a - b);
     }
 
+    const initialChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, options.isolationKey);
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'rebuildFullCheckpointAtomic',
@@ -4047,6 +4471,9 @@ export async function rebuildFullCheckpointAtomic_ACU(
         writeSet: [{ kind: 'all' }],
         maintenanceMode: 'exclusive',
     }, async () => {
+        if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+            return { success: false, changed: false, prunedMessageCount: 0, error: '重建完整存档点前聊天已切换，已取消写入。' };
+        }
         const chat = getChatArray_ACU();
         if (!Array.isArray(chat) || chat.length === 0) {
             return { success: false, changed: false, prunedMessageCount: 0, error: '聊天记录为空，无法重建完整存档点。' };
@@ -4138,6 +4565,7 @@ export async function rebuildFullCheckpointAtomic_ACU(
 
         const snapshots = new Map<number, ReturnType<typeof messageFieldSnapshot_ACU>>();
         affectedIndices.forEach(idx => snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx])));
+        let liveChatMutated = false;
 
         try {
             const candidateChat = cloneCandidateChat_ACU(chat);
@@ -4285,6 +4713,16 @@ export async function rebuildFullCheckpointAtomic_ACU(
             }
 
             // 6. 所有校验通过后才一次性写回 live chat 并执行严格保存；保存失败原位回滚全部受影响楼层。
+            if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+                return {
+                    success: false,
+                    changed: false,
+                    oldFullMessageIndex: oldFullIndex,
+                    prunedMessageCount: 0,
+                    error: '重建完整存档点写入前聊天已切换，已取消写入。',
+                };
+            }
+            liveChatMutated = true;
             affectedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
             logDebug_ACU(`[重建完整存档点] 已移除旧 full checkpoint #${oldFullIndex} 并在 #${options.targetMessageIndex} 重建完整存档点（pruned=${prunedMessageCount}）。`);
@@ -4296,13 +4734,19 @@ export async function rebuildFullCheckpointAtomic_ACU(
                 prunedMessageCount,
             };
         } catch (error: any) {
-            snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(initialChat, operationScope);
+            if (liveChatMutated && stillCurrentChat) {
+                snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            }
+            const baseMessage = error?.message || String(error || '重建完整存档点失败。');
             return {
                 success: false,
                 changed: false,
                 oldFullMessageIndex: oldFullIndex,
                 prunedMessageCount: 0,
-                error: error?.message || String(error || '重建完整存档点失败。'),
+                error: stillCurrentChat
+                    ? baseMessage
+                    : `重建完整存档点保存失败，且期间聊天已切换，未改动当前聊天内存：${baseMessage}`,
             };
         }
     });
@@ -4325,6 +4769,8 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
 
 
 
+    const initialChat = getChatArray_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, options.isolationKey);
     const writeSet = options.targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
@@ -4333,6 +4779,9 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
         writeSet,
         maintenanceMode: 'exclusive',
     }, async () => {
+        if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+            return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '手动重填基底替换前聊天已切换，已取消写入。' };
+        }
         const chat = getChatArray_ACU();
         if (!Array.isArray(chat) || chat.length === 0) {
             return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, error: '聊天记录为空，无法替换手动重填基底。' };
@@ -4361,8 +4810,8 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
             for (const idx of normalizedIndices) {
                 const msg = chat[idx];
                 if (!msg || msg.is_user) continue;
-                const removedBaseline = purgeSheetKeysFromMessageForIsolation_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
-                const removedIncremental = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
+                const removedBaseline = purgeSheetKeysFromMessageForIsolation_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
+                const removedIncremental = purgeManualRefillIncrementalSheetKeysFromMessage_ACU(msg, options.isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
                 if (clearsSummaryOrOutline) {
                     const tagData = readIsolatedTagData_ACU(msg, options.isolationKey);
                     await deleteVectorIndexManifestFromTagData_ACU(tagData, { deleteExternal: false, onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest) });
@@ -4395,18 +4844,79 @@ export async function replaceManualRefillSheetBaselineInRangeAtomic_ACU(
             existingFrame.perSheetCheckpoints = perSheetCheckpoints;
             writeMessageIdentity_ACU(targetMsg, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
 
+            if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+                throw new Error('手动重填基底替换保存前聊天已切换，已取消保存。');
+            }
             await saveChatToHostStrict_ACU();
             const cleanupWarnings = await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit);
             logDebug_ACU(`[手动重填基底替换] 已在 AI 楼层 #${targetMessageIndex} 为 ${options.targetSheetKeys.join(', ')} 写入单表 checkpoint，并原子清理范围旧数据。`);
             return { success: true, changed: clearedCount > 0 || options.targetSheetKeys.length > 0, clearedCount, checkpointCount: options.targetSheetKeys.length, targetMessageIndex, ...(cleanupWarnings.length ? { cleanupWarnings } : {}) };
         } catch (error: any) {
-            snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
-            return { success: false, changed: false, clearedCount: 0, checkpointCount: 0, targetMessageIndex, error: error?.message || String(error || '手动重填基底替换失败。') };
+            const stillCurrentChat = isChatServiceOperationChatCurrent_ACU(initialChat, operationScope);
+            if (stillCurrentChat) {
+                snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            }
+            const baseMessage = error?.message || String(error || '手动重填基底替换失败。');
+            return {
+                success: false,
+                changed: false,
+                clearedCount: 0,
+                checkpointCount: 0,
+                targetMessageIndex,
+                error: stillCurrentChat
+                    ? baseMessage
+                    : `手动重填基底替换保存失败，且期间聊天已切换，未改动当前聊天内存：${baseMessage}`,
+            };
         }
     });
 }
 
-async function clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices: number[], targetSheetKeys: string[] | null = null): Promise<number> {
+export function hasPluginTableRecordsBeforeIndex_ACU(
+    chat: any[],
+    isolationKey: string,
+    maxExclusiveIndex: number,
+): boolean {
+    const isolationConfig = {
+        enabled: settings_ACU.dataIsolationEnabled,
+        code: settings_ACU.dataIsolationCode,
+    };
+    const limit = Math.min(chat.length, Math.max(0, maxExclusiveIndex));
+    for (let i = 0; i < limit; i += 1) {
+        const msg = chat[i];
+        if (!msg || msg.is_user) continue;
+        if (hasLegacyTopLevelTableData_ACU(msg, isolationConfig)) return true;
+        const container = inspectIsolatedDataContainer_ACU(msg);
+        if (container.status === 'corrupt') return true;
+        if (container.status !== 'valid') continue;
+        const tagData = container.container[isolationKey];
+        if (tagData === undefined || tagData === null) continue;
+        if (typeof tagData !== 'object' || Array.isArray(tagData)) return true;
+        if (isV2TagData_ACU(tagData)
+            || hasV2TableHistoryEvidence_ACU(tagData)
+            || tagData.storageFrame !== undefined
+            || isLegacyV1TagData_ACU(tagData)
+            || tagData.compatTransitionCheckpoint !== undefined
+            || tagData.spv79TransitionCheckpoint !== undefined) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export interface ManualRefillCleanup_ACU {
+    retainedArchiveRows?: boolean;
+    candidateChat?: any[];
+    apply?: () => () => void;
+}
+
+async function clearManualRefillSheetDataInRangeCore_ACU(
+    targetMessageIndices: number[],
+    targetSheetKeys: string[] | null = null,
+    operationScope?: ChatOperationScopeSnapshot_ACU,
+    outResult?: ManualRefillCleanup_ACU,
+    refillGuide?: Record<string, any> | null,
+    session?: ManualRefillSessionStateV1_ACU | null,
+): Promise<number> {
     if (!targetMessageIndices || targetMessageIndices.length === 0) return 0;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
@@ -4416,22 +4926,285 @@ async function clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices: n
     if (!chat || chat.length === 0) return 0;
 
     const isolationKey = getCurrentIsolationKey_ACU();
+    const effectiveScope = operationScope ?? captureChatOperationScope_ACU(chat, isolationKey);
+    if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+        throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
+    }
     const targetAliases = resolveSheetIdentityAliasesForClear_ACU(chat, isolationKey, targetSheetKeys, '手动重填预清理');
     let clearedCount = 0;
+    let retainedArchiveRows = false;
 
-    const normalizedIndices = targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length);
+    const normalizedIndices = [...new Set(
+        targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length && Boolean(chat[idx]) && !chat[idx].is_user),
+    )].sort((a, b) => a - b);
+    const rangeStart = normalizedIndices.length > 0 ? normalizedIndices[0] : -1;
     const snapshots = new Map<number, ReturnType<typeof messageFieldSnapshot_ACU>>();
     normalizedIndices.forEach(idx => snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx])));
     // 候选克隆上执行清理：strict save 失败时 live chat 保持原位，不产生半写清理。
     // 计划 §5.5：清理自身失败不半写；只有 strict save 成功才把候选改动 apply 到 live。
 
+    let liveChatMutated = false;
     try {
         const candidateChat = cloneCandidateChat_ACU(chat);
+        const retainedSheets = new Map<string, Sheet_ACU>();
+        const restoredStructures = new Map<string, Sheet_ACU>();
+        // 清理范围内的模板快照含有待重填行，只借结构。范围之前的数据只读一次，兼容历史沿用正常读取。
+        let prior: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | undefined;
+        let lifecycle: ReturnType<typeof deriveSheetLifecycleFromFramesV2_ACU> | undefined;
+        const beforeRange = async () => {
+            if (prior === undefined && rangeStart > 0) {
+                prior = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
+                    maxMessageIndex: rangeStart - 1, updateRuntimeState: false,
+                    allowTemporaryTemplateBaseline: false, backgroundFixation: 'skip',
+                });
+            }
+            return prior;
+        };
         for (const idx of normalizedIndices) {
             const msg = candidateChat[idx];
             if (!msg || msg.is_user) continue;
 
-            const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames);
+            // 过渡根转成的当前表格存档包含建档时的全表数据（含本楼旧值），而旧 full 已降为 fallback。
+            // 重填同楼必须把选中表回退到范围之前（rangeStart - 1）的旧行，绝不能把包含本楼旧值的原 root 原样塞回；
+            // 但若范围之前存在本插件表格记录却无法回放（空壳帧/无锚点增量/损坏容器），宁可保留存档旧行也不丢行。
+            const tag = readIsolatedTagData_ACU(msg, isolationKey);
+            const root = isV2TagData_ACU(tag) ? tag.storageFrame.checkpoint : undefined;
+            const archive = root?.archiveProvenance?.kind === 'current_table_archive';
+            const isTransitionArchiveRoot = archive
+                && collectCurrentTableArchiveBackups_ACU(tag).some(backup => backup.compatTransitionCheckpoint || backup.spv79TransitionCheckpoint);
+            const frame = isV2TagData_ACU(tag) ? tag.storageFrame : undefined;
+            // 同键改名后旧名可被新表占用。保留已落盘的改名，不把旧行带入重填。
+            if (retainedSheets.size && frame?.sheetTimelineEvents) {
+                for (const { checkpoint: cp } of frame.sheetTimelineEvents) {
+                    const sheet = retainedSheets.get(cp.sheetKey);
+                    if (!sheet || cp.timeline?.kind !== 'sheet_rebase' || cp.reason !== 'schema_change') continue;
+                    sheet.name = cp.data.name;
+                    if (sheet.sourceData) sheet.sourceData.tableAliases = cp.data.sourceData?.tableAliases;
+                }
+            }
+            const changed = purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, targetAliases.sheetKeys, targetAliases.sqlTableNames, targetAliases.independentSheetKeys);
+            // 普通完整存档也可能覆盖重填范围前的行；仅重填会话复用范围前回放，不改变按表删除。
+            if (changed && root && (archive || (session && root.kind === 'full'))) {
+                let preRangeReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
+                let preRangeReplayFailed = false;
+                if (rangeStart > 0) {
+                    try {
+                        preRangeReplay = await beforeRange() ?? null;
+                    } catch (replayError) {
+                        preRangeReplayFailed = true;
+                        logWarn_ACU('[手动重填预清理] 范围前回放失败，将检查是否存在不可读表格记录:', replayError);
+                    }
+                }
+                const preRangeHasSheets = Boolean(
+                    !preRangeReplayFailed
+                    && preRangeReplay?.data
+                    && typeof preRangeReplay.data === 'object'
+                    && Object.keys(preRangeReplay.data).some(key => key.startsWith('sheet_')),
+                );
+                const shouldRetainArchiveRows = !preRangeHasSheets
+                    && rangeStart > 0
+                    && hasPluginTableRecordsBeforeIndex_ACU(chat, isolationKey, rangeStart);
+                if (shouldRetainArchiveRows && !isTransitionArchiveRoot) throw new Error('手动重填无法确认存档之前的行，已停止。');
+
+                if (idx === rangeStart || shouldRetainArchiveRows || preRangeHasSheets) {
+                    const rawRestoredSheets: Record<string, any> = {};
+                    let sourceSchedule: Record<string, any> | null = null;
+                    if (preRangeHasSheets && preRangeReplay?.data) {
+                        for (const sheetKey of targetAliases.sheetKeys) {
+                            const sheet = preRangeReplay.data[sheetKey];
+                            if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
+                                // 建档可能规范化了 DDL，或者吸收了范围内的加列记录。只取存档结构，不能带回本层旧行。
+                                const archived = root.data[sheetKey] as Sheet_ACU | undefined;
+                                const structure = restoredStructures.get(sheetKey) ?? archived;
+                                const restored = structure ? reconcileRevealedSheetWithTemplate_ACU(
+                                    sheet as Sheet_ACU, { ...structure, content: [structure.content[0]] }, sheetKey, getCurrentStorageMode(),
+                                ).sheet : sheet;
+                                if (structure && JSON.stringify(restored.content[0]) === JSON.stringify(structure.content[0])) {
+                                    restored.sourceData = structure.sourceData;
+                                }
+                                rawRestoredSheets[sheetKey] = cloneMessageFieldValue_ACU(restored);
+                            }
+                        }
+                        sourceSchedule = rangeStart > 0
+                            ? collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: rangeStart - 1 })
+                            : null;
+                    } else if (shouldRetainArchiveRows && root.data && typeof root.data === 'object') {
+                        for (const sheetKey of targetAliases.sheetKeys) {
+                            const sheet = (root.data as Record<string, any>)[sheetKey];
+                            if (sheet && typeof sheet === 'object' && 'content' in sheet && Array.isArray(sheet.content)) {
+                                rawRestoredSheets[sheetKey] = cloneMessageFieldValue_ACU(sheet);
+                            }
+                        }
+                        sourceSchedule = root.scheduleSummary && typeof root.scheduleSummary === 'object'
+                            ? root.scheduleSummary
+                            : null;
+                        if (Object.keys(rawRestoredSheets).length > 0) {
+                            retainedArchiveRows = true;
+                        }
+                    }
+                    const restoredTargetSheets: Record<string, any> = { ...rawRestoredSheets };
+                    if (Object.keys(restoredTargetSheets).length > 0) {
+                        const rawIdentities = new Set<string>();
+                        for (const sheet of Object.values(rawRestoredSheets)) {
+                            for (const id of collectSheetIdentityCanonicals_ACU(sheet as Sheet_ACU)) rawIdentities.add(id);
+                        }
+                        for (const targetKey of targetSheetKeys) {
+                            if (restoredTargetSheets[targetKey]) continue;
+                            const targetShell = (root.data as Record<string, any> | undefined)?.[targetKey]
+                                ?? (currentJsonTableData_ACU as Record<string, any> | null)?.[targetKey];
+                            if (!targetShell || typeof targetShell !== 'object' || !Array.isArray(targetShell.content) || targetShell.content.length === 0) {
+                                continue;
+                            }
+                            const matchesRaw = collectSheetIdentityCanonicals_ACU(targetShell as Sheet_ACU).some(id => rawIdentities.has(id));
+                            if (matchesRaw) {
+                                const headerOnly = cloneMessageFieldValue_ACU(targetShell);
+                                headerOnly.uid = targetKey;
+                                headerOnly.content = [cloneMessageFieldValue_ACU(targetShell.content[0])];
+                                restoredTargetSheets[targetKey] = headerOnly;
+                            }
+                        }
+                        const identityMerge = mergeLegacySheetIdentities_ACU(restoredTargetSheets as TableDataObject_ACU, targetSheetKeys);
+                        const remappedFromByTarget = new Map<string, string[]>();
+                        for (const remap of identityMerge.remaps) {
+                            const list = remappedFromByTarget.get(remap.toKey) || [];
+                            list.push(remap.fromKey);
+                            remappedFromByTarget.set(remap.toKey, list);
+                        }
+                        for (const [sheetKey, sheet] of Object.entries(restoredTargetSheets)) {
+                            if (sheetKey.startsWith('sheet_') && sheet && typeof sheet === 'object') {
+                                sheet.uid = sheetKey;
+                            }
+                        }
+                        const restoredKeys = Object.keys(restoredTargetSheets).filter(key => key.startsWith('sheet_'));
+                        if (restoredKeys.length > 0) {
+                            prepareManualRefillDataContainer_ACU(msg);
+                            const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                            cleaned._acu_storage_version = 2;
+                            cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                            const existingCleanedCheckpoint = cleaned.storageFrame.checkpoint;
+                            const nextCheckpoint: TableCheckpointV2_ACU = existingCleanedCheckpoint?.kind === 'full'
+                                ? existingCleanedCheckpoint
+                                : {
+                                    kind: 'full',
+                                    createdAt: root.createdAt,
+                                    reason: root.reason,
+                                    ...(root.archiveProvenance ? { archiveProvenance: cloneMessageFieldValue_ACU(root.archiveProvenance) } : {}),
+                                    data: {
+                                        ...(root.data?.mate ? { mate: cloneMessageFieldValue_ACU(root.data.mate) } : {}),
+                                    } as TableDataObject_ACU,
+                                };
+                            Object.assign(nextCheckpoint.data, restoredTargetSheets);
+                            if (sourceSchedule) {
+                                for (const sheetKey of restoredKeys) {
+                                    const candidateKeys = [sheetKey, ...(remappedFromByTarget.get(sheetKey) || [])];
+                                    const mergedSummary: Record<string, number> = {};
+                                    for (const candidateKey of candidateKeys) {
+                                        const entry = sourceSchedule[candidateKey];
+                                        if (!entry || typeof entry !== 'object') continue;
+                                        for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor', 'lastImportBaselineAiFloor'] as const) {
+                                            const value = entry[field];
+                                            if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+                                                mergedSummary[field] = mergedSummary[field] === undefined
+                                                    ? value
+                                                    : Math.max(mergedSummary[field], value);
+                                            }
+                                        }
+                                    }
+                                    if (Object.keys(mergedSummary).length > 0) {
+                                        nextCheckpoint.scheduleSummary ??= {};
+                                        nextCheckpoint.scheduleSummary[sheetKey] = mergedSummary;
+                                    }
+                                }
+                            }
+                            if (nextCheckpoint.scheduleSummary) {
+                                for (const remap of identityMerge.remaps) {
+                                    delete nextCheckpoint.scheduleSummary[remap.fromKey];
+                                }
+                            }
+                            cleaned.storageFrame.checkpoint = nextCheckpoint;
+                        }
+                    }
+                }
+            }
+            if (changed && frame && (session || (rangeStart > 0 && (!root || archive)))) {
+                // 编辑器的列映射必须原样执行，不能把改名当作删列再加列。只保留结构操作，不复制同层行操作。
+                const migrations = frame.logEntries.flatMap((entry): TableMutationLogEntryV2_ACU[] => {
+                    const operations = entry.operations?.filter(op => op.kind === 'sheet_schema_migrate' && targetSheetKeys.includes(op.sheetKey));
+                    return operations?.length ? [{ ...entry, operations, filledSheetKeys: [], groupKeys: [] }] : [];
+                });
+                const structures = getOrderedFrameSheetCheckpointRecords_ACU(frame).filter(({ checkpoint: cp }) =>
+                    cp?.reason === 'schema_change' && targetSheetKeys.includes(cp.sheetKey)
+                    && (cp.timeline?.kind === 'sheet_reveal' || cp.timeline?.kind === 'sheet_rebase' || cp.timeline?.kind === 'sheet_introduction'));
+                if (structures.length || migrations.length) {
+                    prepareManualRefillDataContainer_ACU(msg);
+                    const slot = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                    slot._acu_storage_version = 2;
+                    const cleaned: TableStorageFrameV2_ACU = slot.storageFrame ??= { version: 2, logEntries: [] };
+                    for (const entry of migrations) {
+                        const existing = cleaned.logEntries.find(log => log.seq === entry.seq);
+                        if (existing) existing.operations.push(...entry.operations);
+                        else cleaned.logEntries.push(entry);
+                    }
+                    if (migrations.length) cleaned.logEntries.sort((a, b) => a.seq - b.seq);
+                    for (const { checkpoint: cp } of structures) {
+                        const key = cp.sheetKey;
+                        const structure = { ...cp.data, content: [cp.data.content[0]] };
+                        const introduced = cp.timeline?.kind === 'sheet_introduction';
+                        const stored = root?.data[key] as Sheet_ACU | undefined;
+                        let base = introduced ? structure : restoredStructures.get(key) ?? retainedSheets.get(key)
+                            ?? (cleaned.checkpoint?.data[key] as Sheet_ACU | undefined)
+                            ?? (stored ? { ...stored, content: [stored.content[0]] } : undefined);
+                        if (!base) base = (await beforeRange())?.data[key] as Sheet_ACU | undefined;
+                        const hiddenAtStart = !base && cp.timeline?.kind === 'sheet_reveal';
+                        if (hiddenAtStart) {
+                            lifecycle ??= deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: rangeStart - 1 });
+                            const hidden = lifecycle.statusBySheetKey[key];
+                            if (hidden?.status === 'hidden') base = hidden.restoreSourceData;
+                            if (!base || (base.content.length === 1 && cp.data.content.length > 1)) {
+                                throw new Error(`手动重填找不到表 ${key} 隐藏前的可信数据。`);
+                            }
+                        }
+                        if (!base) throw new Error(`手动重填找不到表 ${key} 变更前的可信数据。`);
+                        const sheet = introduced ? structure : reconcileRevealedSheetWithTemplate_ACU(base, structure, key, getCurrentStorageMode()).sheet;
+                        restoredStructures.set(key, sheet);
+                        if (introduced && getLatestFrameSheetCheckpoint_ACU(cleaned, key)?.commitBatchId === cp.commitBatchId
+                            && cp.commitBatchId) continue;
+                        // 起点仍隐藏时，首批就需要可写的恢复基底；后面的快照不能覆盖新写入的行。
+                        if (hiddenAtStart && session && rangeStart < idx) {
+                            const start = candidateChat[rangeStart];
+                            prepareManualRefillDataContainer_ACU(start);
+                            const startSlot = start.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                            startSlot._acu_storage_version = 2;
+                            const first = startSlot.storageFrame ??= { version: 2, logEntries: [] };
+                            appendFrameSheetTimelineEvents_ACU(first, [{ ...cp, data: sheet,
+                                timeline: { ...cp.timeline!, activateAtMessageIndex: rangeStart, afterSeq: getMaxFrameSequence_ACU(first) } }]);
+                        } else {
+                            appendFrameSheetTimelineEvents_ACU(cleaned, [{
+                                ...cp, data: sheet, timeline: { ...cp.timeline!, activateAtMessageIndex: idx },
+                            }]);
+                        }
+                    }
+                }
+            }
+            // 跨存档重填：清除所选表的行、旧更正和进度，保留原存档的位置与列身份。
+            // 过渡存档已恢复的表优先；存档里没有的表交由普通写入的引入逻辑处理。
+            if (session && changed && root?.kind === 'full') {
+                for (const key of session.targetSheetKeys) {
+                    const sheet = root.data[key] as Sheet_ACU | undefined;
+                    if (!sheet?.content?.length) continue;
+                    prepareManualRefillDataContainer_ACU(msg);
+                    const cleaned = msg.TavernDB_ACU_IsolatedData[isolationKey] ??= {};
+                    cleaned._acu_storage_version = 2;
+                    cleaned.storageFrame ??= { version: 2, logEntries: [] };
+                    const checkpoint = cleaned.storageFrame.checkpoint ??= {
+                        kind: 'full', reason: root.reason, createdAt: root.createdAt,
+                        data: { mate: root.data.mate },
+                    };
+                    if (checkpoint.data[key]) continue;
+                    checkpoint.data[key] = cloneMessageFieldValue_ACU({ ...sheet, content: [sheet.content[0]] });
+                    retainedSheets.set(key, checkpoint.data[key]);
+                }
+            }
             if (changed) {
                 clearedCount++;
                 logDebug_ACU(`[手动重填预清理] 已清理消息索引 ${idx} 上选中表的范围内旧数据 (标签: ${isolationKey || '无'})`);
@@ -4439,38 +5212,89 @@ async function clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices: n
         }
 
         if (clearedCount > 0) {
-            // candidate 改动 apply 到 live 后 strict save；失败时原位回滚并抛错，
-            // 由调用方（orchestrator）把清理视为失败处理（保留删除语义，不恢复已删数据）。
+            if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+                throw new Error('手动重填预清理写入前聊天已切换，已取消清理。');
+            }
+            // 旧聊天缺指导表时先保存指导，仍保留原行和索引。指导保存失败不得请求模型。
+            if (refillGuide) {
+                if (!setChatSheetGuideDataForIsolationKey_ACU(isolationKey, refillGuide, { reason: 'first_fill' })) {
+                    throw new Error('手动重填预清理无法保存聊天指导表。');
+                }
+                if (session && outResult) {
+                    liveChatMutated = true;
+                    await saveChatToHostStrict_ACU();
+                    if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) throw new Error('手动重填保存指导表后聊天已切换。');
+                }
+            }
+            // 重填的候选仅供首批建模；直到统一提交复核作用域后才安装，随首批严格保存。
+            if (session && outResult) {
+                outResult.retainedArchiveRows = retainedArchiveRows;
+                outResult.candidateChat = candidateChat;
+                outResult.apply = () => {
+                    if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) throw new Error('手动重填提交前聊天已切换。');
+                    for (const idx of normalizedIndices) {
+                        const snapshot = snapshots.get(idx)!;
+                        if (JSON.stringify(chat[idx]?.TavernDB_ACU_IsolatedData) !== JSON.stringify(snapshot.isolatedData)) {
+                            throw new Error('手动重填范围内的表格已变化，请重新确认。');
+                        }
+                    }
+                    normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
+                    return () => {
+                        if (!isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) return;
+                        normalizedIndices.forEach(idx => restoreMessageFieldSnapshot_ACU(chat[idx], snapshots.get(idx)!));
+                    };
+                };
+                return clearedCount;
+            }
+            liveChatMutated = true;
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
+            if (outResult) {
+                outResult.retainedArchiveRows = retainedArchiveRows;
+            }
             logDebug_ACU(`[手动重填预清理] 共清理 ${clearedCount} 条消息的选中表范围内旧数据，聊天已严格保存。`);
         }
         return clearedCount;
     } catch (error: any) {
-        // strict save 失败：live chat 原位恢复（候选未 apply 或已 apply 均恢复），
+        // strict save 失败：仅在仍在原聊天时原位恢复 live chat；
         // 外置向量文件保持未删除。清理失败由调用方按失败语义处理（不恢复已删业务数据）。
-        snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
-        logError_ACU('[手动重填预清理] 清理 strict save 失败，已原位恢复聊天内存状态:', error);
+        if (liveChatMutated && isChatServiceOperationChatCurrent_ACU(chat, effectiveScope)) {
+            snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(chat[idx], snapshot));
+            if (refillGuide) clearChatSheetGuideDataForIsolationKey_ACU({ chat, isolationKey });
+            logError_ACU('[手动重填预清理] 清理 strict save 失败，已原位恢复聊天内存状态:', error);
+        } else if (liveChatMutated) {
+            logError_ACU('[手动重填预清理] 清理 strict save 失败，且期间聊天已切换，跳过回滚以保护当前聊天内存:', error);
+        }
         throw error;
     }
 }
 
-export async function clearManualRefillSheetDataInRange_ACU(targetMessageIndices: number[], targetSheetKeys: string[] | null = null): Promise<number> {
+export async function clearManualRefillSheetDataInRange_ACU(
+    targetMessageIndices: number[],
+    targetSheetKeys: string[] | null = null,
+    outResult?: ManualRefillCleanup_ACU,
+    refillGuide?: Record<string, any> | null,
+    session?: ManualRefillSessionStateV1_ACU | null,
+): Promise<number> {
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         throw new Error('手动重填范围清理必须指定目标表。');
     }
+    const initialChat = getChatArray_ACU();
+    const isolationKey = getCurrentIsolationKey_ACU();
+    const operationScope = captureChatOperationScope_ACU(initialChat, isolationKey);
     const writeSet = targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
         reason: 'clearManualRefillSheetDataInRange',
-        isolationKey: getCurrentIsolationKey_ACU(),
+        isolationKey,
         writeSet,
         maintenanceMode: 'exclusive',
-    }, () => clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys));
-}
-
-function purgeTargetSheetKeysFromMessage_ACU(msg: any, targetSheetKeys: string[], _messageIndex: number): boolean {
-    return purgeSheetKeysFromMessage_ACU(msg, targetSheetKeys);
+    }, () => {
+        if (!isChatServiceOperationChatCurrent_ACU(initialChat, operationScope)) {
+            throw new Error('手动重填预清理执行前聊天已切换，已取消清理。');
+        }
+        return clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, operationScope, outResult, refillGuide, session);
+    });
 }
 
 /**
@@ -4482,7 +5306,7 @@ function resolveSheetIdentityAliasesForClear_ACU(
     isolationKey: string,
     targetSheetKeys: string[],
     logScope: string,
-): { sheetKeys: string[]; sqlTableNames: string[] } {
+): ReturnType<typeof collectSheetIdentityAliasesForPurge_ACU> {
     const aliases = collectSheetIdentityAliasesForPurge_ACU(chat, isolationKey, targetSheetKeys, currentJsonTableData_ACU as Record<string, any> | null);
     const requested = new Set(targetSheetKeys);
     const expandedKeys = aliases.sheetKeys.filter(sheetKey => !requested.has(sheetKey));

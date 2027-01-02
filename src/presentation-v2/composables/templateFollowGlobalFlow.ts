@@ -17,7 +17,18 @@ import {
   buildChatSheetGuideDataFromTemplateObj_ACU,
   getGlobalTemplateSnapshotForCurrentProfile_ACU,
 } from '../../service/template/chat-scope';
-import { ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU } from './useTemplateRecoveryGuard';
+import {
+  createV2HistoryRewriteState_ACU,
+  decoratePostRewriteFailureError_ACU,
+  flushCurrentTableArchiveSuccessNotice_ACU,
+} from '../../service/table/table-v2-recovery-service';
+import {
+  captureCurrentRecoveryScope_ACU,
+  currentRecoveryScopeMatches_ACU,
+  ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU,
+  resolveTemplateCommitUnreadableChoice_ACU,
+} from './useTemplateRecoveryGuard';
+import { formatTemplateOperationError_ACU } from './template-operation-error';
 import type { useDialogStore } from '../stores/dialog-store';
 import type { useToastStore } from '../stores/toast-store';
 
@@ -44,21 +55,66 @@ export async function runFollowGlobalTemplateFlow_ACU({
   toast: ToastStore;
   signal?: AbortSignal;
 }): Promise<boolean> {
+  const scopeBefore = captureCurrentRecoveryScope_ACU();
+  const rewriteState = createV2HistoryRewriteState_ACU();
+  const isScopeCurrent = (): boolean => currentRecoveryScopeMatches_ACU(scopeBefore);
   const globalSnapshot = getGlobalTemplateSnapshotForCurrentProfile_ACU();
   const guideData = globalSnapshot?.templateObj
     ? buildChatSheetGuideDataFromTemplateObj_ACU(globalSnapshot.templateObj, { stripSeedRows: false })
     : null;
-  const recoveryGuard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(guideData, 'switch-template');
+  const recoveryGuard = await ensureTemplateRecoveryOrDeleteCurrentIsolationData_ACU(
+    guideData,
+    'switch-template',
+    { rewriteState },
+  );
   if (!recoveryGuard.success) return false;
+  if (!isScopeCurrent()) {
+    toast.warning(
+      rewriteState.rewriteUsed
+        ? '原聊天的历史改写已保存，但期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。'
+        : '操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
+    );
+    return false;
+  }
 
   const applyWithSingleStaleRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
-    const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
+    if (!isScopeCurrent()) {
+      return {
+        saved: false,
+        error: rewriteState.rewriteUsed
+          ? '原聊天的历史改写已保存，但期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。'
+          : '操作期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
+      };
+    }
+    const firstAttempt = await followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal, rewriteState });
     if (!isStaleRevisionConflict(firstAttempt)) return firstAttempt;
-    if (signal?.aborted) return firstAttempt;
-    return followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal });
+    if (signal?.aborted || !isScopeCurrent()) return firstAttempt;
+    return followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal, rewriteState });
   };
 
-  let result = await applyWithSingleStaleRetry(false);
+  const runWithUnreadableChoiceRetry = async (destructiveChangeConfirmed: boolean): Promise<any> => {
+    const attempt = await applyWithSingleStaleRetry(destructiveChangeConfirmed);
+    if (!attempt || attempt.saved !== false) return attempt;
+    const choiceOutcome = await resolveTemplateCommitUnreadableChoice_ACU({
+      result: attempt,
+      actionText: '跟随全局模板',
+      scopeBefore,
+      rewriteState,
+      guideData,
+      dialogStore,
+      toastStore: toast,
+    });
+    if (choiceOutcome.retry) {
+      return applyWithSingleStaleRetry(destructiveChangeConfirmed);
+    }
+    if (choiceOutcome.handled) {
+      return { saved: false, handledByRecoveryChoiceFlow: true };
+    }
+    return attempt;
+  };
+
+  let result = await runWithUnreadableChoiceRetry(false);
+  if (result?.handledByRecoveryChoiceFlow) return false;
   if (result && result.saved === false && Array.isArray(result.blockers) && result.blockers.length > 0) {
     const destructiveBlockers = result.blockers.filter((blocker: unknown) => (
       typeof blocker === 'string' && /删除(?:表|列).+需要显式确认/.test(blocker)
@@ -72,25 +128,46 @@ export async function runFollowGlobalTemplateFlow_ACU({
         cancelLabel: '取消',
         confirmVariant: 'danger',
       });
-      if (!confirmed) return false;
-      result = await applyWithSingleStaleRetry(true);
+      if (!confirmed) {
+        if (rewriteState.rewriteUsed) {
+          toast.warning('历史已改写并留有备份，但已取消破坏性模板变更，当前聊天未跟随全局模板。', { muteable: false, durationMs: 6000 });
+        }
+        return false;
+      }
+      if (!isScopeCurrent()) {
+        toast.warning(
+          rewriteState.rewriteUsed
+            ? '原聊天的历史改写已保存，但确认期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。'
+            : '确认期间已切换聊天，已取消跟随全局模板（未写入当前聊天）。',
+        );
+        return false;
+      }
+      result = await runWithUnreadableChoiceRetry(true);
+      if (result?.handledByRecoveryChoiceFlow) return false;
     }
   }
 
   if (!result || result.saved !== true) {
-    toast.error((result && typeof result.error === 'string' && result.error) || '跟随全局模板失败。');
+    const formatted = formatTemplateOperationError_ACU(result, '跟随全局模板失败。');
+    toast.error(decoratePostRewriteFailureError_ACU(rewriteState, formatted, '跟随全局模板'));
     return false;
   }
   if (result.alreadyFollowing) {
     toast.info('当前聊天已跟随全局模板，无需清除覆盖。');
+    flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+      toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
+    });
     return true;
   }
   const warning = typeof result.postCommitWarning === 'string' ? result.postCommitWarning : '';
   if (warning) {
     toast.warning(warning, { muteable: false, durationMs: 6000 });
   } else {
-    toast.success('已清除聊天模板覆盖，当前聊天跟随全局模板。', { muteable: false });
+    toast.success('当前聊天已更新到最新全局模板。', { muteable: false });
   }
+  flushCurrentTableArchiveSuccessNotice_ACU(rewriteState, notice => {
+    toast.info(notice, { muteable: false, durationMs: 6000, alwaysShowContent: true });
+  });
   return true;
 }
 
@@ -110,6 +187,7 @@ export async function promptFollowGlobalAfterSetDefault_ACU({
   signal?: AbortSignal;
   newDefaultName: string;
 }): Promise<boolean> {
+  const scopeBefore = captureCurrentRecoveryScope_ACU();
   const confirmed = await dialogStore.confirm({
     title: '清除当前聊天的模板覆盖？',
     message: `「${newDefaultName || '默认预设'}」已设为全局默认，但当前聊天正在使用聊天级模板覆盖，新的全局默认不会在本聊天生效。\n是否清除覆盖，让当前聊天跟随全局模板？`,
@@ -117,5 +195,9 @@ export async function promptFollowGlobalAfterSetDefault_ACU({
     cancelLabel: '保留聊天覆盖',
   });
   if (!confirmed) return false;
+  if (!currentRecoveryScopeMatches_ACU(scopeBefore)) {
+    toast.warning('确认期间已切换聊天，已取消清除模板覆盖。');
+    return false;
+  }
   return runFollowGlobalTemplateFlow_ACU({ dialogStore, toast, signal });
 }

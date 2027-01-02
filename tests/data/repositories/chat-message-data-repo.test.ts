@@ -1643,6 +1643,36 @@ describe('purgeManualRefillIncrementalSheetKeysFromMessage_ACU', () => {
     expect(aliases.sqlTableNames).not.toContain('zhujuexinxi');
   });
 
+  it('重填按当前名称区分独立表，保留其带键 SQL，仍清理已退役和当前同名的两代键', () => {
+    const current = {
+      sheet_original: { name: 'B' },
+      sheet_recreated: { name: 'A' },
+      sheet_same: { name: 'B' },
+    };
+    const insert = {
+      kind: 'sql_sheet_batch', sheetKey: 'sheet_recreated', tableName: 'a',
+      statements: ['INSERT INTO a (row_id) VALUES (1)'],
+    };
+    const frame = {
+      version: 2,
+      checkpoint: { kind: 'full', data: {
+        sheet_original: { name: 'A' },
+        sheet_old: { name: 'B' },
+      } },
+      logEntries: [{ operations: [insert], patches: [insert] }],
+    };
+    const msg = { is_user: false, TavernDB_ACU_IsolatedData: { tag1: { storageFrame: frame } } };
+    const aliases = collectSheetIdentityAliasesForPurge_ACU([msg], 'tag1', ['sheet_original'], current);
+    expect(aliases.sheetKeys).toEqual(['sheet_old', 'sheet_original', 'sheet_same']);
+    expect(aliases.sqlTableNames).toContain('a');
+    expect(purgeSheetKeysFromMessageForIsolation_ACU(
+      msg, 'tag1', aliases.sheetKeys, aliases.sqlTableNames, aliases.independentSheetKeys,
+    )).toBe(true);
+    expect(msg.TavernDB_ACU_IsolatedData.tag1.storageFrame.logEntries).toEqual([
+      { operations: [insert], patches: [insert] },
+    ]);
+  });
+
   it('SQL 模式增量预清理遇到无法识别的 sql_batch 语句时保留原 operation', () => {
     const msg: any = {
       TavernDB_ACU_IsolatedData: {
@@ -2170,6 +2200,122 @@ describe('hasAnyTableData_ACU', () => {
     expect(hasAnyTableData_ACU(msg, 'tag2')).toBe(false);
   });
 
+  it('isolationKey 为空串（默认槽位）时不误把旧标识槽位或空默认槽位当成有表数据', () => {
+    const defaultConfig = { enabled: false, code: '' };
+    const onlyLegacyTagSlot = {
+      TavernDB_ACU_IsolatedData: {
+        old_tag: { independentData: { sheet_0: { name: '旧标识表' } } },
+      },
+    };
+    const emptyDefaultSlot = {
+      TavernDB_ACU_IsolatedData: {
+        '': { modifiedKeys: [] },
+      },
+    };
+    const validDefaultSlot = {
+      TavernDB_ACU_IsolatedData: {
+        '': { independentData: { sheet_0: { name: '默认槽表' } } },
+      },
+    };
+    const legacyDefaultField = {
+      TavernDB_ACU_IndependentData: { sheet_0: { name: '旧版无标识表' } },
+    };
+    const legacyOldTagField = {
+      TavernDB_ACU_Identity: 'old_tag',
+      TavernDB_ACU_IndependentData: { sheet_0: { name: '旧版带标识表' } },
+    };
+
+    expect(hasAnyTableData_ACU(onlyLegacyTagSlot, '', defaultConfig)).toBe(false);
+    expect(hasAnyTableData_ACU(emptyDefaultSlot, '', defaultConfig)).toBe(false);
+    expect(hasAnyTableData_ACU(validDefaultSlot, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(legacyDefaultField, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(legacyOldTagField, '', defaultConfig)).toBe(false);
+  });
+
+  it('isolationKey 为空串（默认槽位）时正确识别纯 V2 storageFrame 楼层，同时排除纯向量帧和空 V2 壳', () => {
+    const defaultConfig = { enabled: false, code: '' };
+    const v2FullCheckpoint = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { sheet_0: { name: '表' } } },
+            logEntries: [],
+          },
+        },
+      },
+    };
+    const v2PerSheetCheckpoint = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            perSheetCheckpoints: {
+              sheet_0: { kind: 'sheet_full', createdAt: 1, reason: 'manual', sheetKey: 'sheet_0', data: {} },
+            },
+            logEntries: [],
+          },
+        },
+      },
+    };
+    const v2LogEntries = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            logEntries: [{ seq: 1, operations: [] }],
+          },
+        },
+      },
+    };
+    const v2TimelineOnly = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            sheetTimelineEvents: [{ kind: 'sheet_hide', sheetKey: 'sheet_0', afterSequence: 0 }],
+            logEntries: [],
+          },
+        },
+      },
+    };
+    const v2VectorOnlyFrame = {
+      TavernDB_ACU_IsolatedData: {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            logEntries: [],
+            summaryVectorIndexFrame: { version: 3, sourceTableKey: 'sheet_summary', logEntries: [] },
+          },
+        },
+      },
+    };
+    const v2OtherTagOnly = {
+      TavernDB_ACU_IsolatedData: {
+        old_tag: {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { sheet_0: { name: '旧表' } } },
+            logEntries: [],
+          },
+        },
+      },
+    };
+
+    expect(hasAnyTableData_ACU(v2FullCheckpoint, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2PerSheetCheckpoint, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2LogEntries, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2TimelineOnly, '', defaultConfig)).toBe(true);
+    expect(hasAnyTableData_ACU(v2VectorOnlyFrame, '', defaultConfig)).toBe(false);
+    expect(hasAnyTableData_ACU(v2OtherTagOnly, '', defaultConfig)).toBe(false);
+  });
+
   it('不指定 isolationKey 检查容器是否有内容', () => {
     const msg = { TavernDB_ACU_IsolatedData: { tag1: {} } };
     expect(hasAnyTableData_ACU(msg)).toBe(true);
@@ -2493,5 +2639,82 @@ describe('Issue #83B manualRefillSessionV1 按表清理与空壳回收保护', (
 
     expect(purgeSheetKeysFromMessage_ACU(msg, ['sheet_0'])).toBe(true);
     expect(msg.TavernDB_ACU_IsolatedData).toBeUndefined();
+  });
+});
+
+describe('手动重填增量预清除不破坏降级基底（checkpoint_fallback）', () => {
+  it('存在降级基底 data_replace(checkpoint_fallback) 时，增量预清除仅裁剪增量日志，保留降级基底及其进度摘要', () => {
+    const fallbackSheet0 = {
+      uid: 'sheet_0',
+      name: '物品表',
+      content: [['row_id', '名称'], ['1', '范围前铁剑']],
+    };
+    const fallbackSheet1 = {
+      uid: 'sheet_1',
+      name: '角色表',
+      content: [['row_id', '姓名'], ['1', '主角']],
+    };
+    const frame: any = {
+      version: 2,
+      logEntries: [
+        {
+          seq: 0,
+          entryId: 'downgraded-checkpoint-fallback',
+          createdAt: 10,
+          source: 'system',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: [],
+          changedSheetKeys: ['sheet_0', 'sheet_1'],
+          groupKeys: [],
+          checkpointScheduleSummary: {
+            sheet_0: { lastFilledAiFloor: 1 },
+            sheet_1: { lastFilledAiFloor: 1 },
+          },
+          operations: [{
+            kind: 'data_replace',
+            reason: 'checkpoint_fallback',
+            data: {
+              sheet_0: JSON.parse(JSON.stringify(fallbackSheet0)),
+              sheet_1: JSON.parse(JSON.stringify(fallbackSheet1)),
+            },
+          }],
+        },
+        {
+          seq: 1,
+          entryId: 'inc-fill-sheet0',
+          createdAt: 20,
+          source: 'auto_fill',
+          targetMessageIndex: 0,
+          aiFloor: 1,
+          filledSheetKeys: ['sheet_0'],
+          changedSheetKeys: ['sheet_0'],
+          groupKeys: [],
+          operations: [{
+            kind: 'row_upsert',
+            sheetKey: 'sheet_0',
+            rowId: '2',
+            cells: ['2', '待重填增量木盾'],
+          }],
+        },
+      ],
+    };
+
+    const changed = purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(frame, new Set(['sheet_0']));
+    expect(changed).toBe(true);
+    // 增量日志应被裁剪
+    expect(frame.logEntries.find((e: any) => e.entryId === 'inc-fill-sheet0')).toBeUndefined();
+    // 降级基底及其进度摘要必须完整保留，确保范围前内容与重填失败后的恢复不受损
+    const fallbackEntry = frame.logEntries.find((e: any) => e.entryId === 'downgraded-checkpoint-fallback');
+    expect(fallbackEntry).toBeDefined();
+    expect(fallbackEntry.operations).toHaveLength(1);
+    expect(fallbackEntry.operations[0].kind).toBe('data_replace');
+    expect(fallbackEntry.operations[0].reason).toBe('checkpoint_fallback');
+    expect(fallbackEntry.operations[0].data.sheet_0).toEqual(fallbackSheet0);
+    expect(fallbackEntry.operations[0].data.sheet_1).toEqual(fallbackSheet1);
+    expect(fallbackEntry.checkpointScheduleSummary).toEqual({
+      sheet_0: { lastFilledAiFloor: 1 },
+      sheet_1: { lastFilledAiFloor: 1 },
+    });
   });
 });

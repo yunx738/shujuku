@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { legacyFallbackHashText_ACU } from '../../../src/shared/sha256-sync';
 
 const h = vi.hoisted(() => ({
   read: vi.fn(),
@@ -634,6 +635,92 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
     expect(h.unregister).toHaveBeenCalledWith([path]);
   });
 
+  it('scopeHints.isolationKey 为空串（默认槽位）时仅清理默认槽位不可达对象，不误删仍被引用文件、其他聊天文件与旧标识文件', async () => {
+    const makeV2Manifest = (chatKey: string, isolationKey: string, indexId: string, writeGeneration: string) => {
+      const scopeFingerprint = `scope:${chatKey}|${isolationKey}|summary`;
+      const path = `TavernDB_ACU_vector_v2_${scopeFingerprint}_${indexId}_${writeGeneration}_snapshot`;
+      return {
+        ...manifest_ACU(),
+        chatKey,
+        isolationKey,
+        indexId,
+        manifestFile: path,
+        rowsFile: path,
+        tombstoneFile: path,
+        storageIdentity: { layoutVersion: 2, scopeFingerprint, writeGeneration, revision: 3 },
+      };
+    };
+
+    const defaultOrphan = makeV2Manifest('chat-a', 'default', 'orphan-default', 'write-orphan');
+    const defaultReachable = makeV2Manifest('chat-a', 'default', 'live-default', 'write-live');
+    const otherChatOrphan = makeV2Manifest('chat-other', 'default', 'orphan-other-chat', 'write-other');
+    const legacyIsoOrphan = makeV2Manifest('chat-a', 'iso-legacy', 'orphan-legacy-iso', 'write-legacy');
+
+    const blobsByPath = new Map<string, any>([
+      [defaultOrphan.manifestFile, blob_ACU(defaultOrphan)],
+      [defaultReachable.manifestFile, blob_ACU(defaultReachable)],
+      [otherChatOrphan.manifestFile, blob_ACU(otherChatOrphan)],
+      [legacyIsoOrphan.manifestFile, blob_ACU(legacyIsoOrphan)],
+    ]);
+
+    h.snapshot.value = {
+      layers: [{
+        messageIndex: 0,
+        isolationKey: '',
+        summaryVectorIndexState: { manifest: defaultReachable },
+        tagData: {},
+      }],
+    };
+    h.registry.mockResolvedValue({
+      files: [
+        { path: defaultOrphan.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+        { path: defaultReachable.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+        { path: otherChatOrphan.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+        { path: legacyIsoOrphan.manifestFile, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' },
+      ],
+    });
+    h.read.mockImplementation(async (path: string) => ({ ok: true, data: blobsByPath.get(path) }));
+
+    const result = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
+      scopeHints: [{ chatKey: 'chat-a', isolationKey: '', sourceTableKey: 'summary' }],
+    });
+
+    expect(result.deletedPaths).toEqual([defaultOrphan.manifestFile]);
+    expect(result.blockedByReachability).toEqual(expect.arrayContaining([
+      defaultReachable.manifestFile,
+      otherChatOrphan.manifestFile,
+      legacyIsoOrphan.manifestFile,
+    ]));
+    expect(h.remove).toHaveBeenCalledTimes(1);
+    expect(h.remove).toHaveBeenCalledWith(defaultOrphan.manifestFile);
+  });
+
+  it('scopeHints.isolationKey 未提供（undefined / null / 空白）时不清理任何文件，绝不扩大删除范围', async () => {
+    const scopeFingerprint = 'scope:chat-a|default|summary';
+    const path = `TavernDB_ACU_vector_v2_${scopeFingerprint}_orphan-default_write-orphan_snapshot`;
+    const defaultOrphan = {
+      ...manifest_ACU(),
+      chatKey: 'chat-a',
+      isolationKey: 'default',
+      indexId: 'orphan-default',
+      manifestFile: path,
+      rowsFile: path,
+      tombstoneFile: path,
+      storageIdentity: { layoutVersion: 2, scopeFingerprint, writeGeneration: 'write-orphan', revision: 3 },
+    };
+    h.registry.mockResolvedValue({ files: [{ path, createdAt: '2020-01-01T00:00:00.000Z', publicationState: 'published' }] });
+    h.read.mockResolvedValue({ ok: true, data: blob_ACU(defaultOrphan) });
+
+    for (const missingIsolationKey of [undefined, null, '   '] as any[]) {
+      const result = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
+        scopeHints: [{ chatKey: 'chat-a', isolationKey: missingIsolationKey, sourceTableKey: 'summary' }],
+      });
+      expect(result.deletedPaths).toEqual([]);
+      expect(result.blockedByReachability).toContain(path);
+    }
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['scope fingerprint', (blob: any) => { blob.storageIdentity.scopeFingerprint = 'scope:wrong'; }],
     ['canonical path generation', (blob: any) => { blob.storageIdentity.writeGeneration = 'other-write'; }],
@@ -978,6 +1065,55 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
 
     expect(result.deletedPaths).toContain(packPath);
     expect(h.remove).toHaveBeenCalledWith(packPath);
+  });
+
+  it('方案B：安全 GC 可验证并回收合法历史 fallback-* pack 与 manifest，篡改或伪造格式仍被 quarantine', async () => {
+    const scopeHint = { chatKey: 'chat-a', isolationKey: 'iso-a', sourceTableKey: 'summary' };
+    const packKey = 'fallback-12345';
+    const packPath = `TavernDB_ACU_vector_v2pack_scope:chat-a|iso-a|summary_${packKey}`;
+    const packBlob = {
+      version: 1, schema: 'content_addressed_vector_pack', packKey, packScope: 'scope:chat-a|iso-a|summary',
+      embeddingModel: 'model-a', dimension: 2, chunks: [],
+    };
+    const packChecksum = legacyFallbackHashText_ACU(JSON.stringify(packBlob));
+
+    const manifestPayload = {
+      schema: 'summary_vector_mirror_manifest',
+      version: 1,
+      sourceTableKey: 'summary',
+      rows: [],
+    };
+    const manifestHash = legacyFallbackHashText_ACU(JSON.stringify(manifestPayload));
+    const manifestPath = `TavernDB_ACU_vector_v2vcp_scope:chat-a|iso-a|summary_${manifestHash}`;
+
+    const badPackPath = 'TavernDB_ACU_vector_v2pack_scope:chat-a|iso-a|summary_fallback-67890';
+    const badPackBlob = { ...packBlob, packKey: 'fallback-67890' };
+    const forgedManifestPath = 'TavernDB_ACU_vector_v2vcp_scope:chat-a|iso-a|summary_fallback-abc';
+
+    h.registry.mockResolvedValue({
+      files: [
+        { path: packPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: packChecksum, publicationState: 'published' },
+        { path: manifestPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: manifestHash, publicationState: 'published' },
+        { path: badPackPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: 'fallback-999999', publicationState: 'published' },
+        { path: forgedManifestPath, createdAt: '2020-01-01T00:00:00.000Z', updatedAt: '2020-01-01T00:00:00.000Z', checksum: 'fallback-abc', publicationState: 'published' },
+      ],
+    });
+    h.read.mockImplementation(async (path: string) => {
+      if (path === packPath) return { ok: true, data: packBlob };
+      if (path === manifestPath) return { ok: true, data: manifestPayload };
+      if (path === badPackPath) return { ok: true, data: badPackBlob };
+      if (path === forgedManifestPath) return { ok: true, data: manifestPayload };
+      return { ok: false, error: 'not found' };
+    });
+
+    const result = await cleanupUnreachableSummaryVectorIndexFiles_ACU({ scopeHints: [scopeHint] });
+
+    expect(result.deletedPaths).toEqual([packPath, manifestPath]);
+    expect(result.blockedByReachability).toEqual([badPackPath, forgedManifestPath]);
+    expect(h.remove).toHaveBeenCalledWith(packPath);
+    expect(h.remove).toHaveBeenCalledWith(manifestPath);
+    expect(h.remove).not.toHaveBeenCalledWith(badPackPath);
+    expect(h.remove).not.toHaveBeenCalledWith(forgedManifestPath);
   });
 
   it('T14：pack 的 packScope 与 scope 不符 -> quarantine', async () => {

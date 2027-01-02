@@ -39,25 +39,35 @@ vi.mock('../../../src/service/agent/agent-worldbook-runtime-state', () => ({
 }));
 
 import { evaluatePromptPreviewGate_ACU } from '../../../src/service/preview/prompt-preview-gate';
+import { globalMeta_ACU } from '../../../src/data/repositories/profile-repo';
+import { OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU } from '../../../src/service/fill-mode/fill-mode-gate';
 
 function resetState() {
   _set_SillyTavern_API_ACU(undefined);
   pendingZeroLayerPersistence_ACU.clear();
   vi.stubGlobal('window', {});
+  mockSettings.independentModules = { enabled: {} };
   mockSettings.continuationPageEnabled = false;
   mockSettings.contentOptimizationSettings = { enabled: false };
   mockSettings.worldSimulationPageEnabled = false;
   mockSettings.plotSettings = { enabled: true };
   mockFillMode.value = 'llm';
   mockAgentRuntimeEnabled.value = false;
+  delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
 }
 
 describe('evaluatePromptPreviewGate_ACU 全组合', () => {
   beforeEach(resetState);
-  afterEach(() => { _set_SillyTavern_API_ACU(undefined); vi.unstubAllGlobals(); pendingZeroLayerPersistence_ACU.clear(); });
+  afterEach(() => {
+    delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+    _set_SillyTavern_API_ACU(undefined);
+    vi.unstubAllGlobals();
+    pendingZeroLayerPersistence_ACU.clear();
+  });
 
-  it('续写开关缺省按开启处理，两个预览均阻断', () => {
+  it('旧续写开关缺省、模块已开启，两个预览均阻断', () => {
     delete mockSettings.continuationPageEnabled;
+    mockSettings.independentModules.enabled.continuation = true;
     const gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.blockers.map(b => b.feature)).toContain('continuation');
     expect(gate.plot.blockers.map(b => b.feature)).toContain('continuation');
@@ -112,27 +122,40 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
     expect(gate.plot.blockers).toEqual([]);
   });
 
-  it('classic 模式：填表可用，剧情被 fill_mode 阻断', () => {
-    mockFillMode.value = 'classic';
-    const gate = evaluatePromptPreviewGate_ACU();
-    expect(gate.tableFill.available).toBe(true);
-    expect(gate.plot.available).toBe(false);
-    expect(gate.plot.blockers.map((b) => b.feature)).toContain('fill_mode');
+  it('classic / vector / hybrid_algo 模式：默认关剧情时被 plot_tasks_disabled 阻断，开启对应模式开关后允许预览剧情', () => {
+    for (const mode of ['classic', 'vector', 'hybrid_algo'] as const) {
+      mockFillMode.value = mode;
+      delete globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU];
+      const closedGate = evaluatePromptPreviewGate_ACU();
+      expect(closedGate.tableFill.available).toBe(mode === 'classic');
+      expect(closedGate.plot.available).toBe(false);
+      expect(closedGate.plot.blockers.map((b) => b.feature)).toEqual(['plot_tasks_disabled']);
+
+      globalMeta_ACU[OPTIONAL_PLOT_ENABLED_BY_MODE_KEY_ACU] = { [mode]: true };
+      const openGate = evaluatePromptPreviewGate_ACU();
+      expect(openGate.plot.available).toBe(true);
+      expect(openGate.plot.blockers).toEqual([]);
+    }
   });
 
-  it('crossfire 模式：两个场景都被 fill_mode 阻断', () => {
+  it('crossfire 模式：填表被 fill_mode 阻断，剧情随剧情开关可用', () => {
     mockFillMode.value = 'crossfire';
     const gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(false);
     expect(gate.tableFill.blockers.map((b) => b.feature)).toContain('fill_mode');
-    expect(gate.plot.available).toBe(false);
-    expect(gate.plot.blockers.map((b) => b.feature)).toContain('fill_mode');
+    expect(gate.plot.available).toBe(true);
+    expect(gate.plot.blockers).toEqual([]);
+
+    mockSettings.plotSettings = { enabled: false };
+    const disabledGate = evaluatePromptPreviewGate_ACU();
+    expect(disabledGate.plot.available).toBe(false);
+    expect(disabledGate.plot.blockers.map((b) => b.feature)).toContain('plot_tasks_disabled');
   });
 
   it.each([
-    ['continuation', () => { mockSettings.continuationPageEnabled = true; }, 'continuation'],
-    ['content_optimization', () => { mockSettings.contentOptimizationSettings = { enabled: true }; }, 'content_optimization'],
-    ['world_simulation', () => { mockSettings.worldSimulationPageEnabled = true; }, 'world_simulation'],
+    ['continuation', () => { mockSettings.independentModules.enabled.continuation = true; }, 'continuation'],
+    ['content_optimization', () => { mockSettings.independentModules.enabled.contentReplace = true; }, 'content_optimization'],
+    ['world_simulation', () => { mockSettings.independentModules.enabled.worldSimulation = true; }, 'world_simulation'],
   ] as const)('互斥开关 %s 开启时两个场景都阻断', (_name, apply, feature) => {
     apply();
     const gate = evaluatePromptPreviewGate_ACU();
@@ -144,6 +167,7 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
 
   it('agent 世界书运行时接管：两个场景都阻断', () => {
     mockAgentRuntimeEnabled.value = true;
+    mockSettings.independentModules.enabled.agent = true;
     const gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(false);
     expect(gate.tableFill.blockers.map((b) => b.feature)).toContain('agent_worldbook');
@@ -155,6 +179,8 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
       enabled: true,
       agentWorldbookControl: { enabled: true, mode: 'agent' },
     };
+    expect(evaluatePromptPreviewGate_ACU().tableFill.available).toBe(true);
+    mockSettings.independentModules.enabled.agent = true;
     let gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(false);
     expect(gate.tableFill.blockers.map((b) => b.feature)).toContain('agent_worldbook');
@@ -164,16 +190,20 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
       enabled: true,
       agentWorldbookControl: { enabled: false, mode: 'disabled' },
     };
+    mockSettings.independentModules.enabled.agent = false;
     gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(true);
   });
 
   it('agent 静态配置字符串形态：非 disabled 阻断，disabled 不阻断', () => {
     mockSettings.plotSettings = { enabled: true, agentWorldbookControl: 'agent' as any };
+    expect(evaluatePromptPreviewGate_ACU().tableFill.available).toBe(true);
+    mockSettings.independentModules.enabled.agent = true;
     let gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(false);
 
     mockSettings.plotSettings = { enabled: true, agentWorldbookControl: 'disabled' as any };
+    mockSettings.independentModules.enabled.agent = false;
     gate = evaluatePromptPreviewGate_ACU();
     expect(gate.tableFill.available).toBe(true);
   });
@@ -187,13 +217,13 @@ describe('evaluatePromptPreviewGate_ACU 全组合', () => {
   });
 
   it('多开关叠加：blockers 收齐全部原因且 reason 为中文', () => {
-    mockSettings.continuationPageEnabled = true;
-    mockSettings.worldSimulationPageEnabled = true;
+    mockSettings.independentModules.enabled.continuation = true;
+    mockSettings.independentModules.enabled.worldSimulation = true;
     mockFillMode.value = 'classic';
     const gate = evaluatePromptPreviewGate_ACU();
     expect(gate.plot.available).toBe(false);
     const features = gate.plot.blockers.map((b) => b.feature).sort();
-    expect(features).toEqual(['continuation', 'fill_mode', 'world_simulation']);
+    expect(features).toEqual(['continuation', 'plot_tasks_disabled', 'world_simulation']);
     for (const blocker of gate.plot.blockers) {
       expect(blocker.reason.length).toBeGreaterThan(0);
     }

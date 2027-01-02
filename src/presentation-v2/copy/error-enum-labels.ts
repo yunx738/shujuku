@@ -18,7 +18,7 @@ export function formatStorageModeLabel(mode?: string | null): string {
 
 export const MIXED_STORAGE_DECISION_KIND_LABELS: Record<string, string> = {
   blocked_replay_unavailable: 'V2 回放不可用，已阻止自动切换',
-  blocked_checkpoint_convergence: 'V2 需要先完成恢复收敛，已阻止自动切换',
+  blocked_checkpoint_convergence: 'V2 历史需先修复，已阻止自动切换',
   blocked_legacy_requires_confirmation: '旧版数据需要人工确认，已阻止自动切换',
   equivalent_provenance_verified: '旧版与 V2 数据一致（迁移来源已校验）',
   equivalent_projection_verified: '旧版与 V2 数据投影一致',
@@ -35,7 +35,7 @@ export const MIXED_STORAGE_DIAGNOSTIC_CODE_LABELS: Record<string, string> = {
   v2_slot_malformed: 'V2 存储槽格式损坏',
   v2_requires_checkpoint_convergence: 'V2 需要先执行检查点收敛',
   legacy_requires_confirmation: '旧版数据存在异常需确认',
-  scope_isolation_mismatch: '当前聊天或隔离域已发生变化',
+  scope_isolation_mismatch: '当前聊天上下文已发生变化',
   provenance_missing_or_invalid: '缺少有效的迁移溯源记录',
   provenance_claim_mismatch: '迁移溯源声明与当前记录不匹配',
   v2_coverage_insufficient: 'V2 覆盖楼层落后于旧版数据',
@@ -94,9 +94,9 @@ export interface ManualUpdateDiagnosticGuide {
   actionHint: string;
 }
 
-const GOTO_V2_RECOVERY_HINT = '请到「数据管理」→「诊断 V2 数据恢复」检查并完成修复。';
+const GOTO_V2_RECOVERY_HINT = '请先到「数据管理」页导出原始数据帧备份，再重试当前操作或查看「运行日志」页。';
 const RETRY_CATCH_UP_HINT = '请刷新确认后重新发起操作。';
-const CHECK_LOGS_AND_RETRY_HINT = '可查看「高级工具 → 运行日志」定位原因后重试。';
+const CHECK_LOGS_AND_RETRY_HINT = '可查看「运行日志」页定位原因后重试。';
 
 export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnosticGuide> = {
   // ─── 19 个 orchestrator 诊断码 ───
@@ -110,10 +110,10 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   replay_missing_selected_sheet: {
     label: '回放结果缺少所选表格',
-    actionHint: '请确认当前模板与所选表一致，或到「数据管理」→「诊断 V2 数据恢复」检查。',
+    actionHint: '请确认当前模板与所选表一致；必要时先到「数据管理」页导出原始数据帧备份后重试。',
   },
   replay_requires_checkpoint_convergence: {
-    label: '当前 V2 历史需要先完成恢复收敛',
+    label: '当前 V2 历史需要先完成修复',
     actionHint: GOTO_V2_RECOVERY_HINT,
   },
   replay_data_mismatch: {
@@ -130,7 +130,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   catch_up_migration_reload_failed: {
     label: '迁移后 SQLite 存储重载降级或失败',
-    actionHint: '请刷新聊天或切换存储模式后重试，详情见「高级工具 → 运行日志」。',
+    actionHint: '请刷新聊天或切换存储模式后重试，详情见「运行日志」页。',
   },
   catch_up_migration_changed_topology: {
     label: '迁移后表格结构或范围发生变化',
@@ -183,7 +183,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
     actionHint: RETRY_CATCH_UP_HINT,
   },
   multiple_full_checkpoints: {
-    label: '当前隔离域存在多个完整检查点',
+    label: '当前聊天存在多个完整检查点',
     actionHint: GOTO_V2_RECOVERY_HINT,
   },
   full_checkpoint_root_mismatch: {
@@ -195,7 +195,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
     actionHint: RETRY_CATCH_UP_HINT,
   },
   staging_scope_changed: {
-    label: '执行期间聊天或隔离域已切换',
+    label: '执行期间聊天已切换',
     actionHint: '请确认当前聊天后重新发起操作。',
   },
   staging_target_snapshot_missing: {
@@ -246,7 +246,7 @@ export const MANUAL_UPDATE_DIAGNOSTIC_MAP: Record<string, ManualUpdateDiagnostic
   },
   staging_runner_unavailable: {
     label: '当前环境不支持跨基线边界暂存写入',
-    actionHint: '请使用手动追平，或到「数据管理」→「诊断 V2 数据恢复」处理。',
+    actionHint: '请使用手动追平重试；若仍受阻，请先到「数据管理」页导出原始数据帧备份并查看「运行日志」页。',
   },
 };
 
@@ -390,7 +390,7 @@ export const VECTOR_INDEX_REASON_LABELS: Record<string, string> = {
   legacy_manifest_missing_rows_or_chunks: '旧索引缺少完整行状态，已拒绝半迁移',
   target_message_invalid: '目标楼层无效或不是 AI 楼层',
   target_message_not_found: '未找到可写入向量索引的 AI 楼层',
-  archive_scope_not_active: '只能归档当前激活的隔离域',
+  archive_scope_not_active: '当前归档范围已失效，请重新发起',
   summary_table_not_found: '当前聊天未找到纪要表',
   legacy_manifest_migrated_non_destructive: '旧索引已非破坏迁移完成',
   runtime_stale_intersection: '索引与当前纪要行存在过期交集',
@@ -540,7 +540,7 @@ export function formatSqliteRuntimeFailureCode(code?: string | null): string {
 
 // ─── 通用脱敏错误摘要 ───
 
-export function formatErrorDetail(error: unknown, fallback = '请查看「高级工具 → 运行日志」'): string {
+export function formatErrorDetail(error: unknown, fallback = '请查看「运行日志」页'): string {
   const raw = error instanceof Error
     ? error.message
     : typeof error === 'string'

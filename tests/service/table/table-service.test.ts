@@ -3,7 +3,8 @@
  * 表格数据操作 service 层 单元测试
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { logWarn_ACU } from '../../../src/shared/utils';
+import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
+import { logError_ACU, logWarn_ACU } from '../../../src/shared/utils';
 import { buildDefaultTableTemplateObject_ACU } from '../../../src/shared/table-defaults/index.js';
 
 const {
@@ -142,6 +143,10 @@ vi.mock('../../../src/service/worldbook/pipeline', () => ({
 
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({
   mergeAllIndependentTables_ACU: mockMergeAllIndependentTables,
+  mergeAllIndependentTablesDetailed_ACU: async () => ({
+    data: await mockMergeAllIndependentTables(),
+    scopeChanged: false,
+  }),
   mergeAllIndependentTablesLegacyV1_ACU: mockMergeAllIndependentTables,
   consumeLastMergeSourceInventory_ACU: vi.fn(() => new Map<string, string>()),
 }));
@@ -173,6 +178,7 @@ import {
   persistTablesToChatMessage_ACU,
   checkIfFirstTimeInit_ACU,
   loadOrCreateJsonTableFromChatHistory_ACU,
+  waitForJsonTableLoadIdle_ACU,
   ensureLegacyStorageMigratedBeforeWrite_ACU,
 } from '../../../src/service/table/table-service';
 
@@ -358,6 +364,69 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU', () => {
     expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
     expect(mockCurrentJsonTableDataRef.value).toBe(runtimeBefore);
   });
+
+  it('步骤 4D：迁移成功后期间原地复用数组切换到新聊天（chatId 已变而 chatKey 未变），不得用原聊天数据覆盖新聊天运行时', async () => {
+    let hostChatId = 'chat-old';
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+    try {
+      const legacyData = {
+        sheet_0: { name: '原聊天背包', content: [['row_id', '物品名'], ['1', '原聊天铁剑']] },
+      };
+      const repairedData = {
+        sheet_0: { name: '原聊天背包', content: [['row_id', '物品名'], ['1', '原聊天修复数据']] },
+      };
+      const newChatRuntimeData = {
+        sheet_0: { name: '新聊天背包', content: [['row_id', '物品名'], ['1', '新聊天圣剑']] },
+      };
+      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '原聊天 AI 回复' }];
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockMergeAllIndependentTables.mockResolvedValue(legacyData);
+      mockResolveTableStorageStrategy.mockReturnValue({ mode: 'legacy-v1', reason: 'legacy-data' });
+      mockMigrateLegacyStorage.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', send_date: '2', mes: '新聊天首楼' });
+        mockCurrentJsonTableDataRef.value = newChatRuntimeData;
+        mockResolveTableStorageStrategy.mockReturnValue({ mode: 'v2' });
+        return { migrated: true, data: repairedData };
+      });
+
+      const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('test');
+
+      expect(result.success).toBe(false);
+      expect(result.migrated).toBe(true);
+      expect(result.error).toContain('已保存');
+      expect(result.error).toContain('当前聊天未被改动');
+      expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
+      expect(mockCurrentJsonTableDataRef.value).toBe(newChatRuntimeData);
+    } finally {
+      _set_SillyTavern_API_ACU(undefined);
+    }
+  });
+
+  it('B3：migrateLegacyStorageToV2OnLoad 返回 committedToOriginalChat:true + scopeChanged:true 时，ensureLegacyStorageMigratedBeforeWrite 返回 success:false, migrated:true 并说明原聊天已保存', async () => {
+    const legacyData = {
+      sheet_0: { name: '原聊天背包', content: [['row_id', '物品名'], ['1', '原聊天铁剑']] },
+    };
+    const runtimeBefore = mockCurrentJsonTableDataRef.value;
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: '原聊天首楼' }]);
+    mockMergeAllIndependentTables.mockResolvedValue(legacyData);
+    mockResolveTableStorageStrategy.mockReturnValue({ mode: 'legacy-v1', reason: 'legacy-data' });
+    mockMigrateLegacyStorage.mockResolvedValueOnce({
+      migrated: false,
+      committedToOriginalChat: true,
+      scopeChanged: true,
+      error: 'legacy migration saved to original chat, but active chat or isolation changed after commit',
+    });
+
+    const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('test');
+
+    expect(result.success).toBe(false);
+    expect(result.migrated).toBe(true);
+    expect(result.error).toContain('原聊天的旧存储迁移已保存');
+    expect(result.error).toContain('当前聊天未被改动');
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
+    expect(mockCurrentJsonTableDataRef.value).toBe(runtimeBefore);
+  });
 });
 
 describe('ensureLegacyStorageMigratedBeforeWrite_ACU pristine identity', () => {
@@ -455,6 +524,33 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU pristine identity', () => {
       .resolves.toEqual({ success: true, migrated: false });
     expect(mockSetChatSheetGuideData).not.toHaveBeenCalled();
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('沿用模板 key'));
+  });
+
+  it('补充项：pinStableSheetIdentitiesForPristineChat 期间原地复用数组切到新聊天（chatId 已变而 chatKey 未变），不得返回 identityPinned:true 触发新聊天重载', async () => {
+    let hostChatId = 'chat-old';
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+    try {
+      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '原聊天开场白' }];
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockResolveTableStorageStrategy.mockReturnValue({ mode: 'empty' });
+      mockParseTableTemplateJson.mockImplementation(() => ({
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_legacy_0: { name: '背包物品表', content: [['row_id', '物品名']], orderNo: 0 },
+      }));
+      mockSetChatSheetGuideData.mockReturnValue(true);
+      mockSaveChatToHost.mockImplementationOnce(async () => {
+        hostChatId = 'chat-new';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', send_date: '2', mes: '新聊天开场白' });
+      });
+
+      const result = await ensureLegacyStorageMigratedBeforeWrite_ACU('processUpdatesBatch', { pinPristineIdentity: true });
+
+      expect(result.success).toBe(false);
+      expect(result.identityPinned).toBe(true);
+      expect(result.error).toContain('切换');
+    } finally {
+      _set_SillyTavern_API_ACU(undefined);
+    }
   });
 });
 
@@ -866,6 +962,7 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
 
     expect(result.source).toBe('merged');
     expect(result.loaded).toBe(true);
+    expect(mockSetCurrentJsonTableData).toHaveBeenCalledTimes(1);
     expect(mockSetCurrentJsonTableData).toHaveBeenCalledWith(mergedData);
   });
 
@@ -884,7 +981,8 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
     expect(result.loaded).toBe(true);
   });
 
-  it('模板解析失败时返回 loaded=false', async () => {
+  it('模板解析失败时返回 loaded=false 并保留已发布表格', async () => {
+    const published = mockCurrentJsonTableDataRef.value;
     mockGetChatArray.mockReturnValue([]);
     mockParseTableTemplateJson.mockImplementation(() => { throw new Error('模板格式错误'); });
 
@@ -892,5 +990,65 @@ describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
 
     expect(result.loaded).toBe(false);
     expect(result.error).toBeDefined();
+    expect(result.data).toBeNull();
+    expect(mockCurrentJsonTableDataRef.value).toBe(published);
+    expect(logError_ACU).toHaveBeenCalled();
+  });
+
+  it('B3 复核：initializeJsonTableInChatHistory 等待指导表种子期间切到聊天 B 时，不覆盖 B 运行时也不删 B 的世界书条目', async () => {
+    let hostChatId = 'chat-A';
+    _set_SillyTavern_API_ACU({ getCurrentChatId: () => hostChatId } as any);
+    try {
+      const sharedChat = [{ is_user: false, name: '艾莉丝', send_date: '1', mes: '空聊天 A' }];
+      const chatBRuntime = { sheet_b: { name: 'B聊天表', content: [['row_id', '值'], ['1', '保留']] } };
+      mockGetChatArray.mockReturnValue(sharedChat);
+      mockMergeAllIndependentTables.mockResolvedValue(null);
+      mockParseTableTemplateJson.mockReturnValue({
+        sheet_tpl: { name: '模板表', content: [['row_id', '列1']] },
+      });
+      mockEnsureChatSheetGuideSeeded.mockImplementationOnce(async () => {
+        hostChatId = 'chat-B';
+        sharedChat.splice(0, sharedChat.length, { is_user: false, name: '鲍勃', send_date: '2', mes: '聊天 B' });
+        mockCurrentJsonTableDataRef.value = chatBRuntime;
+        return { sheet_tpl: { name: '模板表', content: [['row_id', '列1']], seedRows: [['1', '种子']] } };
+      });
+
+      const result = await loadOrCreateJsonTableFromChatHistory_ACU();
+
+      expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
+      expect(mockAttachSeedRows).not.toHaveBeenCalled();
+      expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
+      expect(mockDeleteAllGeneratedEntries).not.toHaveBeenCalled();
+      expect(mockCurrentJsonTableDataRef.value).toBe(chatBRuntime);
+    } finally {
+      _set_SillyTavern_API_ACU(undefined);
+    }
+  });
+
+  it('合并等待期间和抛错后均保留已发布表格', async () => {
+    const published = mockCurrentJsonTableDataRef.value;
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: 'AI回复' }]);
+    mockMergeAllIndependentTables.mockRejectedValueOnce(new Error('合并失败'));
+    const load = loadOrCreateJsonTableFromChatHistory_ACU();
+    const duringLoad = mockCurrentJsonTableDataRef.value;
+    await expect(load).rejects.toThrow('合并失败');
+    expect(duringLoad).toBe(published);
+    expect(mockCurrentJsonTableDataRef.value).toBe(published);
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
+  });
+
+  it('合并期间作用域变化时保留已发布表格且不再自动补载', async () => {
+    const published = mockCurrentJsonTableDataRef.value;
+    mockGetChatArray.mockReturnValue([{ is_user: false, mes: 'AI回复' }]);
+    mockMergeAllIndependentTables.mockImplementationOnce(async () => {
+      mockGetCurrentIsolationKey.mockReturnValue('iso-b');
+      return { sheet_a: { name: '旧表', content: [['row_id']] } };
+    });
+    const result = await loadOrCreateJsonTableFromChatHistory_ACU();
+    await waitForJsonTableLoadIdle_ACU();
+    expect(result).toEqual({ loaded: false, source: 'empty', scopeChanged: true });
+    expect(mockMergeAllIndependentTables).toHaveBeenCalledTimes(1);
+    expect(mockCurrentJsonTableDataRef.value).toBe(published);
+    expect(mockSetCurrentJsonTableData).not.toHaveBeenCalled();
   });
 });

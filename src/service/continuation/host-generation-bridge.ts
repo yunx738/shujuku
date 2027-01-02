@@ -1,3 +1,4 @@
+import { getSelectedProfileCode_ACU } from '../../shared/profile-selection';
 import { countAiMessages_ACU, resolveGeneratedAiMessageIndex_ACU, type AutoFillIntent_ACU } from '../runtime/message-handler';
 import { validateLoopTags_ACU } from '../loop/loop-evaluator';
 import { countAgentTokens_ACU } from './agent/agent-token-budget';
@@ -522,7 +523,7 @@ export class ContinuationHostGenerationBridge_ACU {
    */
   private async resolveMessageIndex_ACU(eventMessageId: unknown, capture: ContinuationHostGenerationCapture_ACU, chatIdentity: string): Promise<{ kind: 'resolved'; messageIndex: number } | { kind: 'no_reply' } | { kind: 'unsafe' }> {
     const anchor = Number.isInteger(eventMessageId) ? (eventMessageId as number) : Number.NaN;
-    const intent: AutoFillIntent_ACU = { eventMessageId: anchor, chatKey: chatIdentity, isolationKey: '', capturedAt: capture.capturedAt, capturedChatLength: capture.capturedChatLength, capturedAiFloorCount: capture.capturedAiFloorCount, generationSeq: capture.generationSeq ?? undefined };
+    const intent: AutoFillIntent_ACU = { eventMessageId: anchor, chatKey: chatIdentity, isolationKey: getSelectedProfileCode_ACU(), capturedAt: capture.capturedAt, capturedChatLength: capture.capturedChatLength, capturedAiFloorCount: capture.capturedAiFloorCount, generationSeq: capture.generationSeq ?? undefined };
     for (let attempt = 0; attempt <= this.dependencies.materializationRetries; attempt += 1) {
       if (this.dependencies.runtime.getChatIdentity() !== chatIdentity) return { kind: 'unsafe' };
       const result = resolveGeneratedAiMessageIndex_ACU({ liveChat: this.dependencies.runtime.getChat(), intent });

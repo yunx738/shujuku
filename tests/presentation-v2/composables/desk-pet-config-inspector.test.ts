@@ -178,7 +178,7 @@ function createDefaultEnv(): MockEnv {
       plotApiPreset: '',
       plotTaskApiPresetOverridesById: {},
       contentOptimizationSettings: { apiPreset: '' },
-      continuationPageEnabled: true,
+      independentModules: { enabled: { continuation: true, worldSimulation: false } },
       continuationNativeToolEnabled: false,
       worldSimulationPageEnabled: false,
       worldSimulationNativeToolEnabled: true,
@@ -239,9 +239,11 @@ async function loadInspector(env: MockEnv) {
   }));
   vi.doMock('../../../src/service/fill-mode/fill-mode-gate', () => ({
     evaluatePlotPermissionForCurrentChat_ACU: () => {
-      const plotAllowed = env.fillMode === 'llm' || env.fillMode === 'crossfire';
-      if (!plotAllowed) return { allowed: false, reason: 'fill_mode_no_plot', behavior: null };
-      if (!env.settings.plotSettings?.enabled) return { allowed: false, reason: 'plot_disabled', behavior: null };
+      const optionalEnabled = (env as any).optionalPlotEnabled === true;
+      const enabled = env.fillMode === 'llm' || env.fillMode === 'crossfire'
+        ? env.settings.plotSettings?.enabled === true
+        : optionalEnabled;
+      if (!enabled) return { allowed: false, reason: 'plot_disabled', behavior: null };
       return { allowed: true, reason: 'allowed', behavior: null };
     },
   }));
@@ -450,6 +452,13 @@ describe('desk-pet-config-inspector (v2)', () => {
     const hybridView = (await loadInspector(hybridEnv)).buildDeskPetConfigInspection();
     expect(findField(hybridView, 'fill-mode-derived')?.value).toBe('缺失 4/20 条标签');
     expect(findField(hybridView, 'fill-mode-derived')?.tone).toBe('warning');
+    expect(findField(hybridView, 'fill-mode-plot')?.value).toBe('关');
+    expect(hybridView.apiBindings.find((b) => b.id === 'api-plot')).toBeUndefined();
+
+    (hybridEnv as any).optionalPlotEnabled = true;
+    const hybridPlotOnView = (await loadInspector(hybridEnv)).buildDeskPetConfigInspection();
+    expect(findField(hybridPlotOnView, 'fill-mode-plot')?.value).toBe('开 · 主线推进预设');
+    expect(hybridPlotOnView.apiBindings.find((b) => b.id === 'api-plot')?.label).toBe('剧情推进 API');
 
     // 3. vector（Embedding + Rerank 均必填）
     const vectorEnv = createDefaultEnv();
@@ -483,7 +492,7 @@ describe('desk-pet-config-inspector (v2)', () => {
     env.agentControl = { agentApiPreset: '主力预设', agentSkillApiPreset: '填表快模型' };
     env.contentReplaceEnabled = true;
     env.settings.contentOptimizationSettings = { apiPreset: '失效优化预设' };
-    env.settings.worldSimulationPageEnabled = true;
+    env.settings.independentModules.enabled.worldSimulation = true;
     env.chat = [{
       _qrf_continuation: {
         settings: { apiPresetMode: 'fixed', fixedApiPresetName: '酒馆主通道', agentApiPresets: {} },

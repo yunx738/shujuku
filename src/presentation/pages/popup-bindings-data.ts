@@ -6,24 +6,20 @@ import { deriveTemplatePresetNameForImport_ACU, getCurrentTemplatePresetName_ACU
 import { showToastr_ACU } from '../theme/toast';
 import { ACU_TOAST_CATEGORY_ACU, SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 import { topLevelWindow_ACU } from '../../shared/env';
-import { escapeHtml_ACU } from '../../shared/html-helpers';
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { jQuery_API_ACU } from '../dom-utils';
-import { isSqliteMode } from '../../service/table/storage-mode';
-import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU } from '../../service/runtime/state-manager';
+import { settings_ACU, currentJsonTableData_ACU } from '../../service/runtime/state-manager';
 import { $popupInstance_ACU, $charCardPromptToggle_ACU, $charCardPromptAreaDiv_ACU, $saveCharCardPromptButton_ACU, $resetCharCardPromptButton_ACU, $loadModelsButton_ACU, $saveApiConfigButton_ACU, $clearApiConfigButton_ACU, $useMainApiCheckbox_ACU, $customApiModelInput_ACU, $customApiModelSelect_ACU, $importTableSelectAll_ACU, $importTableSelectNone_ACU } from '../state/ui-refs';
 import { saveSettingsAndNotify_ACU } from '../components/settings-ui-helpers';
 import { updateImportStatusUI_ACU, handleTxtImportAndSplit_ACU } from '../components/import-status-ui';
 import { clearImportLocalStorage_ACU, clearImportedEntries_ACU, deleteImportedEntries_ACU, handleInjectImportedTxtSelected_ACU } from '../triggers/import-process';
 import { importCombinedSettings_ACU } from '../triggers/data-admin-ui';
-import { applyTemplateScopeForCurrentChat_ACU, getDataIsolationHistory_ACU, removeDataIsolationHistory_ACU, switchIsolationProfile_ACU, persistCurrentTemplatePresetName_ACU } from '../../service/settings/settings-service';
+import { persistCurrentTemplatePresetName_ACU } from '../../service/settings/settings-service';
 // [V1 收敛] 以下写操作统一委托 service 层事务式函数，禁止 V1 直接写 settings_ACU。
 import { setFeatureApiPreset_ACU } from '../../service/settings/feature-preset-reference-service';
 import { setUseMainApi_ACU } from '../../service/settings/api-preset-service';
 import { setTableContextRules_ACU } from '../../service/settings/settings-write-service';
-import { deleteAllGeneratedEntries_ACU } from '../../service/worldbook/pipeline';
 import { refreshMergedDataAndNotifyWithUI_ACU, refreshPresetUIAfterSwitch_ACU } from '../components/pipeline-ui-helpers';
-import { loadOrCreateJsonTableFromChatHistory_ACU } from '../../service/table/table-service';
 import { getTemplatePreset_ACU, applyChatTemplateSnapshotWithReconciliation_ACU, applyTemplatePresetToCurrent_ACU, applyTemplateSnapshotToScope_ACU, deleteTemplatePreset_ACU, ensureUniqueTemplatePresetName_ACU, normalizeTemplateForPresetSave_ACU, parseImportedTemplateData_ACU, resolveActiveTemplatePresetName_ACU, upsertTemplatePreset_ACU } from '../../service/template/template-preset-service';
 import { getCurrentChatTemplateScopeState_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../../service/template/chat-scope';
 import { loadTemplatePresetSelect_ACU } from '../components/template-preset-ui';
@@ -113,12 +109,6 @@ function getCurrentSummaryVectorIndexSourceTableKey_ACU(): string {
  */
 export async function bindDataEvents_ACU(): Promise<void> {
       // 局部变量声明（原在主函数开头声明的元素引用）
-      const $dataIsolationCodeInput = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-data-isolation-code`);
-      const $dataIsolationSaveButton = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-data-isolation-save`);
-      const $dataIsolationDeleteButton = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-data-isolation-delete-entries`);
-      const $dataIsolationCombo = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-data-isolation-combo`);
-      const $dataIsolationHistoryToggle = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-data-isolation-history-toggle`);
-      const $dataIsolationHistoryList = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-data-isolation-history-list`);
       const $importTxtButton = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-txt-button`);
       const $injectImportedTxtButton = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-inject-imported-txt-button`);
       const $clearImportedAllButton = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-clear-imported-all-button`);
@@ -242,139 +232,6 @@ export async function bindDataEvents_ACU(): Promise<void> {
               showToastr_ACU(deleted ? 'success' : 'info', deleted ? '当前交火模式索引已删除。' : '当前聊天没有可删除的交火模式索引。');
           });
       }
-
-        const closeDataIsolationHistoryDropdown_ACU = () => {
-            if ($dataIsolationCombo.length && $dataIsolationHistoryList.length) {
-                $dataIsolationCombo.removeClass('open');
-                $dataIsolationHistoryList.hide();
-            }
-        };
-
-        const renderDataIsolationHistoryDropdown_ACU = () => {
-            if (!$dataIsolationHistoryList.length) return;
-            const history = getDataIsolationHistory_ACU();
-            $dataIsolationHistoryList.empty();
-            if (!history.length) {
-                $dataIsolationHistoryList.append(
-                    `<li class="acu-history-empty" style="padding: 6px 10px; color: var(--text-dim); user-select: none;">暂无历史记录</li>`,
-                );
-                return;
-            }
-            history.forEach(code => {
-                const safeCode = escapeHtml_ACU(code);
-                $dataIsolationHistoryList.append(
-                    `<li class="acu-history-item" data-code="${safeCode}" title="${safeCode}" style="padding: 6px 10px; display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                        <span class="acu-history-text" style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${safeCode}</span>
-                        <button type="button" class="acu-remove-code" data-code="${safeCode}" title="删除该标识" style="border: none; background: transparent; color: var(--error-color); cursor: pointer; font-size: 12px; line-height: 1;">×</button>
-                    </li>`,
-                );
-            });
-        };
-
-        // 初始化输入框的值
-        if ($dataIsolationCodeInput.length) {
-            $dataIsolationCodeInput.val(settings_ACU.dataIsolationCode || '');
-        }
-        // 初始化历史下拉
-        renderDataIsolationHistoryDropdown_ACU();
-
-        // [新增] 删除按钮事件
-        if ($dataIsolationDeleteButton.length) {
-            $dataIsolationDeleteButton.on('click', async function() {
-                if (confirm('确定要删除当前标识下的所有注入世界书条目吗？\n(这不会删除聊天记录中的数据)')) {
-                    await deleteAllGeneratedEntries_ACU(); // 此函数已修改为支持隔离逻辑
-                    showToastr_ACU('success', '已删除相关世界书条目。');
-                }
-            });
-        }
-
-        // 保存按钮事件 (简化版隔离流程)
-        if ($dataIsolationSaveButton.length) {
-            $dataIsolationSaveButton.on('click', async function() {
-                const code = String($dataIsolationCodeInput.val() || '').trim();
-
-                if (code) showToastr_ACU('info', `正在切换到标识 [${code}] 的整套设置/模板/数据...`);
-                else showToastr_ACU('info', `标识为空：正在切换到默认整套设置/模板/数据...`);
-
-                // [Profile] 切换标识 = 切换 profile（设置+模板），标识列表跨 profile 共享
-                await switchIsolationProfile_ACU(code);
-
-                // 刷新下拉（跨标识共享）
-                renderDataIsolationHistoryDropdown_ACU();
-                // 同步输入框显示（以当前 profile 为准）
-                if ($dataIsolationCodeInput.length) $dataIsolationCodeInput.val(settings_ACU.dataIsolationCode || '');
-                
-                // 强制重载
-                await loadOrCreateJsonTableFromChatHistory_ACU();
-                
-                // 触发UI刷新
-                // 1. 刷新可视化编辑器（如果打开）
-                if (jQuery_API_ACU('#acu-visualizer-content').length || (typeof (window as any).ACU_WindowManager !== 'undefined' && (window as any).ACU_WindowManager.isOpen(`${SCRIPT_ID_PREFIX_ACU}-visualizer-window`))) {
-                     jQuery_API_ACU(document).trigger('acu-visualizer-refresh-data');
-                }
-                
-                // 2. [新增] 强制刷新前端UI显示的表格 (如果前端有监听 update 事件)
-                if ((topLevelWindow_ACU as any).AutoCardUpdaterAPI) {
-                     (topLevelWindow_ACU as any).AutoCardUpdaterAPI._notifyTableUpdate();
-                }
-
-                // 3. [新增] 强制刷新状态显示 (消息计数)
-                if (typeof updateCardUpdateStatusDisplay_ACU === 'function') {
-                    updateCardUpdateStatusDisplay_ACU();
-                }
-                
-                showToastr_ACU('success', '数据载入完成！');
-            });
-        }
-        
-        // 保留回车键支持
-        if ($dataIsolationCodeInput.length) {
-            $dataIsolationCodeInput.on('keypress', function(e) {
-                if (e.which === 13) { // Enter key
-                    $dataIsolationSaveButton.trigger('click');
-                }
-            });
-        }
-
-        if ($dataIsolationHistoryToggle.length) {
-            $dataIsolationHistoryToggle.on('click', function(e) {
-                e.stopPropagation();
-                if (!$dataIsolationHistoryList.length) return;
-                const willOpen = !$dataIsolationCombo.hasClass('open');
-                if (willOpen) {
-                    renderDataIsolationHistoryDropdown_ACU();
-                }
-                $dataIsolationCombo.toggleClass('open', willOpen);
-                $dataIsolationHistoryList.toggle(willOpen);
-            });
-        }
-
-        if ($dataIsolationHistoryList.length) {
-            $dataIsolationHistoryList.on('click', '.acu-history-item', function(e) {
-                if (jQuery_API_ACU(e.target).hasClass('acu-remove-code')) return;
-                const chosen = jQuery_API_ACU(this).data('code');
-                if (chosen && $dataIsolationCodeInput.length) {
-                    $dataIsolationCodeInput.val(chosen);
-                }
-                closeDataIsolationHistoryDropdown_ACU();
-            });
-
-            $dataIsolationHistoryList.on('click', '.acu-remove-code', function(e) {
-                e.stopPropagation();
-                const targetCode = jQuery_API_ACU(this).data('code');
-                removeDataIsolationHistory_ACU(targetCode);
-                renderDataIsolationHistoryDropdown_ACU();
-            });
-        }
-
-        if ($dataIsolationCombo.length) {
-            jQuery_API_ACU(document).on('click', function(e) {
-                if (!$dataIsolationCombo.hasClass('open')) return;
-                if (jQuery_API_ACU(e.target).closest($dataIsolationCombo).length === 0) {
-                    closeDataIsolationHistoryDropdown_ACU();
-                }
-            });
-        }
 
       // [新增] 外部导入事件绑定
       if ($importTxtButton.length) {
@@ -694,7 +551,10 @@ export async function bindDataEvents_ACU(): Promise<void> {
                         showToastr_ACU('success', `当前聊天已切换到引用预设：${displayName}；当前聊天尚未生成本地快照。`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.IMPORT });
                     }
                 } else {
-                    showToastr_ACU('error', `当前聊天模板预设切换失败：${displayName}`, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
+                    const error = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' && result.error
+                        ? result.error
+                        : `当前聊天模板预设切换失败：${displayName}`;
+                    showToastr_ACU('error', error, { acuToastCategory: ACU_TOAST_CATEGORY_ACU.ERROR });
                     refreshPresetUIAfterSwitch_ACU({ keepTemplateGlobalValue: true });
                 }
             });
@@ -953,12 +813,22 @@ export async function bindDataEvents_ACU(): Promise<void> {
                 settings_ACU.deleteEndFloor = endFloor;
                 saveSettingsAndNotify_ACU();
 
-                const identityText = settings_ACU.dataIsolationEnabled ? `标识 [${settings_ACU.dataIsolationCode}]` : "所有标识";
+                const chat = getChatArray_ACU();
+                const aiMessageCount = Array.isArray(chat) ? chat.filter((msg: any) => !msg?.is_user).length : 0;
+                const isFullRange = isFullRangeDeletionRequest_ACU(startFloor, endFloor, aiMessageCount);
                 const rangeText = startFloor && endFloor ? `第${startFloor}到${endFloor}AI楼层` :
                                 startFloor ? `从第${startFloor}AI楼层开始` :
                                 endFloor ? `到第${endFloor}AI楼层结束` : "全部AI楼层";
 
-                if (confirm(`警告：这将永久删除当前聊天记录中${rangeText}所有属于 ${identityText} 的数据库数据。\n\n此操作不可恢复！\n\n确定要继续吗？`)) {
+                const confirmMessage = isFullRange
+                    ? '警告：这将永久删除当前聊天记录中全部 AI 楼层当前使用的表格数据，并同时清除当前聊天的模板设置与指导表（模板选择回到继承全局）。\n\n'
+                        + '不会执行整聊硬清空：聊天正文、用户首条消息字段以及旧版本留下的带标识数据会保留。\n\n'
+                        + '此操作不可恢复！\n\n确定要继续吗？'
+                    : `警告：这将永久删除当前聊天记录中${rangeText}当前使用的表格数据。\n\n`
+                        + '仅清除该范围内 AI 楼层的表格数据；聊天级模板设置、指导表、未覆盖楼层、聊天正文以及旧版本留下的带标识数据均会保留。\n\n'
+                        + '此操作不可恢复！\n\n确定要继续吗？';
+
+                if (confirm(confirmMessage)) {
                     deleteLocalDataInChat_ACU('current', startFloor, endFloor);
                 }
             });
@@ -984,7 +854,7 @@ export async function bindDataEvents_ACU(): Promise<void> {
                     const rangeText = startFloor && endFloor ? `第${startFloor}到${endFloor}AI楼层`
                         : startFloor ? `从第${startFloor}AI楼层开始`
                         : `到第${endFloor}AI楼层结束`;
-                    if (confirm(`警告：这将永久删除${rangeText}所有标识的数据库数据。\n\n`
+                    if (confirm(`警告：这将永久删除${rangeText}的全部本地表格数据（包括旧版本留下的表格数据）。\n\n`
                          + '仅清除该范围内楼层的填表数据；聊天级模板 scope 与 guide 容器保留。\n\n'
                             + '此操作不可恢复！确定要继续吗？')) {
                         deleteLocalDataInChat_ACU('all', startFloor, endFloor);
@@ -993,7 +863,7 @@ export async function bindDataEvents_ACU(): Promise<void> {
                 }
 
                 if (confirm('严重警告：当前删除范围覆盖全部 AI 楼层，将硬清空当前聊天的全部本地数据库状态。\n\n'
-                        + '· 清除所有隔离标识的本地数据；\n'
+                        + '· 清除当前聊天全部本地表格数据（包括旧版本留下的表格数据）；\n'
                         + '· 含用户首条消息上的字段；\n'
                         + '· 清除聊天级模板 scope 与 guide 容器（模板选择回到继承全局）；\n'
                         + '· 不保留 init 锚点，重新填表时 sheetKey 会重新分配；\n'
